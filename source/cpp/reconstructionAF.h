@@ -1851,10 +1851,8 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
             int64_t dSum = 0LL;
             for (int ii = 0; ii <= inputScalars.nMultiVolumes; ii++) {
                 vec.im_os[tt][ii] = af::array(inputScalars.im_dim[ii], &x0[dSum], AFTYPE);
-                // Voxels outside the BP mask are never updated (their backprojection is reset so OSEM keeps them unchanged), but they still
-                // enter the forward projection, so a nonzero initial value there would bias every subset
-                // (the type-6 projector has the mask of every volume, see prepareMaskBPType6, the others of the main volume)
-                if ((ii == 0 || inputScalars.projector_type == 6) && w_vec.maskBP != nullptr) {
+                // Mask the initial image so voxels excluded from updates do not contribute to forward projection.
+                if (w_vec.maskBP != nullptr && (ii == 0 || inputScalars.projector_type == 6 || hasPackedSpectMaskBP(inputScalars))) {
                     af::array maskX0;
                     if (!maskBPArray(maskX0, inputScalars, w_vec, ii, tt))
                         return -1;

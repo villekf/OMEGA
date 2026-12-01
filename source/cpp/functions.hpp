@@ -423,6 +423,11 @@ inline bool prepareMaskBPType6(const scalarStruct& inputScalars, Weighting& w_ve
 	return true;
 }
 
+inline bool hasPackedSpectMaskBP(const scalarStruct& inputScalars) {
+	return inputScalars.SPECT && inputScalars.projector_type == 2 &&
+		inputScalars.multiResolution && inputScalars.nMultiVolumes > 0 && inputScalars.size_maskBP != 0ULL;
+}
+
 // Multiplies a flattened (Nx*Ny*Nz) volume by the backprojection mask. The mask is either 2D (Nx x Ny, maskBPZ == 1, applied to every slice)
 // or fully 3D (Nx x Ny x maskBPZ). Returns false (after printing an error) if the host mask is too small, to avoid reading out of bounds.
 // With the masks of the volumes of prepareMaskBPType6 (the type-6 projector with multi-resolution volumes) the mask of the volume ii (of the
@@ -436,19 +441,37 @@ inline bool maskBPArray(af::array& maskBP, const scalarStruct& inputScalars, con
 		maskBP = af::flat((maskBP != 0).as(f32));
 		return true;
 	}
-	const size_t Nx = static_cast<size_t>(inputScalars.Nx[ii]), Ny = static_cast<size_t>(inputScalars.Ny[ii]), Nz = static_cast<size_t>(inputScalars.Nz[ii]);
 	const bool mask3D = inputScalars.maskBPZ > 1U;
-	const size_t need = mask3D ? Nx * Ny * Nz : Nx * Ny;
-	if (inputScalars.size_maskBP != 0ULL && inputScalars.size_maskBP < need) {
-		mexPrintBase("maskBP: host array has %llu elements but ", static_cast<unsigned long long>(inputScalars.size_maskBP));
-		mexPrintBase("%llu are required\n", static_cast<unsigned long long>(need));
-		mexEval();
+	const auto maskElements = [&](const int volume) {
+		return static_cast<size_t>(inputScalars.Nx[volume]) * static_cast<size_t>(inputScalars.Ny[volume]) *
+			(mask3D ? static_cast<size_t>(inputScalars.Nz[volume]) : 1ULL);
+	};
+	const size_t need = maskElements(ii);
+	const size_t sizeMask = inputScalars.size_maskBP;
+	size_t offset = 0ULL;
+	if (hasPackedSpectMaskBP(inputScalars)) {
+		size_t frameSize = 0ULL;
+		for (int volume = 0; volume <= inputScalars.nMultiVolumes; ++volume) {
+			if (volume == ii)
+				offset = frameSize;
+			frameSize += maskElements(volume);
+		}
+		if (sizeMask == frameSize * static_cast<size_t>(inputScalars.Nt))
+			offset += static_cast<size_t>(timestep) * frameSize;
+		else if (sizeMask != frameSize) {
+			mexPrint("Unexpected packed SPECT backprojection mask size.\n");
+			return false;
+		}
+	}
+	if (sizeMask != 0ULL && (offset > sizeMask || need > sizeMask - offset)) {
+		mexPrint("Backprojection mask does not contain the requested volume.\n");
 		return false;
 	}
+	const uint8_t* volumeMask = w_vec.maskBP + offset;
 	if (mask3D)
-		maskBP = af::array(inputScalars.Nx[ii], inputScalars.Ny[ii], inputScalars.Nz[ii], w_vec.maskBP);
+		maskBP = af::array(inputScalars.Nx[ii], inputScalars.Ny[ii], inputScalars.Nz[ii], volumeMask);
 	else
-		maskBP = af::tile(af::array(inputScalars.Nx[ii], inputScalars.Ny[ii], w_vec.maskBP), 1, 1, inputScalars.Nz[ii]);
+		maskBP = af::tile(af::array(inputScalars.Nx[ii], inputScalars.Ny[ii], volumeMask), 1, 1, inputScalars.Nz[ii]);
 	maskBP = af::flat((maskBP != 0).as(f32));
 	return true;
 }
