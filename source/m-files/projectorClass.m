@@ -468,7 +468,7 @@ classdef projectorClass
                     obj.param.angles = obj.param.angles + obj.param.offangle;
                     obj.param.swivelAngles = obj.param.swivelAngles + obj.param.offangle;
                     if isfield(obj.param, 'vaimennus') && ~multiResolutionImageAttenuation
-                        obj.param.vaimennus = imrotate(obj.param.vaimennus, obj.param.offangle, 'crop');
+                        obj.param.vaimennus = imrotate(obj.param.vaimennus, obj.param.offangle, 'nearest', 'crop');
                     end
                 end
                 if isfield(obj.param, 'vaimennus') && ~multiResolutionImageAttenuation
