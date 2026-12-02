@@ -102,8 +102,7 @@ inline int reconstruction_multigpu(const float* z_det, const float* x, scalarStr
 			checkSize("maskFP", inputScalars.size_maskFP, static_cast<size_t>(inputScalars.nRowsD) * static_cast<size_t>(inputScalars.nColsD) *
 				(inputScalars.maskFPZ > 1 ? static_cast<size_t>(inputScalars.maskFPZ) : 1ULL));
 		if (inputScalars.maskBP || inputScalars.maskPriorOnly)
-			checkSize("maskBP", inputScalars.size_maskBP, static_cast<size_t>(inputScalars.Nx[0]) * static_cast<size_t>(inputScalars.Ny[0]) *
-				static_cast<size_t>(inputScalars.maskBPZ));
+			checkSize("maskBP", inputScalars.size_maskBP, backprojectionMaskElements(inputScalars, 0));
 		if (inputScalars.normalization_correction && inputScalars.size_norm > 1ULL)
 			checkSize("normalization", inputScalars.size_norm, normalizationIndexedData ? static_cast<size_t>(inputScalars.nRowsD) * static_cast<size_t>(inputScalars.nColsD) * static_cast<size_t>(inputScalars.nHeads) : lastMeas);
 		if (inputScalars.attenuation_correction) {

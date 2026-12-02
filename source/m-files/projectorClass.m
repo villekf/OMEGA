@@ -430,8 +430,8 @@ classdef projectorClass
                     sinogramSizeRows = obj.param.Nx;
                     sinogramSizeCols = obj.param.Nz;
                     if obj.param.cropProjections && (canvasRows ~= NxD || canvasCols ~= NzD)
-                        endSinogramRows = round(canvasRows * (obj.param.FOVa_x / NxD) / obj.param.dPitchX);
-                        endSinogramCols = round(canvasCols * (obj.param.axial_fov / NzD) / obj.param.dPitchY);
+                        endSinogramRows = canvasRows * (obj.param.FOVa_x / NxD) / obj.param.dPitchX;
+                        endSinogramCols = canvasCols * (obj.param.axial_fov / NzD) / obj.param.dPitchY;
                         sinogramSizeRows = canvasRows;
                         sinogramSizeCols = canvasCols;
                     end
@@ -718,7 +718,7 @@ classdef projectorClass
                 partitions = obj.param.partitions;
             end
             obj.param.Nt = partitions;
-            if obj.param.SPECT && partitions > 1 && iscell(obj.param.SinM)
+            if obj.param.SPECT && ~obj.param.listmode && partitions > 1 && iscell(obj.param.SinM)
                 projectionCounts = zeros(partitions, 1);
                 for kk = 1 : partitions
                     projectionCounts(kk) = size(obj.param.SinM{kk}, 3);
@@ -913,7 +913,9 @@ classdef projectorClass
             if obj.param.listmode && (numel(partitions) > 1 || partitions > 1)
                 % obj.param.loadTOF = false;
                 obj.param.listmodeIndices = zeros(partitions,1,'uint64');
-                if obj.param.useIndexBasedReconstruction
+                if requestedSPECTListmode && iscell(obj.param.SinM)
+                    obj.param.listmodeIndices = uint64(cellfun(@numel, obj.param.SinM(:)));
+                elseif obj.param.useIndexBasedReconstruction
                     if iscell(obj.param.trIndex)
                         for kk = 1 : partitions
                             obj.param.listmodeIndices(kk) = uint64(numel(obj.param.trIndex{kk}) / 2);
@@ -1352,9 +1354,7 @@ classdef projectorClass
             if obj.param.subsets > 1
                 obj.subset = 1;
             end
-            if obj.param.partitions > 1
-                obj.timestep = 1;
-            end
+            obj.timestep = 1;
             % Subset type 0 with sinogram/projection image data consists of contiguous blocks of whole images
             if obj.param.listmode
                 kerroin = 1;
@@ -1487,21 +1487,21 @@ classdef projectorClass
             obj.param.currentSubset = obj.subset - 1;
             obj.param.currentTimestep = obj.timestep - 1;
             if obj.param.projector_type == 6
-                obj.param.uu = obj.nMeas(obj.subset) + 1;
-            end
-            if obj.param.useSubsets
-                if obj.param.implementation == 1 || obj.param.implementation == 4 || (obj.param.projector_type == 6 && ismac)
+                [first, last] = measurementRange(obj);
+                obj.param.uu = type6FirstView(obj, first);
+                viewCount = obj.nMeas(last) - obj.nMeas(first);
+                [y, ~] = forwardProjection(obj.param, input, obj.x, obj.z, viewCount, 0, [], [], ...
+                    obj.param.normalization, corrVec, [], obj.param.TOF, [], [], [], loopVar, obj.subset - 1);
+            elseif obj.param.SPECT && obj.param.listmode
+                [projectionOptions, projectionX, projectionZ, eventCount, nMeasInput] = selectSPECTListmodeEvents(obj);
+                [y, ~] = forwardProjection(projectionOptions, input, projectionX, projectionZ, eventCount, nMeasInput, ...
+                    obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, [], [], ...
+                    sum(obj.param.summa), loopVar, 0);
+            elseif obj.param.useSubsets
+                if obj.param.implementation == 1 || obj.param.implementation == 4
                     [m_size, xy_index_input, z_index_input, L_input, lor_input, lor2, norm_input, corr_input] = splitInput(obj.param, obj.nMeas, obj.subset, obj.param.xy_index, obj.param.z_index, obj.param.LL, ...
                         obj.param.lor_a, corrVec);
                     [y, ~] = forwardProjection(obj.param, input, obj.x, obj.z, m_size, obj.nMeas(obj.subset), xy_index_input, z_index_input, norm_input, corr_input, L_input, obj.param.TOF, lor2, lor_input, obj.param.summa(obj.subset), loopVar, obj.subset - 1);
-                elseif obj.param.SPECT && obj.param.listmode
-                    % Custom operators receive one subset/frame of event data.
-                    % Give the MEX that matching geometry as a one-partition
-                    % problem so its input and event counts stay aligned.
-                    [projectionOptions, projectionX, projectionZ, eventCount, nMeasInput] = selectSPECTListmodeSubset(obj);
-                    [y, ~] = forwardProjection(projectionOptions, input, projectionX, projectionZ, eventCount, nMeasInput, ...
-                        obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, [], [], ...
-                        sum(obj.param.summa), loopVar, 0);
                 else
                     [y, ~] = forwardProjection(obj.param, input, obj.x, obj.z, obj.nMeas, obj.nMeas, obj.param.xy_index, obj.param.z_index, obj.param.normalization, obj.param.ScatterC, obj.param.LL, obj.param.TOF, [], [], obj.param.summa, loopVar, obj.subset - 1);
                 end
@@ -1531,34 +1531,11 @@ classdef projectorClass
                     else
                         lor2 = [];
                     end
-                    if obj.param.projector_type == 6
-                        koko = obj.nMeas(end);
-                    else
-                        koko = obj.param.totMeas;
-                    end
                     nMeasInput = obj.nMeas(end);
-                    projectionOptions = obj.param;
-                    projectionOptions.sensitivityTimestep = double(obj.timestep) - 1;
-                    projectionX = obj.x;
-                    projectionZ = obj.z;
-                    if obj.param.SPECT && obj.param.listmode && obj.param.partitions > 1 && obj.param.subsets == 1
-                        frameStart = double(obj.nMeas(obj.timestep));
-                        frameEnd = double(obj.nMeas(obj.timestep + 1));
-                        frameCount = frameEnd - frameStart;
-                        projectionX = obj.x(frameStart * 6 + 1 : frameEnd * 6);
-                        projectionZ = obj.z(frameStart * 5 + 1 : frameEnd * 5);
-                        projectionOptions.Nt = 1;
-                        projectionOptions.partitions = 1;
-                        projectionOptions.currentTimestep = 0;
-                        projectionOptions.totMeas = frameCount;
-                        projectionOptions.x = projectionX;
-                        projectionOptions.z = projectionZ;
-                        koko = frameCount;
-                        nMeasInput = int64([0; frameCount]);
-                    elseif obj.param.listmode && obj.param.partitions > 1
+                    if obj.param.listmode && obj.param.partitions > 1
                         nMeasInput = obj.nMeas;
                     end
-                    [y, ~] = forwardProjection(projectionOptions, input, projectionX, projectionZ, koko, nMeasInput, obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, lor2, ...
+                    [y, ~] = forwardProjection(obj.param, input, obj.x, obj.z, obj.param.totMeas, nMeasInput, obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, lor2, ...
                         obj.param.lor_a(:), sum(obj.param.summa), loopVar, 0);
                     if apu > 1
                         obj.param.subsets = apu;
@@ -1658,9 +1635,6 @@ classdef projectorClass
             end
             obj.param.currentSubset = obj.subset - 1;
             obj.param.currentTimestep = obj.timestep - 1;
-            if obj.param.projector_type == 6
-                obj.param.ub = obj.nMeas(obj.subset) + 1;
-            end
             if obj.param.implementation == 3 || obj.param.implementation == 2 || obj.param.implementation == 5 || ismac
                 if ~isa(input,'single')
                     input = single(input);
@@ -1675,23 +1649,34 @@ classdef projectorClass
             if obj.param.verbose > 1
                 disp('Computing backprojection')
             end
-            if obj.param.useSubsets
-                if obj.param.implementation == 1 || obj.param.implementation == 4 || (obj.param.projector_type == 6 && ismac)
+            if obj.param.projector_type == 6
+                [first, last] = measurementRange(obj);
+                obj.param.ub = type6FirstView(obj, first);
+                viewCount = obj.nMeas(last) - obj.nMeas(first);
+                pixelsPerView = double(obj.param.nRowsD) * double(obj.param.nColsD);
+                if numel(input) == pixelsPerView * double(obj.nMeas(end))
+                    input = input(double(obj.nMeas(first)) * pixelsPerView + 1 : double(obj.nMeas(last)) * pixelsPerView);
+                end
+                [f, sensitivity] = backwardProjection(obj.param, input, obj.x, obj.z, viewCount, 0, [], [], ...
+                    obj.param.normalization, corrVec, [], obj.param.TOF, noSensIm, obj.subset - 1);
+                if nargout == 2
+                    varargout{1} = sensitivity;
+                end
+            elseif obj.param.SPECT && obj.param.listmode
+                [projectionOptions, projectionX, projectionZ, eventCount, nMeasInput] = selectSPECTListmodeEvents(obj);
+                [f, sensitivity] = backwardProjection(projectionOptions, input, projectionX, projectionZ, eventCount, nMeasInput, ...
+                    obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, noSensIm, 0);
+                if nargout == 2
+                    varargout{1} = sensitivity;
+                end
+            elseif obj.param.useSubsets
+                if obj.param.implementation == 1 || obj.param.implementation == 4
                     [m_size, xy_index_input, z_index_input, L_input, ~, ~, norm_input, corr_input] = splitInput(obj.param, obj.nMeas, obj.subset, obj.param.xy_index, obj.param.z_index, obj.param.LL, ...
                         obj.param.lor_a, corrVec);
                     if nargout == 2
                         [f, varargout{1}] = backwardProjection(obj.param, input, obj.x, obj.z, m_size, obj.nMeas(obj.subset), xy_index_input, z_index_input, norm_input, corr_input, L_input, obj.param.TOF, noSensIm, obj.subset - 1);
                     else
                         [f, ~] = backwardProjection(obj.param, input, obj.x, obj.z, m_size, obj.nMeas(obj.subset), xy_index_input, z_index_input, norm_input, corr_input, L_input, obj.param.TOF, noSensIm, obj.subset - 1);
-                    end
-                elseif obj.param.SPECT && obj.param.listmode
-                    [projectionOptions, projectionX, projectionZ, eventCount, nMeasInput] = selectSPECTListmodeSubset(obj);
-                    if nargout == 2
-                        [f, varargout{1}] = backwardProjection(projectionOptions, input, projectionX, projectionZ, eventCount, nMeasInput, ...
-                            obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, noSensIm, 0);
-                    else
-                        [f, ~] = backwardProjection(projectionOptions, input, projectionX, projectionZ, eventCount, nMeasInput, ...
-                            obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, noSensIm, 0);
                     end
                 else
                     if nargout == 2
@@ -1706,41 +1691,14 @@ classdef projectorClass
                     apu = obj.param.subsets;
                     obj.param.subsets = 1;
                 end
-                if obj.param.projector_type == 6
-                    koko = obj.nMeas(end);
-                else
-                    koko = obj.param.totMeas;
-                end
                 nMeasInput = obj.nMeas(end);
-                projectionOptions = obj.param;
-                projectionX = obj.x;
-                projectionZ = obj.z;
-                if obj.param.SPECT && obj.param.listmode && obj.param.compute_sensitivity_image
-                    [~, ~, projectionOptions.sensitivityViewWeights] = ...
-                        prepareSPECTListmodeSensitivity(obj.param);
-                    projectionOptions.sensitivityTimestep = double(obj.timestep) - 1;
-                end
-                if obj.param.SPECT && obj.param.listmode && obj.param.partitions > 1 && obj.param.subsets == 1
-                    frameStart = double(obj.nMeas(obj.timestep));
-                    frameEnd = double(obj.nMeas(obj.timestep + 1));
-                    frameCount = frameEnd - frameStart;
-                    projectionX = obj.x(frameStart * 6 + 1 : frameEnd * 6);
-                    projectionZ = obj.z(frameStart * 5 + 1 : frameEnd * 5);
-                    projectionOptions.Nt = 1;
-                    projectionOptions.partitions = 1;
-                    projectionOptions.currentTimestep = 0;
-                    projectionOptions.totMeas = frameCount;
-                    projectionOptions.x = projectionX;
-                    projectionOptions.z = projectionZ;
-                    koko = frameCount;
-                    nMeasInput = int64([0; frameCount]);
-                elseif obj.param.listmode && obj.param.partitions > 1
+                if obj.param.listmode && obj.param.partitions > 1
                     nMeasInput = obj.nMeas;
                 end
                 if nargout == 2
-                    [f, varargout{1}] = backwardProjection(projectionOptions, input, projectionX, projectionZ, koko, nMeasInput, obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, noSensIm, 0);
+                    [f, varargout{1}] = backwardProjection(obj.param, input, obj.x, obj.z, obj.param.totMeas, nMeasInput, obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, noSensIm, 0);
                 else
-                    [f, ~] = backwardProjection(projectionOptions, input, projectionX, projectionZ, koko, nMeasInput, obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, noSensIm, 0);
+                    [f, ~] = backwardProjection(obj.param, input, obj.x, obj.z, obj.param.totMeas, nMeasInput, obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, noSensIm, 0);
                 end
                 if apu > 1
                     obj.param.subsets = apu;
@@ -1851,15 +1809,30 @@ classdef projectorClass
         end
     end
     methods (Access = private)
-        function [projectionOptions, projectionX, projectionZ, eventCount, nMeasInput] = selectSPECTListmodeSubset(obj)
-            if obj.param.partitions > 1
-                timestepIndex = double(obj.timestep) - 1;
+        function [first, last] = measurementRange(obj)
+            subsets = double(obj.param.subsets);
+            first = (double(obj.timestep) - 1) * subsets + 1;
+            if obj.param.useSubsets
+                first = first + double(obj.subset) - 1;
+                last = first + 1;
             else
-                timestepIndex = 0;
+                last = first + subsets;
             end
-            eventIndex = double(obj.subset) - 1 + timestepIndex * double(obj.param.subsets);
-            eventStart = double(obj.nMeas(eventIndex + 1));
-            eventEnd = double(obj.nMeas(eventIndex + 2));
+        end
+
+        function view = type6FirstView(obj, first)
+            offset = obj.nMeas(first);
+            firstFrameViews = obj.nMeas(obj.param.subsets + 1);
+            if ~isfield(obj.param, 'nProjectionsPerFrame') && numel(obj.param.angles) == firstFrameViews
+                offset = mod(offset, firstFrameViews);
+            end
+            view = offset + 1;
+        end
+
+        function [projectionOptions, projectionX, projectionZ, eventCount, nMeasInput] = selectSPECTListmodeEvents(obj)
+            [first, last] = measurementRange(obj);
+            eventStart = double(obj.nMeas(first));
+            eventEnd = double(obj.nMeas(last));
             eventCount = eventEnd - eventStart;
             projectionX = obj.x(eventStart * 6 + 1 : eventEnd * 6);
             projectionZ = obj.z(eventStart * 5 + 1 : eventEnd * 5);
@@ -1873,7 +1846,7 @@ classdef projectorClass
             projectionOptions.subsets = 1;
             projectionOptions.currentSubset = 0;
             projectionOptions.currentTimestep = 0;
-            projectionOptions.sensitivityTimestep = timestepIndex;
+            projectionOptions.sensitivityTimestep = double(obj.timestep) - 1;
             projectionOptions.totMeas = eventCount;
             projectionOptions.x = projectionX;
             projectionOptions.z = projectionZ;

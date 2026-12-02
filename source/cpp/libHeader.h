@@ -622,6 +622,7 @@ struct inputStruct {
     bool PWLS;
     float PWLSElectronicNoise;
     uint32_t curvatureRefresh;
+    uint64_t sizeMaskBP = 0;
 };
 
 void copyStruct(inputStruct& options, structForScalars& inputScalars, Weighting& w_vec, RecMethods& MethodList) {
@@ -1136,6 +1137,7 @@ void copyStruct(inputStruct& options, structForScalars& inputScalars, Weighting&
     }
     else if (inputScalars.maskPriorOnly)
         inputScalars.maskBPZ = options.maskBPZ;
+    inputScalars.size_maskBP = options.sizeMaskBP;
     if (inputScalars.eFOV && inputScalars.useExtendedFOV && !inputScalars.multiResolution)
         w_vec.eFOVIndices = options.eFOVIndices;
     if (inputScalars.useExtendedFOV && !inputScalars.multiResolution)

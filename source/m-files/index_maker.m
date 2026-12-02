@@ -216,7 +216,7 @@ if subsets > 1 && options.subset_type < 8
             pituus = zeros(subsets, options.Nt, 'int64');
             for j=1:options.Nt
                 totLength = options.listmodeIndices(j);
-                val = floor(totLength / subsets);
+                val = idivide(totLength, cast(subsets, 'like', totLength));
                 if mod(totLength, subsets) > 0
                     valEnd = totLength - val * (subsets - 1);
                 else

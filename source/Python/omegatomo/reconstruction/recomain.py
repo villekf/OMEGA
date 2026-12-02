@@ -24,39 +24,89 @@ import warnings
 from ..projector.proj import _copyValue
 
 def _spect_listmode_sensitivity_weights(options, n_views):
+    n_frames = int(options.Nt)
     supplied = np.asarray(getattr(options, 'sensitivityViewWeights', np.empty(0)))
     if supplied.size:
         weights = np.asarray(supplied, dtype=np.float32)
-        if weights.shape != (n_views, int(options.Nt)) or not np.all(np.isfinite(weights)) or np.any(weights < 0):
+        if weights.shape != (n_views, n_frames) or not np.all(np.isfinite(weights)) or np.any(weights < 0):
             raise ValueError('sensitivityViewWeights must be a finite, non-negative nViews-by-Nt array.')
         return np.asfortranarray(weights)
-    if int(options.Nt) == 1:
-        return np.ones((n_views, 1), dtype=np.float32, order='F')
 
-    frame_index = np.asarray(getattr(options, 'temporalBinIndex', np.empty(0))).reshape(-1)
-    if frame_index.size == n_views and np.all(np.isfinite(frame_index)) and np.all(frame_index == np.floor(frame_index)) and np.all((frame_index >= 0) & (frame_index < int(options.Nt))):
-        weights = np.zeros((n_views, int(options.Nt)), dtype=np.float32, order='F')
-        weights[np.arange(n_views), frame_index.astype(np.int64)] = 1
+    def values(name):
+        return np.asarray(getattr(options, name, []), dtype=np.float64).reshape(-1)
+
+    frame_index = values('temporalBinIndex')
+    if frame_index.size:
+        if (frame_index.size != n_views or not np.all(np.isfinite(frame_index))
+                or np.any(frame_index != np.floor(frame_index))
+                or np.any((frame_index < 0) | (frame_index >= n_frames))):
+            raise ValueError('temporalBinIndex must contain one zero-based timeframe index per SPECT sensitivity projection frame.')
+        frame_index = frame_index.astype(np.int64)
+
+    capture_start = values('measurementStartMs')
+    capture_end = values('measurementEndMs')
+    if capture_start.size != n_views:
+        capture_start = values('frameStartMs')
+    if capture_end.size != n_views:
+        capture_end = values('frameEndMs')
+    valid_capture = (n_views > 0 and capture_start.size == capture_end.size == n_views
+                     and np.all(np.isfinite(capture_start)) and np.all(np.isfinite(capture_end))
+                     and np.all(capture_end >= capture_start))
+    gated = getattr(options, 'gated', False) or getattr(options, 'dynamicGated', False)
+    if valid_capture and not gated:
+        frame_start = values('dynamicPartitionStartMs')
+        frame_end = values('dynamicPartitionEndMs')
+        valid_frames = (
+            frame_start.size == frame_end.size == n_frames and np.all(np.isfinite(frame_start))
+            and np.all(frame_end >= frame_start) and np.all(np.diff(frame_start) >= 0)
+        )
+        if not valid_frames:
+            boundaries = values('timeframes')
+            valid_frames = (boundaries.size == n_frames + 1 and np.all(np.isfinite(boundaries[:-1]))
+                            and np.all(np.diff(boundaries) > 0))
+            if valid_frames:
+                boundaries = np.min(capture_start) + boundaries * 1000
+                frame_start, frame_end = boundaries[:-1], boundaries[1:]
+            elif n_frames == 1:
+                frame_start, frame_end = np.array([capture_start.min()]), np.array([capture_end.max()])
+                valid_frames = True
+    else:
+        valid_frames = False
+
+    if valid_frames:
+        duration = capture_end - capture_start
+        overlap = np.maximum(
+            0, np.minimum(capture_end[:, None], frame_end) - np.maximum(capture_start[:, None], frame_start),
+        )
+        weights = np.zeros((n_views, n_frames), dtype=np.float32, order='F')
+        positive = duration > 0
+        weights[positive, :] = overlap[positive, :] / duration[positive, None]
+        zero = np.flatnonzero(~positive)
+        if frame_index.size:
+            weights[zero, frame_index[zero]] = 1
+        else:
+            weights[zero, :] = 1
         return weights
 
-    capture_start = np.asarray(getattr(options, 'measurementStartMs', np.empty(0)), dtype=np.float64).reshape(-1)
-    capture_end = np.asarray(getattr(options, 'measurementEndMs', np.empty(0)), dtype=np.float64).reshape(-1)
-    frame_start = np.asarray(getattr(options, 'dynamicPartitionStartMs', np.empty(0)), dtype=np.float64).reshape(-1)
-    frame_end = np.asarray(getattr(options, 'dynamicPartitionEndMs', np.empty(0)), dtype=np.float64).reshape(-1)
-    if capture_start.size == n_views and capture_end.size == n_views and frame_start.size == int(options.Nt) and frame_end.size == int(options.Nt):
-        duration = capture_end - capture_start
-        if np.all(np.isfinite(capture_start)) and np.all(np.isfinite(capture_end)) and np.all(duration >= 0) and np.all(np.isfinite(frame_start)) and np.all(np.isfinite(frame_end)):
-            overlap = np.maximum(0, np.minimum(capture_end[:, None], frame_end[None, :]) - np.maximum(capture_start[:, None], frame_start[None, :]))
-            weights = np.zeros((n_views, int(options.Nt)), dtype=np.float32, order='F')
-            positive = duration > 0
-            weights[positive, :] = (overlap[positive, :] / duration[positive, None]).astype(np.float32)
-            zero = ~positive
-            if np.any(zero):
-                if frame_index.size != n_views:
-                    raise ValueError('Zero-duration SPECT views require temporalBinIndex for dynamic sensitivity.')
-                for timestep in range(int(options.Nt)):
-                    weights[zero & (frame_index == timestep), timestep] = 1
-            return weights
+    if frame_index.size:
+        duration = values('measurementDurationMs')
+        view_index = values('viewIndex')
+        panel_index = values('DetectorVector')
+        if panel_index.size != n_views:
+            panel_index = values('panelIndex')
+        if panel_index.size != n_views:
+            panel_index = np.zeros(n_views)
+        exposure = np.ones(n_views, dtype=np.float64)
+        if (duration.size == view_index.size == n_views and np.all(np.isfinite(duration))
+                and np.all(duration >= 0) and np.all(np.isfinite(view_index)) and np.all(np.isfinite(panel_index))):
+            _, groups = np.unique(np.column_stack((view_index, panel_index, frame_index)), axis=0, return_inverse=True)
+            group_duration = np.bincount(groups, weights=duration)[groups]
+            np.divide(duration, group_duration, out=exposure, where=group_duration > 0)
+        weights = np.zeros((n_views, n_frames), dtype=np.float32, order='F')
+        weights[np.arange(n_views), frame_index] = exposure
+        return weights
+    if n_frames == 1:
+        return np.ones((n_views, 1), dtype=np.float32, order='F')
     raise ValueError('Dynamic listmode SPECT sensitivity requires view timing, temporalBinIndex, or explicit sensitivityViewWeights.')
 
 def _saved_image_count(options):
@@ -411,6 +461,7 @@ def transferData(options):
         'sizeZ': options.z.size,
         'sizeAtten': options.vaimennus.size,
         'sizeNorm': options.normalization.size,
+        'sizeMaskBP': options.maskBP.size,
         'sizeNormSens': options.normSens.size,
         'sizePSF': options.gaussK.size,
         'sizeXYind': options.xy_index.size,
@@ -1347,12 +1398,10 @@ def reconstructions_main(options):
         # point and the (still flat) output is returned unmodified, exactly as
         # MATLAB's crop would be meaningless on an unreshaped array.
         if options.useEFOV and not options.useMultiResolutionVolumes:
+            startX, startY, startZ = options.eFOVCropStart
             if options.transaxialEFOV:
-                startX = (int(options.Nx[0]) - int(options.NxOrig)) // 2 - int(options.eFOVShift_Nx)
-                startY = (int(options.Ny[0]) - int(options.NyOrig)) // 2 - int(options.eFOVShift_Ny)
                 output = output[startX:startX + int(options.NxOrig), startY:startY + int(options.NyOrig), ...]
             if options.axialEFOV:
-                startZ = (int(options.Nz[0]) - int(options.NzOrig)) // 2 - int(options.eFOVShift_Nz)
                 output = output[:, :, startZ:startZ + int(options.NzOrig), ...]
         if options.subsets == 1 and options.storeFP:
             if int(options.Nt) > 1:

@@ -14,10 +14,15 @@ weights = ones(nRows, nCols, nViews, options.cType);
 if isfield(options, 'useMaskFP') && options.useMaskFP && ...
         isfield(options, 'maskFP') && ~isempty(options.maskFP)
     mask = options.maskFP;
-    if iscell(mask)
+    frameMask = iscell(mask);
+    frameViews = views;
+    if frameMask
         frame = 1;
         if isfield(options, 'currentTimestep'), frame = double(options.currentTimestep) + 1; end
         mask = mask{min(frame, numel(mask))};
+        if isfield(options, 'nProjectionsPerFrame')
+            frameViews = views - sum(double(options.nProjectionsPerFrame(1:frame - 1)));
+        end
     end
     if mod(numel(mask), nDet) ~= 0
         error('type6MeasurementWeights:MaskSize', 'The type-6 FP mask has an invalid size.');
@@ -26,7 +31,7 @@ if isfield(options, 'useMaskFP') && options.useMaskFP && ...
     depth = size(mask, 3);
     if depth == 1
         maskViews = ones(1, nViews);
-    elseif options.SPECT && options.maskFPZ == options.nHeads
+    elseif ~frameMask && options.SPECT && options.maskFPZ == options.nHeads
         detectorVector = double(options.DetectorVector(:));
         geomStart = 0;
         if isfield(options, 'currentTimestep') && isscalar(options.currentTimestep) && options.currentTimestep > 0 && ...
@@ -34,8 +39,8 @@ if isfield(options, 'useMaskFP') && options.useMaskFP && ...
             geomStart = double(options.nMeas(options.currentTimestep + 1));
         end
         maskViews = detectorVector(geomStart + views) + 1;
-    elseif max(views) <= depth
-        maskViews = views;
+    elseif max(frameViews) <= depth
+        maskViews = frameViews;
     elseif depth == nViews
         maskViews = 1:nViews;
     else

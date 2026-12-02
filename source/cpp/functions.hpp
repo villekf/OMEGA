@@ -315,17 +315,8 @@ inline void initializeRHS(AF_im_vectors& vec, const scalarStruct& inputScalars, 
 	vec.rhs_os[timestep][ii].eval();
 }
 
-// The backprojection mask of the SPECT projector type 6 with multi-resolution volumes, for every volume (w_vec.maskBPVol[frame][volume], 0 or 1, the
-// voxels of the volume with x the fastest), made once on the host. The mask is one mask of the whole (total) grid of the reconstruction, which applies
-// to every volume: the union bounding box of the volumes at the voxel size of volume 0 (the grid of options.x0 and of the attenuation map, see
-// buildType6AttenuationVolume), 2D (maskBPZ == 1, the same for every slice) or 3D. A voxel of a volume is inside the mask when its centre, in world
-// coordinates, is in a voxel of the whole-grid mask that is inside: a centre on the boundary of two voxels of the grid takes the one with the higher
-// index (as the nearest-neighbour interpolation of MATLAB does) and a centre outside the grid is outside the mask. The multi-resolution host code of
-// the MATLAB interface of OMEGA can give the masks already as one mask for each volume (the volumes one after the other, always 3D, and one such set
-// for every frame when there is a mask for every frame of a dynamic scan; maskBPZ is then the largest number of slices of the volumes), which is used
-// as it is: that layout is recognised by the number of elements. When the number of elements is not known (size_maskBP 0) the mask is taken to be
-// of the whole grid. Does nothing without multi-resolution volumes (the mask is the one of the volume, see maskBPArray). Returns false (after
-// printing an error) if the mask has neither layout
+// Split packed type-6 masks by frame and volume, or sample the whole-grid mask
+// at the centre of each volume voxel.
 inline bool prepareMaskBPType6(const scalarStruct& inputScalars, Weighting& w_vec) {
 	w_vec.maskBPVol.clear();
 	if (w_vec.maskBP == nullptr || inputScalars.nMultiVolumes == 0)
@@ -340,7 +331,7 @@ inline bool prepareMaskBPType6(const scalarStruct& inputScalars, Weighting& w_ve
 		maxNz = (std::max)(maxNz, static_cast<uint32_t>(inputScalars.Nz[ii]));
 	}
 	const size_t sizeMask = inputScalars.size_maskBP;
-	if (sizeMask >= sumVox && sizeMask % sumVox == 0ULL && inputScalars.maskBPZ > 1U && inputScalars.maskBPZ == maxNz &&
+	if (sizeMask >= sumVox && sizeMask % sumVox == 0ULL && inputScalars.maskBPZ == maxNz &&
 		(sizeMask / sumVox == 1ULL || sizeMask / sumVox == static_cast<size_t>(inputScalars.Nt))) {
 		// One mask for each volume
 		const size_t frames = sizeMask / sumVox;
@@ -424,8 +415,9 @@ inline bool prepareMaskBPType6(const scalarStruct& inputScalars, Weighting& w_ve
 }
 
 inline bool hasPackedSpectMaskBP(const scalarStruct& inputScalars) {
-	return inputScalars.SPECT && inputScalars.projector_type == 2 &&
-		inputScalars.multiResolution && inputScalars.nMultiVolumes > 0 && inputScalars.size_maskBP != 0ULL;
+	return inputScalars.SPECT && inputScalars.FPType <= 2 && inputScalars.BPType <= 2 &&
+		(inputScalars.FPType == 2 || inputScalars.BPType == 2) &&
+		inputScalars.multiResolution && inputScalars.nMultiVolumes > 0;
 }
 
 // Multiplies a flattened (Nx*Ny*Nz) volume by the backprojection mask. The mask is either 2D (Nx x Ny, maskBPZ == 1, applied to every slice)
@@ -442,27 +434,12 @@ inline bool maskBPArray(af::array& maskBP, const scalarStruct& inputScalars, con
 		return true;
 	}
 	const bool mask3D = inputScalars.maskBPZ > 1U;
-	const auto maskElements = [&](const int volume) {
-		return static_cast<size_t>(inputScalars.Nx[volume]) * static_cast<size_t>(inputScalars.Ny[volume]) *
-			(mask3D ? static_cast<size_t>(inputScalars.Nz[volume]) : 1ULL);
-	};
-	const size_t need = maskElements(ii);
+	const size_t need = backprojectionMaskElements(inputScalars, ii);
 	const size_t sizeMask = inputScalars.size_maskBP;
-	size_t offset = 0ULL;
-	if (hasPackedSpectMaskBP(inputScalars)) {
-		size_t frameSize = 0ULL;
-		for (int volume = 0; volume <= inputScalars.nMultiVolumes; ++volume) {
-			if (volume == ii)
-				offset = frameSize;
-			frameSize += maskElements(volume);
-		}
-		if (sizeMask == frameSize * static_cast<size_t>(inputScalars.Nt))
-			offset += static_cast<size_t>(timestep) * frameSize;
-		else if (sizeMask != frameSize) {
-			mexPrint("Unexpected packed SPECT backprojection mask size.\n");
-			return false;
-		}
-	}
+	const size_t frameSize = backprojectionMaskFrameSize(inputScalars);
+	size_t offset = static_cast<size_t>(timestep) * backprojectionMaskFrameStride(inputScalars, frameSize);
+	for (int volume = 0; volume < ii; ++volume)
+		offset += backprojectionMaskElements(inputScalars, volume);
 	if (sizeMask != 0ULL && (offset > sizeMask || need > sizeMask - offset)) {
 		mexPrint("Backprojection mask does not contain the requested volume.\n");
 		return false;

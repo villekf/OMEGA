@@ -490,6 +490,25 @@ typedef struct structForScalars {
 	std::vector<int> padZLo6, padZHi6;
 } scalarStruct;
 
+inline size_t backprojectionMaskDepth(const scalarStruct& s, const size_t volume) {
+	return s.maskBPZ > 1U && s.multiResolution ? s.Nz[volume] : s.maskBPZ;
+}
+
+inline size_t backprojectionMaskElements(const scalarStruct& s, const size_t volume) {
+	return static_cast<size_t>(s.Nx[volume]) * s.Ny[volume] * backprojectionMaskDepth(s, volume);
+}
+
+inline size_t backprojectionMaskFrameSize(const scalarStruct& s) {
+	size_t elements = 0;
+	for (size_t volume = 0; volume <= s.nMultiVolumes; ++volume)
+		elements += backprojectionMaskElements(s, volume);
+	return elements;
+}
+
+inline size_t backprojectionMaskFrameStride(const scalarStruct& s, const size_t frameSize) {
+	return s.Nt > 1 && s.size_maskBP == frameSize * static_cast<size_t>(s.Nt) ? frameSize : 0;
+}
+
 
 // The position of the rotation axis of the gantry (x, y) and of the axial center of the detector (z) in
 // the coordinates of the volumes. The volumes are placed with respect to the absolute origin (the center

@@ -238,6 +238,18 @@ def _resample_image_grid(values, source_shape, source_origin, source_spacing,
     return np.asarray(frames, dtype=values.dtype, order='F')
 
 
+def _reshape_spect_attenuation(attenuation, spatial_shape, frame_count):
+    if attenuation.ndim == 1:
+        maps, extra = divmod(attenuation.size, int(np.prod(spatial_shape)))
+        if extra or maps not in (1, int(frame_count)):
+            raise ValueError('Flattened attenuation must match the image grid for one static frame or Nt dynamic frames.')
+        shape = spatial_shape if maps == 1 else spatial_shape + (maps,)
+        return attenuation.reshape(shape, order='F')
+    if attenuation.ndim == 3 or (attenuation.ndim == 4 and attenuation.shape[3] in (1, int(frame_count))):
+        return attenuation
+    raise ValueError('SPECT attenuation must contain one static map or Nt dynamic maps.')
+
+
 def _prepare_image_domain_attenuation(options):
     """Normalize image-domain attenuation to full-FOV, time-contiguous maps.
 
@@ -326,10 +338,8 @@ def _prepare_image_domain_attenuation(options):
                 attenuation, map_shape, map_origin, map_spacing,
                 target_shape, target_origin, target_spacing,
             )
-        if attenuation.ndim in (1, 3):
+        if n_frames == 1:
             prepared = prepared[..., 0]
-        if prepared.ndim == 1:
-            prepared = np.reshape(prepared, target_shape, order='F')
         if getattr(options, 'offangle', 0) != 0:
             from skimage.transform import rotate
             if prepared.ndim == 4:
@@ -461,9 +471,7 @@ def _prepare_image_domain_attenuation(options):
                                    for axis in ('bx', 'by', 'bz')]], dtype=np.float32)
 
     if attenuation.ndim == 1:
-        if attenuation.size != int(np.prod(input_fine_shape)):
-            raise ValueError('A flattened image-domain attenuation map must match the full-FOV fine-grid size.')
-        attenuation = attenuation.reshape(input_fine_shape, order='F')
+        attenuation = _reshape_spect_attenuation(attenuation, input_fine_shape, options.Nt)
     if attenuation.ndim == 3:
         frames = attenuation[..., np.newaxis]
         dynamic = False
@@ -1406,29 +1414,34 @@ def loadCorrections(options):
                                          getattr(options, 'useMultiResolutionVolumes', False) and
                                          int(getattr(options, 'nMultiVolumes', 0)) > 0)
         if options.CT_attenuation and not defer_multires_attenuation:
+            spatial_shape = tuple(int(v[0]) for v in (options.Nx, options.Ny, options.Nz))
+            if options.SPECT:
+                options.vaimennus = _reshape_spect_attenuation(options.vaimennus, spatial_shape, options.Nt)
             if options.vaimennus.ndim == 1:
                 size_mismatch = options.vaimennus.shape[0] != options.N[0]
             else:
-                size_mismatch = (not options.vaimennus.shape[0] == options.Nx[0] or not options.vaimennus.shape[1] == options.Ny[0].item() or not options.vaimennus.shape[2] == options.Nz[0].item())
+                size_mismatch = options.vaimennus.shape[:3] != spatial_shape
             if size_mismatch:
                 if options.vaimennus.shape[0] != options.N[0]:
                     print('Error: Attenuation data is of different size than the reconstructed image. Attempting resize!')
                     if options.vaimennus.ndim == 1:
                         raise ValueError('The attenuation image should be a 3D volume in order for the resize to work properly!')
                     from scipy.ndimage import zoom
-                    options.vaimennus = zoom(options.vaimennus, (options.Nx[0] / options.vaimennus.shape[0], options.Ny[0] / options.vaimennus.shape[1], options.Nz[0] / options.vaimennus.shape[2]))
-                    if (not options.vaimennus.shape[0] == options.Nx[0] or not options.vaimennus.shape[1] == options.Ny[0].item() or not options.vaimennus.shape[2] == options.Nz[0].item()) and not options.vaimennus.size == options.N[0]:
+                    factors = tuple(target / source for target, source in zip(spatial_shape, options.vaimennus.shape[:3]))
+                    options.vaimennus = zoom(options.vaimennus, factors + (1,) * (options.vaimennus.ndim - 3))
+                    if options.vaimennus.shape[:3] != spatial_shape and options.vaimennus.size != options.N[0]:
                         raise ValueError('Error: Attenuation data is of different size than the reconstructed image. Automatic resize failed.')
+            transform_shape = spatial_shape + options.vaimennus.shape[3:]
             if options.rotateAttImage != 0:
-                atn = np.reshape(options.vaimennus, (options.Nx[0].item(), options.Ny[0].item(), options.Nz[0].item()), order='F')
+                atn = np.reshape(options.vaimennus, transform_shape, order='F')
                 atn = np.rot90(atn,options.rotateAttImage)
                 options.vaimennus = atn
             if options.flipAttImageXY:
-                atn = np.reshape(options.vaimennus, (options.Nx[0].item(), options.Ny[0].item(), options.Nz[0].item()), order='F')
+                atn = np.reshape(options.vaimennus, transform_shape, order='F')
                 atn = np.fliplr(atn)
                 options.vaimennus = atn
             if options.flipAttImageZ:
-                atn = np.reshape(options.vaimennus, (options.Nx[0].item(), options.Ny[0].item(), options.Nz[0].item()), order='F')
+                atn = np.reshape(options.vaimennus, transform_shape, order='F')
                 atn = np.flip(atn,2)
                 options.vaimennus = atn
         # attIncm (1/cm to 1/mm) applies only to attenuation images. A measurement-domain (sinogram) attenuation

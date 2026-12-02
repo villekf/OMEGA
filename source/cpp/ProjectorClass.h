@@ -4422,11 +4422,18 @@ public:
 		size_t vecSize = 1;
 		if ((inputScalars.PET || inputScalars.CT || inputScalars.SPECT) && inputScalars.listmode == 0)
 			vecSize = static_cast<size_t>(inputScalars.nRowsD) * static_cast<size_t>(inputScalars.nColsD);
-		const size_t maskPriorDepth = inputScalars.multiResolution
-			? static_cast<size_t>(inputScalars.Nz[0])
-			: static_cast<size_t>(inputScalars.maskBPZ);
-		const size_t maskPriorBytes = sizeof(uint8_t) * static_cast<size_t>(inputScalars.Nx[0]) *
-			static_cast<size_t>(inputScalars.Ny[0]) * maskPriorDepth;
+		const size_t maskPriorDepth = backprojectionMaskDepth(inputScalars, 0);
+		const size_t maskPriorBytes = sizeof(uint8_t) * backprojectionMaskElements(inputScalars, 0);
+		size_t maskBPFrameStride = 0;
+		if (inputScalars.maskBP && inputScalars.projector_type != 6) {
+			const size_t frameSize = backprojectionMaskFrameSize(inputScalars);
+			maskBPFrameStride = backprojectionMaskFrameStride(inputScalars, frameSize);
+			if (w_vec.maskBP == nullptr ||
+				(inputScalars.size_maskBP != 0 && inputScalars.size_maskBP != frameSize && maskBPFrameStride == 0)) {
+				mexPrint("maskBP must contain one packed mask or one packed mask per timestep.\n");
+				return (STATUS_t)(-1);
+			}
+		}
 		// Check for the correct size of the inputs
 		{
 			bool missing = false;
@@ -4764,14 +4771,12 @@ public:
 				memAlloc.TOF = true;
 			}
 			const auto maskBPFlags = (inputScalars.BPType == 4 && !inputScalars.CT) ? BACKEND_TEXTURE_NORMALIZED : BACKEND_TEXTURE_READ_AS_INTEGER;
-			size_t maskBPTextureOffset = 0ULL;
 			for (uint32_t timestep = 0; timestep < inputScalars.Nt; timestep++) {
 				if (inputScalars.maskBP) {
+					size_t maskBPTextureOffset = timestep * maskBPFrameStride;
 					for (size_t volume = 0; volume < inputScalars.nMultiVolumes + 1; volume++) {
-						const size_t maskBPDepth = inputScalars.maskBPZ > 1U
-							? (inputScalars.multiResolution ? static_cast<size_t>(inputScalars.Nz[volume]) : static_cast<size_t>(inputScalars.maskBPZ))
-							: 1ULL;
-						const size_t maskBPElements = static_cast<size_t>(inputScalars.Nx[volume]) * static_cast<size_t>(inputScalars.Ny[volume]) * maskBPDepth;
+						const size_t maskBPDepth = backprojectionMaskDepth(inputScalars, volume);
+						const size_t maskBPElements = backprojectionMaskElements(inputScalars, volume);
 						if (inputScalars.useBuffers) {
 							ALLOC_BUFFER(d_maskBPB[timestep][volume], CL_MEM_READ_ONLY, sizeof(uint8_t) * maskBPElements);
 						}
@@ -5110,14 +5115,11 @@ public:
 			if (DEBUG) {
 				mexPrint("Timestep phase\n");
 			}
-			size_t maskBPBufferOffset = 0ULL;
 			for (uint32_t timestep = 0; timestep < inputScalars.Nt; timestep++) {
 				if (inputScalars.maskBP) {
+					size_t maskBPBufferOffset = timestep * maskBPFrameStride;
 					for (size_t volume = 0; volume < inputScalars.nMultiVolumes + 1; volume++) {
-						const size_t maskBPDepth = inputScalars.maskBPZ > 1U
-							? (inputScalars.multiResolution ? static_cast<size_t>(inputScalars.Nz[volume]) : static_cast<size_t>(inputScalars.maskBPZ))
-							: 1ULL;
-						const size_t maskBPElements = static_cast<size_t>(inputScalars.Nx[volume]) * static_cast<size_t>(inputScalars.Ny[volume]) * maskBPDepth;
+						const size_t maskBPElements = backprojectionMaskElements(inputScalars, volume);
 						if (inputScalars.useBuffers) {
 							WRITE_BUFFER(d_maskBPB[timestep][volume], sizeof(uint8_t) * maskBPElements, &w_vec.maskBP[maskBPBufferOffset]);
 							CHECK(status, "\n", (STATUS_t)(-1));

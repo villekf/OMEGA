@@ -163,6 +163,19 @@ def _resampleArray(data, endRows, endCols, outRows, outCols):
     return np.asfortranarray(result)
 
 
+def _resampleDetectorMask(mask, outRows, outCols, rowRatio, colRatio):
+    indices = [
+        np.floor((np.arange(count) + 0.5 - count / 2.) * ratio + size / 2.).astype(np.intp)
+        for size, count, ratio in zip(mask.shape, (outRows, outCols), (rowRatio, colRatio))
+    ]
+    rows, cols = indices
+    validRows = (rows >= 0) & (rows < mask.shape[0])
+    validCols = (cols >= 0) & (cols < mask.shape[1])
+    result = np.zeros((outRows, outCols, mask.shape[2]), dtype=np.uint8, order='F')
+    result[np.ix_(validRows, validCols)] = mask[np.ix_(rows[validRows], cols[validCols])] != 0
+    return result
+
+
 def _firstArray(value):
     """The first non-empty ndarray found in a (nested) list/tuple, or None."""
     if isinstance(value, np.ndarray):
@@ -185,7 +198,8 @@ def _resampleType6Measurements(options):
 
     The following are resampled when they have the measurement grid (first two dimensions equal to that of
     options.SinM): options.SinM, options.ScatterC (a single array or the DEW/TEW energy window list, also
-    per-timestep lists) and options.SinDelayed. Dynamic data (a list of frames or a 4-D array) is supported.
+    per-timestep lists) and options.SinDelayed. Forward mask planes use nearest-neighbor sampling on the
+    same grid. Dynamic data (a list of frames or a 4-D array) is supported.
     Integer data is returned as float32 (resampled counts are not integers).
 
     This must run before parseInputs(). The built-in reconstruction may call it after addProjector() when it
@@ -195,7 +209,7 @@ def _resampleType6Measurements(options):
     Parameters
     ----------
     options : class object
-        The (private copy of the) OMEGA options. Modified: SinM, ScatterC, SinDelayed, nRowsD, nColsD.
+        The (private copy of the) OMEGA options.
     """
     if getattr(options, '_type6MeasurementsResampled', False):
         return
@@ -279,14 +293,8 @@ def _resampleType6Measurements(options):
         newRows, newCols = max(1, newRows), max(1, newCols)
         canvasRows, canvasCols = max(nx, newRows), max(nz, newCols)
         rowStart, colStart = (canvasRows - newRows) // 2, (canvasCols - newCols) // 2
-        if canvasRows == nx:
-            endRows = FOVx / dPitchX
-        else:
-            endRows = float(matlabRound(canvasRows * (FOVx / nx) / dPitchX))
-        if canvasCols == nz:
-            endCols = axialFOV / dPitchY
-        else:
-            endCols = float(matlabRound(canvasCols * (axialFOV / nz) / dPitchY))
+        endRows = canvasRows * (FOVx / nx) / dPitchX
+        endCols = canvasCols * (axialFOV / nz) / dPitchY
         outputRows, outputCols = canvasRows, canvasCols
     else:
         newRows, newCols = nx, nz
@@ -313,6 +321,17 @@ def _resampleType6Measurements(options):
                     value = value[rowStart:rowStart + newRows, colStart:colStart + newCols, ...]
                 return np.asfortranarray(value)
         return value
+
+    if getattr(options, 'useMaskFP', False):
+        mask = np.asarray(options.maskFP)
+        planes = int(options.maskFPZ)
+        if mask.size != measRows * measCols * planes:
+            raise ValueError('The type-6 forward mask must match the input detector dimensions and maskFPZ.')
+        mask = mask.reshape((measRows, measCols, planes), order='F')
+        mask = _resampleDetectorMask(
+            mask, outputRows, outputCols, endRows / outputRows, endCols / outputCols,
+        )
+        options.maskFP = np.asfortranarray(mask[rowStart:rowStart + newRows, colStart:colStart + newCols])
 
     if getattr(options, 'verbose', 1) > 0:
         suffix = ' (off-centre detector window)' if offCentre else ''

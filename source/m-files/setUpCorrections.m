@@ -359,16 +359,23 @@ if options.useEFOV
         % This is for non-multiresolution case
         % The idea is that priors/regularization is not computed in the
         % extended region
+        fullSize = double([options.Nx, options.Ny, options.Nz]);
+        originalSize = double([options.NxOrig, options.NyOrig, options.NzOrig]);
+        spacing = double([options.FOVa_x, options.FOVa_y, options.axial_fov]) ./ fullSize;
+        added = fullSize - originalSize;
+        first = 1 + max(0, min(added, round(added / 2 - double(options.eFOVShift(:).') ./ spacing)));
+        options.eFOVCropStart = first;
         if ~isfield(options, 'eFOVIndices') || numel(options.eFOVIndices) < 1
-            options.eFOVIndices = zeros(options.Nz,1);
-            options.eFOVIndices(((options.Nz - options.NzOrig)/2 + 1 - options.eFOVShift_Nz) : (end - (options.Nz - options.NzOrig)/2 - options.eFOVShift_Nz)) = 1;
+            options.eFOVIndices = zeros(options.Nz,1,'uint8');
+            options.eFOVIndices(first(3) + (0 : double(options.NzOrig) - 1)) = 1;
         end
         options.eFOVIndices = uint8(options.eFOVIndices);
         options.NzPrior = sum(options.eFOVIndices);
         options.maskPrior = zeros(options.Nx, options.Ny, 'uint8');
-        options.maskPrior(((options.Nx - options.NxOrig)/2 + 1 - options.eFOVShift_Nx) : (end - (options.Nx - options.NxOrig)/2 - options.eFOVShift_Nx), ((options.Ny - options.NyOrig)/2 + 1 - options.eFOVShift_Ny) : (end - (options.Ny - options.NyOrig)/2 - options.eFOVShift_Ny)) = uint8(1);
-        options.NxPrior = sum(options.maskPrior(:,round(end/2)));
-        options.NyPrior = sum(options.maskPrior(round(end/2),:));
+        options.maskPrior(first(1) + (0 : double(options.NxOrig) - 1), ...
+            first(2) + (0 : double(options.NyOrig) - 1)) = 1;
+        options.NxPrior = options.NxOrig;
+        options.NyPrior = options.NyOrig;
         if options.useMaskBP || options.usePriorMask
             options.maskPrior = options.maskPrior - uint8(~options.maskBP);
         end

@@ -837,10 +837,11 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 	// The projector type 6 applies the multiplicative corrections from the host arrays (see type6Weights)
 	w_vec.normHost = norm;
 	w_vec.corrHost = extraCorr;
-	// The backprojection mask of the type-6 projector for every volume of a multi-resolution reconstruction, made once from the mask of the whole grid
 	if (inputScalars.projector_type == 6 && w_vec.maskBP != nullptr) {
 		if (!prepareMaskBPType6(inputScalars, w_vec))
 			return -1;
+		if (!w_vec.maskBPVol.empty() && w_vec.maskPrior == w_vec.maskBP)
+			w_vec.maskPrior = w_vec.maskBPVol.front().front().data();
 	}
 
 

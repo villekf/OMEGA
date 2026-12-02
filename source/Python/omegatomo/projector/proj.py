@@ -1241,14 +1241,16 @@ class projectorClass:
                 self.listmode = 1
                 if self.subsets == 1 and self.subsetType not in (0, 1, 3):
                     self.subsetType = 1
-                if isinstance(self.SinM, list):
-                    self.Nt = len(self.SinM)
-                projection_counts = np.asarray(
-                    getattr(self, 'nProjectionsPerFrame', getattr(self, 'nProjectionsPerPartition', [self.nProjections])),
-                    dtype=np.int64,
-                ).reshape(-1)
-                if projection_counts.size == 0 or np.any(projection_counts < 1):
+                self.Nt = self._earlyFrameCount()
+                projection_counts = np.asarray(self.nProjectionsPerFrame).reshape(-1)
+                if projection_counts.size == 0:
+                    projection_counts = np.asarray(getattr(self, 'nProjectionsPerPartition', [])).reshape(-1)
+                if projection_counts.size == 0:
+                    projection_counts = np.full(self.Nt, self.nProjections)
+                if (projection_counts.size != self.Nt or not np.all(np.isfinite(projection_counts))
+                        or np.any(projection_counts < 1) or np.any(projection_counts != np.floor(projection_counts))):
                     raise ValueError('Listmode SPECT needs a positive projection-frame count for every timeframe.')
+                projection_counts = projection_counts.astype(np.int64)
                 self.nProjectionsPerFrame = projection_counts
                 total_projections = int(np.sum(projection_counts))
                 if self.angles.size != total_projections or self.radiusPerProj.size != total_projections:
@@ -1303,14 +1305,18 @@ class projectorClass:
                 self.useMultiResolutionVolumes and self.SPECT and self.attenuation_correction and
                 self.CT_attenuation
             ):
+                from ..reconstruction.prepass import _reshape_spect_attenuation
+                spatial_shape = tuple(int(np.asarray(v).flat[0]) for v in (self.Nx, self.Ny, self.Nz))
+                self.vaimennus = _reshape_spect_attenuation(self.vaimennus, spatial_shape, self._earlyFrameCount())
                 if self.offangle != 0:
                     from skimage.transform import rotate
-                    self.vaimennus = rotate(self.vaimennus, self.offangle)
-                if self.vaimennus.ndim == 1:
-                    Nx = self.Nx[0].item() if isinstance(self.Nx, np.ndarray) else self.Nx
-                    Ny = self.Ny[0].item() if isinstance(self.Ny, np.ndarray) else self.Ny
-                    Nz = self.Nz[0].item() if isinstance(self.Nz, np.ndarray) else self.Nz
-                    self.vaimennus = np.reshape(self.vaimennus, (Nx, Ny, Nz), order='F')
+                    if self.vaimennus.ndim == 4:
+                        self.vaimennus = np.stack(
+                            [rotate(frame, self.offangle) for frame in np.moveaxis(self.vaimennus, -1, 0)],
+                            axis=-1,
+                        )
+                    else:
+                        self.vaimennus = rotate(self.vaimennus, self.offangle)
                 if self.flipImageX:
                     self.vaimennus = np.flip(self.vaimennus, 1)
                 if self.flipImageY:
@@ -1406,7 +1412,7 @@ class projectorClass:
         # collapsing NSinos/TotSinos here instead would change what OMEGAErrorCheck's OTHER
         # checks (e.g. span vs. ring_difference, which relies on seeing NSinos still at its
         # pre-list-mode value) observe, so only self.listmode is set early.
-        self.listmode = 1 if (self._isListModeCandidate() or self.useIndexBasedReconstruction) else 0
+        self.listmode = 1 if (spect_event_listmode or self._isListModeCandidate() or self.useIndexBasedReconstruction) else 0
         # ordinaryPoisson is an internal flag that is always derived here (a value cached by an earlier
         # addProjector() call must not survive a change of corrections_during_reconstruction).
         # OMEGAErrorCheck() may set it to False for the algorithms that precorrect the data
@@ -3242,25 +3248,23 @@ class projectorClass:
                     self.NyPrior = self.Ny[0].item()
                     self.NzPrior = self.Nz[0].item()
             else:
-                # The regularization is not computed in the extended region: the number of padded voxels per side
-                # is (N - NOrig) // 2 and the prior region is [pad, N - pad) (0-based), as in MATLAB setUpCorrections.m
                 NxE = int(np.asarray(self.Nx).ravel()[0])
                 NyE = int(np.asarray(self.Ny).ravel()[0])
                 NzE = int(np.asarray(self.Nz).ravel()[0])
-                padX = (NxE - int(self.NxOrig)) // 2
-                padY = (NyE - int(self.NyOrig)) // 2
-                padZ = (NzE - int(self.NzOrig)) // 2
+                full_shape = np.array((NxE, NyE, NzE))
+                spacing = np.array((self.FOVa_x, self.FOVa_y, self.axial_fov)) / full_shape
+                added = full_shape - (self.NxOrig, self.NyOrig, self.NzOrig)
+                first = matlabRound(added / 2. - np.asarray(self.eFOVShift) / spacing)
+                self.eFOVCropStart = np.clip(first, 0, added).astype(np.intp)
+                startX, startY, startZ = self.eFOVCropStart
                 if self.eFOVIndices.size < 1:
                     self.eFOVIndices = np.zeros((NzE,1), dtype=np.uint8)
-                    startZ = padZ - int(self.eFOVShift_Nz)
                     self.eFOVIndices[startZ : startZ + int(self.NzOrig)] = 1
                 self.NzPrior = np.sum(self.eFOVIndices, dtype=np.uint32)
                 self.maskPrior = np.zeros((NxE, NyE), dtype=np.uint8)
-                startX = padX - int(self.eFOVShift_Nx)
-                startY = padY - int(self.eFOVShift_Ny)
                 self.maskPrior[startX : startX + int(self.NxOrig), startY : startY + int(self.NyOrig)] = 1
-                self.NxPrior = np.sum(self.maskPrior[:,int(matlabRound(self.maskPrior.shape[1]/2))], dtype=np.uint32)
-                self.NyPrior = np.sum(self.maskPrior[int(matlabRound(self.maskPrior.shape[0]/2)),:], dtype=np.uint32)
+                self.NxPrior = self.NxOrig
+                self.NyPrior = self.NyOrig
                 if self.useMaskBP or self.usePriorMask:
                     # MATLAB: maskPrior - uint8(~maskBP), saturating at 0. A 3D maskBP expands the 2D maskPrior along z
                     maskBPE = np.asarray(self.maskBP)
@@ -3777,4 +3781,5 @@ class projectorClass:
             ('PWLS', ctypes.c_bool),
             ('PWLSElectronicNoise', ctypes.c_float),
             ('curvatureRefresh', ctypes.c_uint32),
+            ('sizeMaskBP', ctypes.c_uint64),
         ]
