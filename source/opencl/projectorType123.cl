@@ -136,8 +136,8 @@ void projectorType123(
 #endif
 	CLGLOBAL CAST* d_Summ [[buffer(12)]], // Adjust buffer index in host code
 #if defined(SUBSETS) && !defined(LISTMODE)
-	CONSTANT uint* d_xyindex [[buffer(13)]],
-	CONSTANT ushort* d_zindex [[buffer(14)]], 
+	const CLGLOBAL uint* d_xyindex [[buffer(13)]],
+	const CLGLOBAL ushort* d_zindex [[buffer(14)]],
 #endif
 #if defined(INDEXBASED) && defined(LISTMODE) && !defined(SENS)
 	CONSTANT ushort* trIndex [[buffer(15)]],
@@ -598,7 +598,7 @@ void projectorType123(
 #ifdef SPECT
 	FLOAT rayDepthOffset = FLOAT_ZERO;
 #if defined(ORTH)
-	FLOAT spectNormalizationLength = FLOAT_ZERO;
+	FLOAT3 collimatorOrigin;
 #endif
 #endif
 	// Load the next detector index
@@ -609,35 +609,19 @@ void projectorType123(
 #endif
 	);
 #elif defined(SPECT) && (!defined(LISTMODE) || defined(SENS)) && !defined(PET) // SPECT data
-#if defined(ORTH)
-    FLOAT3 collimatorOrigin;
-#endif
 	getDetectorCoordinatesSPECT(d_xy, d_z, &s, &d, i, d_size_x, d_sizey, crystalSize, d_rayShiftsDetector, d_rayShiftsSource, d_detectorVector, lor, ellipseCenter, ellipseRadii, ellipsePower, &rayDepthOffset
 #if defined(ORTH)
         , &collimatorOrigin
 #endif
     );
-#if defined(ORTH)
-    spectNormalizationLength = LENGTH(d - s);
-    if (spectNormalizationLength <= FLOAT_ZERO) {
-#ifdef N_RAYS
-        continue;
-#else
-        return;
-#endif
-    }
-    s = collimatorOrigin;
-    // The ODRT depth coordinate now starts at the original collimator source;
-    // the ellipse-entry offset is only needed while s remains clipped.
-    rayDepthOffset = FLOAT_ZERO;
-#endif
 #elif defined(LISTMODE) && !defined(SENS) // Listmode data
 #if defined(SPECT)
 	getDetectorCoordinatesListmodeSPECT(d_xy, d_z, d_rayShiftsDetector, d_rayShiftsSource,
-		&s, &d, idx, d_size_x, d_sizey, lor, ellipseCenter, ellipseRadii, ellipsePower, &rayDepthOffset);
+		&s, &d, idx, d_size_x, d_sizey, lor, ellipseCenter, ellipseRadii, ellipsePower, &rayDepthOffset
 #if defined(ORTH)
-	spectNormalizationLength = LENGTH(d - s);
+		, &collimatorOrigin
 #endif
+	);
 #elif defined(INDEXBASED)
 	getDetectorCoordinatesListmode(d_xy, d_z, trIndex, axIndex, &s, &d, idx
 #if defined(N_RAYS)
@@ -675,6 +659,24 @@ void projectorType123(
 		, d_sizey, d_size_x
 #endif
 	);
+#endif
+#if defined(SPECT) && defined(ORTH)
+	const FLOAT spectNormalizationLength = LENGTH(d - s);
+#if (!defined(CT) && !defined(PET)) || (defined(LISTMODE) && !defined(SENS))
+	if (spectNormalizationLength <= FLOAT_ZERO)
+#ifdef N_RAYS
+		continue;
+#else
+		return;
+#endif
+	// Trace from the collimator to the farther end of the clipped chord.
+	const FLOAT3 toEntry = s - collimatorOrigin;
+	const FLOAT3 toExit = d - collimatorOrigin;
+	if (dot(toEntry, toEntry) > dot(toExit, toExit))
+		d = s;
+	s = collimatorOrigin;
+	rayDepthOffset = FLOAT_ZERO;
+#endif
 #endif
 	// Calculate the x, y and z distances of the detector pair
 	FLOAT3 diff = d - s;
@@ -1922,28 +1924,6 @@ void projectorType123(
 // #if (defined(SPECT) && !defined(ORTH)) // Ray length inside BP mask
 // 		temp /= L_SPECT;
 // #endif
-#if defined(SPECT) && defined(ORTH) && !defined(VOL)
-            temp = FLOAT_ONE;
-#if defined(TOTLENGTH)
-            temp /= spectNormalizationLength;
-#endif
-            temp *= d_d.x * d_d.y * d_d.z;
-#if defined(FP) && defined(TOTLENGTH)
-            // The geometry-only reset above supplies the final FP scale.
-            // Restore detector factors here: unlike BP, FP applies `temp`
-            // only after the voxel traversal in forwardProjectAF.
-#ifdef NORM
-            temp *= local_norm;
-#endif
-#ifdef SCATTER
-            temp *= local_scat;
-#endif
-            temp *= global_factor;
-#ifdef ATNM
-            temp *= d_atten[idx];
-#endif
-#endif
-#endif
 #if !defined(TOTLENGTH) && !defined(CT) && defined(FP)
 			if (LL == 0.f)
 				LL = L;

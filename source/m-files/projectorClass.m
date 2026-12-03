@@ -441,13 +441,13 @@ classdef projectorClass
                     % Pad or trim the detector image to the FOV, or resample it, and resample it to the voxel lattice of the image. A FOV
                     % that is not a whole number of detector pixels is resampled directly (see resizeType6Sinogram)
                     if iscell(obj.param.SinM)
-                        for partition = 1:obj.param.partitions
+                        for partition = 1:numel(obj.param.SinM)
                             obj.param.SinM{partition} = resizeType6Sinogram(obj.param.SinM{partition}, endSinogramRows, endSinogramCols, sinogramSizeRows, sinogramSizeCols);
                             if obj.param.cropProjections
                                 obj.param.SinM{partition} = obj.param.SinM{partition}(rowWindow, colWindow, :, :); % Keep only the detector window
                             end
                         end
-                    else
+                    elseif ~isempty(obj.param.SinM)
                         obj.param.SinM = resizeType6Sinogram(obj.param.SinM, endSinogramRows, endSinogramCols, sinogramSizeRows, sinogramSizeCols);
                         if obj.param.cropProjections
                             obj.param.SinM = obj.param.SinM(rowWindow, colWindow, :, :); % Keep only the detector window (all the frames of a 4D array)
@@ -1201,19 +1201,18 @@ classdef projectorClass
                             x_det = x_det(:);
                             z_det = z_det(:);
                         else
-                            x_det = reshape(x_det, 6, obj.param.nProjections, obj.param.partitions);
-                            x_det = x_det(:,obj.index, :);
+                            x_det = reshape(x_det, 6, obj.param.nProjections, []);
+                            x_det = x_det(:, obj.index, :);
                             x_det = x_det(:);
-                        end
-                        if obj.param.pitch
-                            z_det = reshape(z_det, 6, obj.param.nProjections);
-                            z_det = z_det(:,obj.index);
-                            z_det = z_det(:);
-                        elseif obj.param.useHelical
-                            z_det = z_det(obj.index);
-                        elseif ~(obj.param.SPECT && isfield(obj.param, 'nProjectionsPerFrame'))
-                            z_det = reshape(z_det, 2, obj.param.nProjections, obj.param.partitions);
-                            z_det = z_det(:,obj.index, :);
+                            if obj.param.pitch
+                                zStride = 6;
+                            elseif obj.param.useHelical
+                                zStride = 1;
+                            else
+                                zStride = 2;
+                            end
+                            z_det = reshape(z_det, zStride, obj.param.nProjections, []);
+                            z_det = z_det(:, obj.index, :);
                             z_det = z_det(:);
                         end
                     else
@@ -1221,12 +1220,10 @@ classdef projectorClass
                         z_det = z_det(:,obj.index);
                         z_det = z_det(:);
                     end
-                    if obj.param.CT
-                        if ~obj.param.useHelical
-                        %     obj.param.uV = obj.param.uV(obj.index);
-                        % else
-                            obj.param.uV = obj.param.uV(:,obj.index);
-                        end
+                    if obj.param.CT && ~obj.param.useHelical && isfield(obj.param, 'uV') && ~isempty(obj.param.uV)
+                        uvSize = size(obj.param.uV);
+                        uv = reshape(obj.param.uV, uvSize(1), obj.param.nProjections, []);
+                        obj.param.uV = reshape(uv(:, obj.index, :), uvSize);
                     end
                 end
             end
@@ -1837,7 +1834,8 @@ classdef projectorClass
             projectionX = obj.x(eventStart * 6 + 1 : eventEnd * 6);
             projectionZ = obj.z(eventStart * 5 + 1 : eventEnd * 5);
             projectionOptions = obj.param;
-            if obj.param.SPECT && obj.param.compute_sensitivity_image
+            if obj.param.SPECT && obj.param.compute_sensitivity_image && ...
+                    isfield(obj.param, 'listmodeSensitivityBackprojection') && obj.param.listmodeSensitivityBackprojection
                 [~, ~, projectionOptions.sensitivityViewWeights] = ...
                     prepareSPECTListmodeSensitivity(obj.param);
             end

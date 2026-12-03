@@ -493,6 +493,7 @@ if ismember(options.param.implementation, [1, 4, 5])
             % Summ = S / subsets + epps
             listModeSens = options.param.implementation == 4 && options.param.listmode > 0 && options.param.compute_sensitivity_image ...
                 && ~options.param.CT && ~options.param.SPECT;
+            options.param.listmodeSensitivityBackprojection = options.param.compute_sensitivity_image;
             if listModeSens
                 if (options.param.verbose >= 3)
                     disp("Starting computation of the list-mode sensitivity image (D)");
@@ -574,6 +575,7 @@ if ismember(options.param.implementation, [1, 4, 5])
                     disp("Sensitivity image D computed");
                 end
             end
+            options.param.listmodeSensitivityBackprojection = false;
             % Compute the measurement sensitivity image for each subset
             if (computeM && llo == 1)
                 if (options.param.verbose >= 3)

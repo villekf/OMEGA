@@ -1361,7 +1361,7 @@ class projectorClass:
             self.dPitchY = self.dPitchX
         if self.cr_p > 0. and self.cr_pz == 0.:
             self.cr_pz = self.cr_p
-        if not self.SPECT and self.cr_p == 0. and self.dPitchX > 0.:
+        if self.cr_p == 0. and self.dPitchX > 0.:
             self.cr_p = self.dPitchX
         if self.cr_pz == 0. and self.dPitchY > 0.:
             self.cr_pz = self.dPitchY
@@ -1471,6 +1471,10 @@ class projectorClass:
             self.sigma_x = 0.
         compact_mask_size = self.nRowsD * self.nColsD * self.nHeads if self.SPECT else -1
         valid_projection_mask_sizes = (self.nRowsD * self.nColsD, self.nRowsD * self.nColsD * self.nProjections, compact_mask_size)
+        if (self.CT or self.SPECT) and not self.listmode:
+            frame_counts = np.asarray(self.nProjectionsPerFrame)
+            total_projections = int(frame_counts.sum()) if frame_counts.size else int(self.nProjections) * self._earlyFrameCount()
+            valid_projection_mask_sizes += (self.nRowsD * self.nColsD * total_projections,)
         if self.maskFP.size > 1 and ((not(self.maskFP.size in valid_projection_mask_sizes)
                                       and (self.CT == True or self.SPECT == True)) or (not(self.maskFP.size == (self.Nang * self.Ndist)) and not(self.maskFP.size == (self.Nang * self.Ndist * self.NSinos)) and self.CT == False and self.SPECT == False)):
             if self.CT == True or self.SPECT == True:
@@ -1805,19 +1809,9 @@ class projectorClass:
             if ((self.subsetType >= 8 and self.subsets > 1) or (self.SPECT and self.subsets == 1)) and not self.FDK:
                 if self.CT:
                     frame_index = self.index[0] if isinstance(self.index, list) and self.Nt == 1 else self.index
-                    x_det = np.reshape(x_det, (self.nProjections, 6))
-                    x_det = x_det[frame_index,:]
-                    x_det = x_det.ravel('C')
-                    if self.pitch:
-                        z_det = np.reshape(z_det, (self.nProjections, 6))
-                        z_det = z_det[frame_index,:]
-                        z_det = z_det.ravel('C')
-                    elif self.useHelical:
-                        z_det = z_det[frame_index]
-                    else:
-                        z_det = np.reshape(z_det, (self.nProjections, 2))
-                        z_det = z_det[frame_index,:]
-                        z_det = z_det.ravel('C')
+                    z_stride = 6 if self.pitch else 1 if self.useHelical else 2
+                    x_det = np.reshape(x_det, (-1, self.nProjections, 6))[:, frame_index, :].ravel()
+                    z_det = np.reshape(z_det, (-1, self.nProjections, z_stride))[:, frame_index, :].ravel()
                 elif self.SPECT:
                     x_det, z_det = self._sliceSPECTFramesByIndex(x_det, z_det, checkFrameCount=True, checkZShape=True)
                 else:
@@ -1827,7 +1821,8 @@ class projectorClass:
                     z_det = z_det.ravel('C')
                 if self.CT and not self.useHelical:
                     frame_index = self.index[0] if isinstance(self.index, list) and self.Nt == 1 else self.index
-                    self.uV = self.uV[frame_index,:]
+                    if self.uV.size:
+                        self.uV = self.uV.reshape(-1, self.nProjections, self.uV.shape[-1])[:, frame_index, :].reshape(self.uV.shape)
         if self.SPECT and self.listmode == 0 and self.projector_type not in (6, 66) and (
             not isinstance(getattr(self, 'xFrames', None), list)
             or len(self.xFrames) != self.Nt
@@ -3070,6 +3065,11 @@ class projectorClass:
                 # Derive the coarse voxel spacing from the rounded coarse-grid
                 # dimensions. Keep shifted low/high slabs asymmetric so their
                 # shared boundary remains aligned with the centered fine slab.
+                legacyEFOV = getattr(self, 'legacyEFOV', False)
+                def slab_voxels(length, spacing):
+                    if legacyEFOV:
+                        return int(matlabRound(length / spacing))
+                    return sideVoxels(length, spacing)
                 NxM = max(1, int(matlabRound(self.NxOrig * self.multiResolutionScale)))
                 NyM = max(1, int(matlabRound(self.NyOrig * self.multiResolutionScale)))
                 NzM = max(1, int(matlabRound(self.NzOrig * self.multiResolutionScale)))
@@ -3085,7 +3085,7 @@ class projectorClass:
                     zLowFOV = (self.axial_fov - self.axialFOVOrig) / 2 - self.eFOVShift[2]
                     zHighFOV = (self.axial_fov - self.axialFOVOrig) / 2 + self.eFOVShift[2]
                     requestedSideLow[2], requestedSideHigh[2] = zLowFOV, zHighFOV
-                    zSideCounts = [sideVoxels(zLowFOV, dzM), sideVoxels(zHighFOV, dzM)]
+                    zSideCounts = [slab_voxels(zLowFOV, dzM), slab_voxels(zHighFOV, dzM)]
                     if min(zSideCounts) <= 0:
                         warnings.warn('Axial extended FOV is smaller than one multi-resolution voxel on a shifted side; disabling axial EFOV.')
                         requestedSideLow[2] = requestedSideHigh[2] = 0.
@@ -3102,7 +3102,7 @@ class projectorClass:
                     yHighFOV = (self.FOVa_y - self.FOVyOrig) / 2 + self.eFOVShift[1]
                     requestedSideLow[:2] = (xLowFOV, yLowFOV)
                     requestedSideHigh[:2] = (xHighFOV, yHighFOV)
-                    sideCounts = [sideVoxels(v, d) for v, d in
+                    sideCounts = [slab_voxels(v, d) for v, d in
                                   ((xLowFOV, dxM), (xHighFOV, dxM),
                                    (yLowFOV, dyM), (yHighFOV, dyM))]
                     if min(sideCounts) <= 0:
@@ -3121,7 +3121,7 @@ class projectorClass:
                         sideLowFOV[:2] = (xLowFOV, yLowFOV)
                         sideHighFOV[:2] = (xHighFOV, yHighFOV)
 
-                if self.axialEFOV or self.transaxialEFOV:
+                if not legacyEFOV and (self.axialEFOV or self.transaxialEFOV):
                     # Extend each requested outer edge only by the amount
                     # needed to finish a coarse voxel; retain the independent
                     # low/high SPECT shifts in the packed volume origins.
@@ -3153,6 +3153,16 @@ class projectorClass:
                     self.FOVa_x = self.FOVxOrig
                     self.FOVa_y = self.FOVyOrig
                     self.axial_fov = self.axialFOVOrig
+                    original_shape = np.array((self.Nx, self.Ny, self.Nz), dtype=np.intp)
+                    full_shape = np.array((nx, ny, nz), dtype=np.intp)
+                    added = full_shape - original_shape
+                    first = matlabRound(added / 2. - np.asarray(self.eFOVShift) / self.imageAttenuationFineSpacing)
+                    first = np.clip(first, 0, added).astype(np.intp)
+                    if self.x0.size == np.prod(full_shape):
+                        initial_image = self.x0.reshape(full_shape, order='F')
+                        self.x0 = initial_image[tuple(slice(start, start + size)
+                                                      for start, size in zip(first, original_shape))]
+                    self.NxFull, self.NyFull, self.NzFull = self.Nx, self.Ny, self.Nz
                     self.eFOVShift = [0, 0, 0]
                     self.eFOVShift_Nx = self.eFOVShift_Ny = self.eFOVShift_Nz = 0
                     self.eFOVIndices = np.ones((int(self.Nz), 1), dtype=np.uint8)
@@ -3182,7 +3192,7 @@ class projectorClass:
                         # the coarse central slab and the two shifted side slabs
                         # as MATLAB type 6. Rounding FOVa_y/dyM directly can
                         # lose one voxel when the shifted sides each round up.
-                        if self.projector_type == 6:
+                        if legacyEFOV or self.projector_type == 6:
                             NyM3 = NyM4 = NyM + sideCounts[2] + sideCounts[3]
                         else:
                             NyM3 = NyM4 = sideVoxels(self.FOVa_y, dyM)

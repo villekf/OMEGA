@@ -2600,6 +2600,8 @@ def _type6_numpy_central_ray_weights(self: Any, projections: int, timestep: int,
     """Central-ray voxel-volume/chord diagonal in (view, detector-column, row) order."""
     rows = int(getattr(self, 'measurement_nRowsD', self.nRowsD))
     cols = int(getattr(self, 'measurement_nColsD', self.nColsD))
+    if not self.useTotLength:
+        return np.ones((projections, cols, rows), dtype=np.float32)
     row_grid = (np.arange(rows, dtype=np.float64) - .5 * (rows - 1))[:, None] * float(self.dPitchX)
     col_grid = (np.arange(cols, dtype=np.float64) - .5 * (cols - 1))[None, :] * float(self.dPitchY)
     dx0, dy0, dz0 = (float(np.asarray(getattr(self, key)).reshape(-1)[0]) for key in ('dx', 'dy', 'dz'))
@@ -2765,6 +2767,7 @@ def _type6_arrayfire_ops(self: Any):
             id(getattr(self, 'normalization', _weights_unset)),
             id(getattr(self, 'corrVector', _weights_unset)),
             float(getattr(self, 'global_factor', 1.)),
+            bool(self.useTotLength),
         )
 
     def measurement_weights(data: Any, projections: int, timestep: int, subset: int) -> Any:

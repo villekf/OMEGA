@@ -185,7 +185,7 @@ void projectorType5Forward(
   // Number of valid columns for this thread
   const int maxZZ = MIN(NVOXELSFP, CINT(d_nCols) - i.y);
 #ifdef PYTHON
-  const uint3 d_N = make_uint3(d_Nx, d_Ny, d_Nz);
+  const uint3 d_N = MUINT3(d_Nx, d_Ny, d_Nz);
 #endif
 #ifdef MASKFP
   // The mask is read for every pixel of the column group of this thread. The thread is skipped only if all of them are masked
@@ -200,11 +200,11 @@ void projectorType5Forward(
     return;
 #endif
 #ifdef PYTHON
-  const float2 d_dPitch = make_float2(d_dPitchX, d_dPitchY);
-  const float3 d_d = make_float3(d_dx, d_dy, d_dz);
-  const float3 b = make_float3(bx, by, bz);
-  const float3 d_scale = make_float3(d_scalex, d_scaley, d_scalez);
-  const float2 d_Size = make_float2(d_SizeX, d_SizeY);
+  const float2 d_dPitch = MFLOAT2(d_dPitchX, d_dPitchY);
+  const float3 d_d = MFLOAT3(d_dx, d_dy, d_dz);
+  const float3 b = MFLOAT3(bx, by, bz);
+  const float3 d_scale = MFLOAT3(d_scalex, d_scaley, d_scalez);
+  const float2 d_Size = MFLOAT2(d_SizeX, d_SizeY);
 #endif
   float3 s, d, dL, dR, dU, dD;
   float temp[NVOXELSFP];
@@ -571,10 +571,10 @@ projectorType5Backward(
         const float bx, const float by, const float bz,
         const float d_dx, const float d_dy, const float d_dz,
         const float d_scalex, const float d_scaley, const float d_scalez,
-        const float d_SizeX, const float d_SizeY,
+        const float d_SizeX, const float d_SizeY
 #else
         const uint3 d_N, const float3 b, const float3 d_d,
-        const float3 d_scale, const float2 d_Size,
+        const float3 d_scale, const float2 d_Size
 #endif
 #endif
 #if defined(METAL) || defined(USEGLOBAL)
@@ -696,7 +696,7 @@ projectorType5Backward(
 #endif
   const int3 i = MINT3(GID0, GID1, GID2 * NVOXELS5);
 #ifdef PYTHON
-  const uint3 d_N = make_uint3(d_Nx, d_Ny, d_Nz);
+  const uint3 d_N = MUINT3(d_Nx, d_Ny, d_Nz);
 #endif
 #if defined(FASTPDHG) && defined(FASTNLM) && defined(FASTNLMLOCAL) // START FASTNLMLOCAL
     LOCAL float lCacheF[NLM_TILEX * NLM_TILEY * NLM_TILEZ];
@@ -768,11 +768,11 @@ projectorType5Backward(
 #endif
 #endif
 #ifdef PYTHON
-  const float2 d_dPitch = make_float2(d_dPitchX, d_dPitchY);
-  const float3 d_d = make_float3(d_dx, d_dy, d_dz);
-  const float3 b = make_float3(bx, by, bz);
-  const float3 d_scale = make_float3(d_scalex, d_scaley, d_scalez);
-  const float2 d_Size = make_float2(d_SizeX, d_SizeY);
+  const float2 d_dPitch = MFLOAT2(d_dPitchX, d_dPitchY);
+  const float3 d_d = MFLOAT3(d_dx, d_dy, d_dz);
+  const float3 b = MFLOAT3(bx, by, bz);
+  const float3 d_scale = MFLOAT3(d_scalex, d_scaley, d_scalez);
+  const float2 d_Size = MFLOAT2(d_SizeX, d_SizeY);
 #endif
   float temp[NVOXELS5];
   float wSum[NVOXELS5];

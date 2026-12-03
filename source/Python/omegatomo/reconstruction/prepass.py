@@ -2376,7 +2376,16 @@ def parseInputs(options, mDataFound = False):
                     options.vaimennus = options.vaimennus.ravel(order='F')
                     options.vaimennus = options.vaimennus[attenuation_index]
         if options.useMaskFP and options.maskFPZ > 1 and options.maskFPZ != options.nHeads and options.subsetType >= 8:
-            options.maskFP = options.maskFP[:,:,options.index]
+            mask = options.maskFP.reshape((options.nRowsD, options.nColsD, -1), order='F')
+            counts = options.nMeasPerFrameSubset.sum(axis=1)
+            if options.Nt > 1 and mask.shape[2] == counts.sum():
+                frames = np.split(mask, np.cumsum(counts)[:-1], axis=2)
+                indices = options.index if isinstance(options.index, list) else [options.index] * options.Nt
+                options.maskFP = np.asfortranarray(np.concatenate(
+                    [frame[:, :, index] for frame, index in zip(frames, indices)], axis=2))
+            else:
+                index = options.index[0] if isinstance(options.index, list) else options.index
+                options.maskFP = np.asfortranarray(mask[:, :, index])
             
     # The corrections that are not applied during the reconstruction are not sent to the projector for any subset configuration
     # (the precorrected data has already been subtracted, as in MATLAB's loadCorrections.m)

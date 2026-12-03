@@ -38,8 +38,8 @@ def CTEFOVCorrection(options, extrapLengthTransaxial = None, extrapLengthAxial =
     transaxial/axial extrapolation and extended-FOV lengths from the
     parameters given in ``options`` (falling back to
     ``options.extrapLength`` / ``options.eFOVLength`` and finally to
-    hard-coded defaults). Legacy axial extensions use the configured axial
-    length or shared ``eFOVLength``; geometry fields do not override them.
+    hard-coded defaults). Legacy axial extensions use cone-beam geometry
+    when available unless an axial length was specified explicitly.
 
     The keyword arguments below mirror MATLAB's isfield-based field
     precedence: when given explicitly (not None) they take precedence
@@ -70,8 +70,7 @@ def CTEFOVCorrection(options, extrapLengthTransaxial = None, extrapLengthAxial =
     eFOVLengthAxial : float, optional
         Axial extended FOV length (fraction of Nz, per side). Overrides
         ``options.eFOVLengthAxial`` and ``options.eFOVLength``. Default
-        (if nothing else is set) is 0.4, matching the legacy MATLAB
-        behavior.
+        (if nothing else is set and no cone-beam geometry is available) is 0.3.
 
     Returns
     -------
@@ -87,41 +86,7 @@ def CTEFOVCorrection(options, extrapLengthTransaxial = None, extrapLengthAxial =
     if not hasattr(options, 'useInpaint') or options.useInpaint is None:
         options.useInpaint = False
 
-    if options.useEFOV:
-        size = getattr(options, 'eFOVSize', None)
-        if size is None or not np.any(size):
-            warnings.warn('Legacy EFOV parameters detected. Please use options.eFOVSize and options.eFOVShift instead of legacy EFOV lengths and flags. Converting legacy parameters for this reconstruction.', UserWarning, stacklevel=2)
-            transaxial = getattr(options, 'transaxialEFOV', False)
-            axial = getattr(options, 'axialEFOV', False)
-            if not (transaxial or axial):
-                warnings.warn('Neither transaxial nor axial extended FOV selected! Defaulting to axial EFOV!', UserWarning, stacklevel=2)
-                axial = True
-            def legacy_length(argument, name):
-                if argument is not None:
-                    return argument
-                value = _getOpt(options, name)
-                if value is None:
-                    value = _getOpt(options, 'eFOVLength')
-                return 0.4 if value is None else value
-            size = np.zeros(3, dtype=np.float64)
-            if transaxial:
-                length = legacy_length(eFOVLengthTransaxial, 'eFOVLengthTransaxial')
-                n_transaxial = np.floor(options.Nx * length) * 2
-                size[0] = options.FOVa_x * (1 + n_transaxial / options.Nx)
-                size[1] = options.FOVa_y * (1 + n_transaxial / options.Ny)
-            if axial:
-                length = legacy_length(eFOVLengthAxial, 'eFOVLengthAxial')
-                n_axial = np.floor(options.Nz * length) * 2
-                size[2] = options.axial_fov * (1 + n_axial / options.Nz)
-        options.eFOVSize = np.array(size, dtype=np.float64, copy=True)
-        shift = getattr(options, 'eFOVShift', None)
-        options.eFOVShift = (np.zeros(3, dtype=np.float64) if shift is None
-                             else np.array(shift, dtype=np.float64, copy=True))
-
-    # --- Resolve extrapolation/eFOV lengths, mirroring MATLAB's isfield
-    #     fallback chain: explicit keyword argument > options.<name>Axial /
-    #     options.<name>Transaxial > options.<name> (base) > hard-coded
-    #     default. ---
+    # Resolve extrapolation lengths in the same order as MATLAB.
     extrapLengthBase = _getOpt(options, 'extrapLength')
     extrapLengthBase = extrapLengthBase if extrapLengthBase is not None else .25
 
@@ -135,30 +100,9 @@ def CTEFOVCorrection(options, extrapLengthTransaxial = None, extrapLengthAxial =
         if extrapLengthTransaxial is None:
             extrapLengthTransaxial = extrapLengthBase
 
-    eFOVLengthBase = _getOpt(options, 'eFOVLength')
-    eFOVLengthBase = eFOVLengthBase if eFOVLengthBase is not None else .4
+    weighting = getattr(options, 'useExtrapolationWeighting', False)
+    offset = getattr(options, 'offsetCorrection', False)
 
-    if eFOVLengthTransaxial is None:
-        eFOVLengthTransaxial = _getOpt(options, 'eFOVLengthTransaxial')
-        if eFOVLengthTransaxial is None:
-            eFOVLengthTransaxial = eFOVLengthBase
-
-    if eFOVLengthAxial is None:
-        eFOVLengthAxial = _getOpt(options, 'eFOVLengthAxial')
-        if eFOVLengthAxial is None:
-            eFOVLengthAxial = eFOVLengthBase
-
-    weighting = options.useExtrapolationWeighting
-    offset = options.offsetCorrection
-
-    # --- Normalize the transaxial/axial EFOV and extrapolation direction
-    #     flags, warning (like MATLAB) if useEFOV/useExtrapolation is set
-    #     but neither direction was selected. ---
-    if options.useEFOV:
-        if not options.transaxialEFOV and not options.axialEFOV:
-            warnings.warn('Neither transaxial nor axial extended FOV selected! Defaulting to axial EFOV!')
-            options.transaxialEFOV = False
-            options.axialEFOV = True
     if options.useExtrapolation:
         if not options.transaxialExtrapolation and not options.axialExtrapolation:
             warnings.warn('Neither transaxial nor axial extrapolation selected! Defaulting to axial extrapolation!')
@@ -273,6 +217,50 @@ def CTEFOVCorrection(options, extrapLengthTransaxial = None, extrapLengthAxial =
         options.nColsD = options.SinM.shape[1]
     
     if options.useEFOV:
+        size = getattr(options, 'eFOVSize', None)
+        options.legacyEFOV = size is None or not np.any(size)
+        if options.legacyEFOV:
+            warnings.warn('Legacy EFOV parameters detected. Please use options.eFOVSize and options.eFOVShift instead of legacy EFOV lengths and flags. Converting legacy parameters for this reconstruction.', UserWarning, stacklevel=2)
+            transaxial = getattr(options, 'transaxialEFOV', False)
+            axial = getattr(options, 'axialEFOV', False)
+            if not (transaxial or axial):
+                warnings.warn('Neither transaxial nor axial extended FOV selected! Defaulting to axial EFOV!', UserWarning, stacklevel=2)
+                axial = True
+            base_length = _getOpt(options, 'eFOVLength')
+            size = np.zeros(3, dtype=np.float64)
+            n_transaxial = n_axial = 0
+            if transaxial:
+                length = eFOVLengthTransaxial
+                if length is None:
+                    length = _getOpt(options, 'eFOVLengthTransaxial')
+                if length is None:
+                    length = 0.4 if base_length is None else base_length
+                n_transaxial = 2 * int(np.floor(options.Nx * length))
+                size[0] = options.FOVa_x + options.FOVa_x / options.Nx * n_transaxial
+                size[1] = options.FOVa_y + options.FOVa_y / options.Ny * n_transaxial
+            if axial:
+                length = eFOVLengthAxial
+                if length is None:
+                    length = _getOpt(options, 'eFOVLengthAxial')
+                if length is None:
+                    length = 0.3 if base_length is None else base_length
+                    detector, center, columns, pitch = (
+                        _getOpt(options, name) for name in ('sourceToDetector', 'sourceToCRot', 'nColsD', 'dPitchY')
+                    )
+                    if (all(value is not None for value in (detector, center, columns, pitch))
+                            and detector > center and columns > 0 and pitch > 0):
+                        far_edge = center + max(options.FOVa_x, size[0]) / 2
+                        cone_scale = detector / (columns * pitch / 2)
+                        coverage = far_edge / cone_scale
+                        length = max(0., (coverage - options.axial_fov / 2) / options.axial_fov)
+                n_axial = 2 * int(np.floor(options.Nz * length))
+                size[2] = options.axial_fov + options.axial_fov / options.Nz * n_axial
+        options.eFOVSize = np.array(size, dtype=np.float64, copy=True)
+        shift = getattr(options, 'eFOVShift', None)
+        options.eFOVShift = (np.zeros(3, dtype=np.float64) if shift is None
+                             else np.array(shift, dtype=np.float64, copy=True))
+
+    if options.useEFOV:
         options.axialEFOV = False # Check if axial EFOV is inside FOV (after shift). If is outside (in both directions), set axialEFOV to true
         FOVmin_z = -options.axial_fov / 2.0
         FOVmax_z =  options.axial_fov / 2.0
@@ -283,7 +271,7 @@ def CTEFOVCorrection(options, extrapLengthTransaxial = None, extrapLengthAxial =
             options.eFOVShift[2] = 0
             options.eFOVSize[2] = options.axial_fov
         else:
-            options.axialEFOV = True
+            options.axialEFOV = options.eFOVSize[2] > options.axial_fov
             
         options.transaxialEFOV = False
         FOVmin_x = -options.FOVa_x / 2.0
@@ -305,7 +293,7 @@ def CTEFOVCorrection(options, extrapLengthTransaxial = None, extrapLengthAxial =
             options.eFOVShift[1] = 0
             options.eFOVSize[1] = options.FOVa_y
         else:
-            options.transaxialEFOV = True
+            options.transaxialEFOV = options.eFOVSize[0] > options.FOVa_x or options.eFOVSize[1] > options.FOVa_y
 
         if not (options.axialEFOV or options.transaxialEFOV):
             options.useEFOV = False
@@ -323,12 +311,19 @@ def CTEFOVCorrection(options, extrapLengthTransaxial = None, extrapLengthAxial =
         if options.transaxialEFOV:
             options.FOVa_x = options.eFOVSize[0]
             options.FOVa_y = options.eFOVSize[1]
-            options.Nx = int(np.ceil(options.Nx * options.FOVa_x / options.FOVxOrig))
-            options.Ny = int(np.ceil(options.Ny * options.FOVa_y / options.FOVyOrig))
+            if options.legacyEFOV:
+                options.Nx = int(options.Nx) + n_transaxial
+                options.Ny = int(options.Ny) + n_transaxial
+            else:
+                options.Nx = int(np.ceil(options.Nx * options.FOVa_x / options.FOVxOrig))
+                options.Ny = int(np.ceil(options.Ny * options.FOVa_y / options.FOVyOrig))
 
         if options.axialEFOV:
             options.axial_fov = options.eFOVSize[2]
-            options.Nz = int(np.ceil(options.Nz * options.axial_fov / options.axialFOVOrig))
+            if options.legacyEFOV:
+                options.Nz = int(options.Nz) + n_axial
+            else:
+                options.Nz = int(np.ceil(options.Nz * options.axial_fov / options.axialFOVOrig))
 
         dx = options.FOVa_x / options.Nx
         dy = options.FOVa_y / options.Ny

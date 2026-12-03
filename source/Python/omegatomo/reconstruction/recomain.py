@@ -1008,18 +1008,19 @@ def reconstructions_main(options):
     if options.CT and np.size(options.flat) > 1:
         # An array-valued flat field (e.g. one value for each projection or detector pixel) is reduced to its maximum, as in MATLAB
         options.flat = np.max(np.asarray(options.flat))
-    options.addProjector()
-    if options.errorChecking:
-        options._checkAlgorithmSelection()
-    # A7: per-frame lists / one frame of the randoms and scatter data to the layouts of the dynamic reconstruction
-    _expandFrameCorrections(options)
+    type6SPECT = options.SPECT and int(options.projector_type) == 6
+    if not type6SPECT:
+        options.addProjector()
+        if options.errorChecking:
+            options._checkAlgorithmSelection()
+        _expandFrameCorrections(options)
     # These projector types are accepted by the projector class (custom operators), but the native library has no
     # forward/backward projector mapping for them and would silently fall back to Siddon (MATLAB errors)
     if int(options.projector_type) in (16, 26, 61, 62, 66):
         raise ValueError('Projector type ' + str(options.projector_type) + ' is only available through the projector operators, '
                          'not the built-in reconstruction (reconstructions_main)!')
     print('Preparing for reconstruction...')
-    if not options.builtin:
+    if not type6SPECT and not options.builtin:
         raise ValueError('No reconstruction method selected, aborting.')
     if np.size(options.weights) > 0:
         options.empty_weight = False
@@ -1114,6 +1115,14 @@ def reconstructions_main(options):
                     print('Randoms correction selected but no randoms data found. The randoms data should be saved as SinDelayed. Disabling randoms correction')
                 else:
                     options.SinDelayed = varList[name]
+    if type6SPECT:
+        from omegatomo.util.measurementResampling import _resampleType6Measurements
+        _resampleType6Measurements(options)
+        options.addProjector()
+        if options.errorChecking:
+            options._checkAlgorithmSelection()
+        if not options.builtin:
+            raise ValueError('No reconstruction method selected, aborting.')
     # The randoms/scatter data that were loaded from the files above
     _expandFrameCorrections(options)
     if options.TOF and options.TOF_bins_used == 1:
@@ -1128,11 +1137,6 @@ def reconstructions_main(options):
             options.SinM = np.sum(options.SinM, axis=3)
         options.TOF = False
     loadCorrections(options)
-    if options.SPECT and int(options.projector_type) == 6:
-        # File-backed SinM and correction arrays are loaded above. Prepare them
-        # together before parseInputs() packs measurements into subset order.
-        from omegatomo.util.measurementResampling import _resampleType6Measurements
-        _resampleType6Measurements(options)
     # if options.normalization_correction and options.corrections_during_reconstruction == True:
     #     normdir = os.path.abspath(os.path.join(os.path.dirname( __file__ ), '..', '..', '..', '..', 'mat-files')) + "/"
     #     if os.path.exists(normdir):

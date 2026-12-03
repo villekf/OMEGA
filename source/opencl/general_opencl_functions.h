@@ -1362,7 +1362,7 @@ void atomicAdd(volatile CLGLOBAL float *addr, float val) {
 #if (defined(CUDA) || defined(HIP)) && !defined(METAL) && defined(TOF) && defined(ORTH) && defined(FP) && NBINS > 1 && !defined(LISTMODE) && !defined(N_RAYS) && !defined(SPECT)
 #define TOFSLAB
 // Applies the weights of a slab to the sum of its voxels
-DEVICE void TOFSlabAdd(float* ax, const float* TOFWeights, const float slabSum) {
+DEVICE void TOFSlabAdd(PTR_THR float* ax, PTR_THR const float* TOFWeights, const float slabSum) {
 #pragma unroll
 	for (int to = 0; to < NBINS; to++)
 		ax[to] = FMAD(TOFWeights[to], slabSum, ax[to]);
@@ -1413,7 +1413,7 @@ DEVICE void TOFSlabAdd(float* ax, const float* TOFWeights, const float slabSum) 
 #define TOF_CLIP
 #endif
 
-DEVICE void TOFDis(const float tStart, const float LL, float* D, float* DD) {
+DEVICE void TOFDis(const float tStart, const float LL, PTR_THR float* D, PTR_THR float* DD) {
 	*D = LL * tStart - LL / 2.f;
 	*DD = *D;
 }
@@ -1489,7 +1489,7 @@ DEVICE float TOFMidEdge(const float x1, const float P, const float invSigma, con
 // The orthogonal and volume projectors (ORTH) use the same rule for short segments as the multi-bin path (TOFSetup): for segments
 // shorter than TOF_MIDPOINT_LIMIT sigmas (including empty ones) the weight is the probability at the middle of the segment, the bin
 // weight is then a(eLo) - a(eHi) (the same value as sgn(dw) * (a_e - a_(e+1)) of the multi-bin path for either sign of dw)
-DEVICE float TOFSingle(const float x0, const float x1, CONSTANT float* TOFCenter, const int TOFIndex, const float invSigma, float* hc) {
+DEVICE float TOFSingle(const float x0, const float x1, CONSTANT float* TOFCenter, const int TOFIndex, const float invSigma, PTR_THR float* hc) {
 	const float halfW = 0.5f * FABS(TOFCenter[1] - TOFCenter[0]);
 	const float eLo = TOFCenter[TOFIndex] - halfW;
 	const float eHi = TOFCenter[TOFIndex] + halfW;
@@ -1523,10 +1523,10 @@ DEVICE float TOFSingle(const float x0, const float x1, CONSTANT float* TOFCenter
 // The orthogonal and volume projectors (ORTH) apply the weights of a segment to all the voxels of the tube around it without
 // scaling them with the length of the segment, so the weights of very short segments must be accurate as well: for segments shorter
 // than TOF_MIDPOINT_LIMIT sigmas those builds use the probability at the middle of the segment (halfdu, mid)
-DEVICE void TOFSetup(const float DDsign, const float element, CONSTANT float* TOFCenter, const float invSigma, float* D,
-	float* x0, float* x1, float* P0, float* dw, float* scale
+DEVICE void TOFSetup(const float DDsign, const float element, CONSTANT float* TOFCenter, const float invSigma, PTR_THR float* D,
+	PTR_THR float* x0, PTR_THR float* x1, PTR_THR float* P0, PTR_THR float* dw, PTR_THR float* scale
 #ifdef ORTH
-	, float* halfdu, int* mid
+	, PTR_THR float* halfdu, PTR_THR int* mid
 #endif
 ) {
 	*x0 = *D;
@@ -1554,7 +1554,7 @@ DEVICE float TOFEdge(const float x0, const float x1,
 #ifdef ORTH
 	const float halfdu, const int mid,
 #endif
-	const float P, const float invSigma, float* hc) {
+	const float P, const float invSigma, PTR_THR float* hc) {
 	const float u = (x1 - P) * invSigma;
 	const float t = FABS(u);
 	const float s = 1.f / (1.f + 0.3f * t);
@@ -1593,7 +1593,7 @@ DEVICE float TOFEdge(const float x0, const float x1,
 
 // Initializes the cache of the H terms at the current position D (TOFF, NBINS + 1 values, or one value for the listmode bin
 // TOFIndex). This has to be called every time D is set (the start of each ray) before the first call to the functions below
-DEVICE void TOFInit(const float D, CONSTANT float* TOFCenter, const float invSigma, float* TOFF
+DEVICE void TOFInit(const float D, CONSTANT float* TOFCenter, const float invSigma, PTR_THR float* TOFF
 #if defined(LISTMODE) && !defined(SENS)
 	, const int TOFIndex
 #endif
@@ -1634,7 +1634,7 @@ DEVICE void TOFInit(const float D, CONSTANT float* TOFCenter, const float invSig
 // Note that the weights are consumed immediately by denominator/rhs (and reused for several voxels by the orthogonal and volume
 // projectors); the compiler keeps the unrolled arrays in registers, writing the weights and using them directly in the same loop
 // was measured to give the same speed
-DEVICE void TOFLoop(const float DDsign, const float element, CONSTANT float* TOFCenter, const float invSigma, float* D, float* TOFWeights, float* TOFF
+DEVICE void TOFLoop(const float DDsign, const float element, CONSTANT float* TOFCenter, const float invSigma, PTR_THR float* D, PTR_THR float* TOFWeights, PTR_THR float* TOFF
 #if defined(LISTMODE) && !defined(SENS)
 	, const int TOFIndex
 #endif
@@ -1741,7 +1741,7 @@ DEVICE void forwardProject(const float local_ele, PTR_THR float *ax, const typeT
 
 #ifdef TOFSLAB
 // The voxel of a slab: only the sum over the voxels is formed here (TOFSlabAdd applies the TOF weights, see TOFSLAB)
-DEVICE void denominatorSlab(PTR_THR float *slabSum, const typeT localInd, float local_ele, IMTYPE d_OSEM, float* TOFWeights) {
+DEVICE void denominatorSlab(PTR_THR float *slabSum, const typeT localInd, float local_ele, IMTYPE d_OSEM, PTR_THR const float* TOFWeights) {
 	float apu = 0.f;
 	forwardProject(local_ele, &apu, localInd, d_OSEM);
 	*slabSum += apu;
@@ -1755,7 +1755,7 @@ DEVICE void denominatorSlab(PTR_THR float *slabSum, const typeT localInd, float 
 // Includes TOF-specific weighting
 DEVICE void denominator(PTR_THR float *ax, const typeT localInd, float local_ele, IMTYPE d_OSEM
 #ifdef TOF
-	, float* TOFWeights
+	, PTR_THR const float* TOFWeights
 #endif
 ) {
 	float apu = 0.f;
@@ -1783,7 +1783,7 @@ DEVICE void denominator(PTR_THR float *ax, const typeT localInd, float local_ele
 // Compute the backprojection
 DEVICE void rhs(const float local_ele, PTR_THR const float *ax, const LONG local_ind, CLGLOBAL CAST* d_rhs_OSEM, const uchar no_norm, CLGLOBAL CAST* d_Summ
 #ifdef TOF
-	, float* TOFWeights
+	, PTR_THR const float* TOFWeights
 #endif
 ) {
 #ifdef TOF
@@ -1867,6 +1867,9 @@ DEVICE void getDetectorCoordinatesListmodeSPECT(
 	PTR_THR FLOAT3* s, PTR_THR FLOAT3* d, const size_t idx, const uint d_size_x, const uint d_sizey,
 	const int lor, const FLOAT3 ellipseCenter, const FLOAT3 ellipseRadii, const float ellipsePower,
 	PTR_THR FLOAT* rayDepthOffset
+#if defined(ORTH)
+	, PTR_THR FLOAT3* collimatorOrigin
+#endif
 ) {
 	const size_t i = idx * 6;
 	const size_t iz = idx * 5;
@@ -1887,6 +1890,9 @@ DEVICE void getDetectorCoordinatesListmodeSPECT(
 	(*s).y += uy * shiftSourceXY;
 	(*s).z += (FLOAT)d_rayShiftsSource[idShift + 1u];
 	const FLOAT3 rayOriginBeforeClip = *s;
+#if defined(ORTH)
+	*collimatorOrigin = rayOriginBeforeClip;
+#endif
 	extendRayToEllipse(s, d, ellipseCenter, ellipseRadii, ellipsePower);
 	*rayDepthOffset = LENGTH(*s - rayOriginBeforeClip);
 }

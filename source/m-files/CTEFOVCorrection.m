@@ -32,25 +32,6 @@ if ~isfield(options, 'extrapLengthTransaxial')
 else
     extrapLengthTransaxial = options.extrapLengthTransaxial;
 end
-if ~isfield(options, 'eFOVLengthAxial')
-    if ~isfield(options, 'eFOVLength')
-        eFOVLengthAxial = 0.3;
-    else
-        eFOVLengthAxial = options.eFOVLength;
-    end
-else
-    eFOVLengthAxial = options.eFOVLengthAxial;
-end
-if ~isfield(options, 'eFOVLength')
-    eFOVLength = .4;
-else
-    eFOVLength = options.eFOVLength;
-end
-if ~isfield(options, 'eFOVLengthTransaxial')
-    eFOVLengthTransaxial = eFOVLength;
-else
-    eFOVLengthTransaxial = options.eFOVLengthTransaxial;
-end
 if ~isfield(options, 'useExtrapolationWeighting')
     weighting = false;
 else
@@ -60,45 +41,6 @@ if ~isfield(options, 'offsetCorrection')
     offset = false;
 else
     offset = options.offsetCorrection;
-end
-if options.useEFOV && ~isfield(options, 'eFOVSize')
-    warning('Legacy EFOV parameters detected. Please use options.eFOVSize and options.eFOVShift instead of options.eFOVLength, options.transaxialEFOV and options.axialEFOV. Converting legacy parameters for this reconstruction.')
-
-    legacyTransaxialEFOV = isfield(options, 'transaxialEFOV') && options.transaxialEFOV;
-    legacyAxialEFOV = isfield(options, 'axialEFOV') && options.axialEFOV;
-    if ~(legacyTransaxialEFOV || legacyAxialEFOV)
-        warning('Neither transaxial nor axial extended FOV selected! Defaulting to axial EFOV!')
-        legacyAxialEFOV = true;
-    end
-
-    if isfield(options, 'eFOVLengthTransaxial')
-        legacyEFOVLengthTransaxial = options.eFOVLengthTransaxial;
-    elseif isfield(options, 'eFOVLength')
-        legacyEFOVLengthTransaxial = options.eFOVLength;
-    else
-        legacyEFOVLengthTransaxial = 0.4;
-    end
-    if isfield(options, 'eFOVLengthAxial')
-        legacyEFOVLengthAxial = options.eFOVLengthAxial;
-    elseif isfield(options, 'eFOVLength')
-        legacyEFOVLengthAxial = options.eFOVLength;
-    else
-        legacyEFOVLengthAxial = 0.4;
-    end
-
-    options.eFOVSize = [0 0 0];
-    if legacyTransaxialEFOV
-        nTransaxial = floor(double(options.Nx) * legacyEFOVLengthTransaxial) * 2;
-        options.eFOVSize(1) = options.FOVa_x + options.FOVa_x / double(options.Nx) * nTransaxial;
-        options.eFOVSize(2) = options.FOVa_y + options.FOVa_y / double(options.Ny) * nTransaxial;
-    end
-    if legacyAxialEFOV
-        nAxial = floor(double(options.Nz) * legacyEFOVLengthAxial) * 2;
-        options.eFOVSize(3) = options.axial_fov + options.axial_fov / double(options.Nz) * nAxial;
-    end
-end
-if options.useEFOV && ~isfield(options, 'eFOVShift')
-    options.eFOVShift = [0 0 0];
 end
 if options.useExtrapolation
     if ~isfield(options, 'transaxialExtrapolation') || ~options.transaxialExtrapolation
@@ -265,6 +207,57 @@ if options.useExtrapolation
         options.ScatterC = newProj;
     end
 end
+legacyEFOV = options.useEFOV && (~isfield(options, 'eFOVSize') || ~any(options.eFOVSize(:)));
+options.legacyEFOV = legacyEFOV;
+if legacyEFOV
+    warning('Legacy EFOV parameters detected. Please use options.eFOVSize and options.eFOVShift instead of options.eFOVLength, options.transaxialEFOV and options.axialEFOV. Converting legacy parameters for this reconstruction.')
+
+    legacyTransaxialEFOV = isfield(options, 'transaxialEFOV') && options.transaxialEFOV;
+    legacyAxialEFOV = isfield(options, 'axialEFOV') && options.axialEFOV;
+    if ~(legacyTransaxialEFOV || legacyAxialEFOV)
+        warning('Neither transaxial nor axial extended FOV selected! Defaulting to axial EFOV!')
+        legacyAxialEFOV = true;
+    end
+
+    if isfield(options, 'eFOVLengthTransaxial')
+        legacyEFOVLengthTransaxial = options.eFOVLengthTransaxial;
+    elseif isfield(options, 'eFOVLength')
+        legacyEFOVLengthTransaxial = options.eFOVLength;
+    else
+        legacyEFOVLengthTransaxial = 0.4;
+    end
+    if isfield(options, 'eFOVLengthAxial')
+        legacyEFOVLengthAxial = options.eFOVLengthAxial;
+    elseif isfield(options, 'eFOVLength')
+        legacyEFOVLengthAxial = options.eFOVLength;
+    else
+        legacyEFOVLengthAxial = 0.3;
+    end
+
+    options.eFOVSize = [0 0 0];
+    nTransaxial = 0;
+    nAxial = 0;
+    if legacyTransaxialEFOV
+        nTransaxial = floor(double(options.Nx) * legacyEFOVLengthTransaxial) * 2;
+        options.eFOVSize(1) = options.FOVa_x + options.FOVa_x / double(options.Nx) * nTransaxial;
+        options.eFOVSize(2) = options.FOVa_y + options.FOVa_y / double(options.Ny) * nTransaxial;
+    end
+    if legacyAxialEFOV
+        if ~isfield(options, 'eFOVLengthAxial') && ...
+                all(isfield(options, {'sourceToDetector', 'sourceToCRot', 'nColsD', 'dPitchY'})) && ...
+                options.sourceToDetector > options.sourceToCRot && options.nColsD > 0 && options.dPitchY > 0
+            farEdge = options.sourceToCRot + max(options.FOVa_x, options.eFOVSize(1)) / 2;
+            coneScale = options.sourceToDetector / (options.nColsD * options.dPitchY / 2);
+            coverage = farEdge / coneScale;
+            legacyEFOVLengthAxial = max(0, (coverage - options.axial_fov / 2) / options.axial_fov);
+        end
+        nAxial = floor(double(options.Nz) * legacyEFOVLengthAxial) * 2;
+        options.eFOVSize(3) = options.axial_fov + options.axial_fov / double(options.Nz) * nAxial;
+    end
+end
+if options.useEFOV && (~isfield(options, 'eFOVShift') || isempty(options.eFOVShift))
+    options.eFOVShift = [0 0 0];
+end
 if options.useEFOV
     options.axialEFOV = false; % Check if axial EFOV is inside FOV (after shift). If is outside (in both directions), set axialEFOV to true
     FOVmin_z = -options.axial_fov / 2;
@@ -275,8 +268,8 @@ if options.useEFOV
         warning('The high-resolution FOV is not entirely inside the extended FOV in z-direction. No extension will be performed in the axial direction.')
         options.eFOVShift(3) = 0; % No extension; no shift required
         options.eFOVSize(3) = options.axial_fov;
-    else % FOV entirely inside eFOV; extension required
-        options.axialEFOV = true;
+    else
+        options.axialEFOV = options.eFOVSize(3) > options.axial_fov;
     end
 
     options.transaxialEFOV = false; % Check if transaxial EFOV is inside FOV (after shift). If is outside (in both directions), set transaxialEFOV to true
@@ -294,8 +287,8 @@ if options.useEFOV
         options.eFOVSize(1) = options.FOVa_x;
         options.eFOVShift(2) = 0; % No extension; no shift required
         options.eFOVSize(2) = options.FOVa_y;
-    else % FOV entirely inside eFOV; extension required
-        options.transaxialEFOV = true;
+    else
+        options.transaxialEFOV = options.eFOVSize(1) > options.FOVa_x || options.eFOVSize(2) > options.FOVa_y;
     end
 
     if ~(options.axialEFOV || options.transaxialEFOV)
@@ -316,12 +309,21 @@ if options.useEFOV
     if options.transaxialEFOV
         options.FOVa_x = options.eFOVSize(1);
         options.FOVa_y = options.eFOVSize(2);
-        options.Nx = ceil(options.Nx * options.FOVa_x / options.FOVxOrig);
-        options.Ny = ceil(options.Ny * options.FOVa_y / options.FOVyOrig);
+        if legacyEFOV
+            options.Nx = double(options.Nx) + nTransaxial;
+            options.Ny = double(options.Ny) + nTransaxial;
+        else
+            options.Nx = ceil(double(options.Nx) * options.FOVa_x / options.FOVxOrig);
+            options.Ny = ceil(double(options.Ny) * options.FOVa_y / options.FOVyOrig);
+        end
     end
     if options.axialEFOV
         options.axial_fov = options.eFOVSize(3);
-        options.Nz = ceil(options.Nz * options.axial_fov / options.axialFOVOrig);
+        if legacyEFOV
+            options.Nz = double(options.Nz) + nAxial;
+        else
+            options.Nz = ceil(double(options.Nz) * options.axial_fov / options.axialFOVOrig);
+        end
     end
 
     % Multiresolution total FOV size

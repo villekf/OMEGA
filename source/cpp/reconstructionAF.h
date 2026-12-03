@@ -233,16 +233,20 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 			}
 		}
 	}
-	// Projector type 6 with a geometry that holds the views of all the frames and differs between them (other angles, distances or order): the sensitivity image
-	// (a backprojection of the weights through the geometry) differs between the frames. Frames with the same geometry share the sensitivity image as before
-	const bool sensGeomPerTimestep = inputScalars.projector_type == 6 && geometryDiffersBetweenFramesType6(w_vec);
+	const size_t totalViews = static_cast<size_t>(pituus[static_cast<size_t>(inputScalars.Nt) * inputScalars.subsets]);
+	const size_t firstFrameViews = static_cast<size_t>(pituus[inputScalars.subsets]);
+	const bool frameProjectionGeometry = (inputScalars.CT || inputScalars.SPECT) && inputScalars.listmode == 0 &&
+		totalViews > firstFrameViews && inputScalars.size_of_x == totalViews * 6;
+	const bool frameProjectionMask = inputScalars.maskFP && totalViews > firstFrameViews && inputScalars.maskFPZ == totalViews &&
+		!(inputScalars.SPECT && inputScalars.maskFPZ == inputScalars.nHeads);
+	const bool sensGeomPerTimestep = inputScalars.projector_type == 6 ? geometryDiffersBetweenFramesType6(w_vec) : frameProjectionGeometry;
 	// SPECT list-mode sensitivity uses view weights from each frame.
 	const bool frameSpecificSPECTSensitivity = inputScalars.SPECT && inputScalars.listmode > 0 && inputScalars.computeSensImag;
 	// The dedicated list-mode precompute shares one sensitivity image for modalities other than SPECT.
 	const bool sensListmodePrecomputeOnly = inputScalars.listmode > 0 && inputScalars.computeSensImag && !frameSpecificSPECTSensitivity;
 	// The CT OSEM-type subset sensitivities are backprojections of measured data.
 	const bool sensCTDataPerTimestep = inputScalars.CT && (MethodList.OSEM || MethodList.ROSEM || MethodList.OSLOSEM || MethodList.ROSEMMAP);
-	const bool frameSpecificOperator = sensAttenPerTimestep || sensCorrVectorPerTimestep || sensNormPerTimestep || sensGeomPerTimestep;
+	const bool frameSpecificOperator = sensAttenPerTimestep || sensCorrVectorPerTimestep || sensNormPerTimestep || sensGeomPerTimestep || frameProjectionMask;
 	inputScalars.sensPerTimestep = inputScalars.Nt > 1U && !sensListmodePrecomputeOnly &&
 		(frameSpecificOperator || frameSpecificSPECTSensitivity || sensCTDataPerTimestep);
 	inputScalars.DPerTimestep = inputScalars.Nt > 1U && !inputScalars.largeDim && !sensListmodePrecomputeOnly &&
@@ -2646,11 +2650,6 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                 mexPrintBase("Iteration %d complete\n", iter + 1u);
             mexEval();
         }
-        // Releasing the pooled device buffers at every iteration frees (and synchronizes) hundreds of buffers that are allocated again
-        // in the next iteration. ArrayFire collects the pool by itself when an allocation fails, so this is only kept for largeDim
-        // (or when ITER_GC=1)
-        if (inputScalars.largeDim || std::getenv("ITER_GC") != nullptr)
-            af::deviceGC();
         if (break_iter)
             break;
     } // End main loop

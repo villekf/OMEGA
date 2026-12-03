@@ -201,8 +201,9 @@ if options.projector_type == 6
     Bxy = Axy*(colLxy+options.colD+options.cr_p/2);
     options.CDRFCoeffs6 = single([Az Bz Axy Bxy options.iR]);
 
-    if ~isfield(options, 'CDRFOnTheFly') || numel(options.CDRFOnTheFly) == 0
-        % The on-the-fly response is the default with implementation 2 whenever the collimator
+    supportsOnTheFly = ismember(options.implementation, [2 5]);
+    if ~isfield(options, 'CDRFOnTheFly') || isempty(options.CDRFOnTheFly)
+        % The on-the-fly response is the default whenever the collimator
         % parameters are used, i.e. the CDRF is not input manually (gFilter/sigmaZ). It is
         % considerably faster than the precomputed filter bank (with the fused GPU pipeline several
         % times so) and more accurate: the bank can only be shifted by an integer number of voxels,
@@ -210,11 +211,11 @@ if options.projector_type == 6
         % projection, and it is sampled at the voxel size of the main volume, which the
         % multi-resolution volumes do not share, so those always need the on-the-fly response.
         options.CDRFOnTheFly = (~isfield(options, 'gFilter') || isempty(options.gFilter)) && ~isfield(options, 'sigmaZ') && ...
-            options.implementation == 2;
+            supportsOnTheFly;
     end
     options.CDRFOnTheFly = logical(options.CDRFOnTheFly);
-    if options.CDRFOnTheFly && options.implementation ~= 2
-        warning('On-the-fly computation of the collimator-detector response is only supported by implementation 2. Using a precomputed filter bank instead.')
+    if options.CDRFOnTheFly && ~supportsOnTheFly
+        warning('On-the-fly computation of the collimator-detector response is supported by implementations 2 and 5. Using a precomputed filter bank instead.')
         options.CDRFOnTheFly = false;
     end
     % The on-the-fly response uses the coefficients above (Az = 2 * colR / colLz, Axy = 2 * colR / colLxy), which need positive septa lengths
@@ -242,6 +243,9 @@ if options.projector_type == 6
     if cdrfModelInd > 0 && ~options.CDRFOnTheFly
         error(['options.CDRFModel = ''' char(options.CDRFModel) ''' requires the on-the-fly collimator-detector response (options.CDRFOnTheFly, implementation 2, ' ...
             'no manually input gFilter or sigmaZ).'])
+    end
+    if cdrfModelInd > 0 && options.implementation == 5
+        error('The MATLAB type-6 projector requires the Gaussian on-the-fly collimator-detector response.')
     end
     options.cdrfModel6 = uint32(cdrfModelInd);
 
@@ -309,7 +313,7 @@ if options.projector_type == 6
         rowE = max(rowE);
         colE = max(colE);
         options.gFilter = options.gFilter(rowS:rowE, colS:colE, :);
-        options.gFilter = options.gFilter ./ sum(options.gFilter, [1 2]); % Due to truncation the sum of every slice is not 1. Thus normalize by slice.
+        options.gFilter = options.gFilter ./ sum(sum(options.gFilter, 1), 2);
     end
 
     options.blurPlanes = (options.FOVa_x(1)/2 - (options.radiusPerProj .* cosd(panelTilt) - options.CORtoDetectorSurface)) / options.dx(1); % PSF shift

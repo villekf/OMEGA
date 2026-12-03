@@ -550,7 +550,6 @@ class ProjectorClass {
 		int TOFSteps = 0;
 		int aSteps = 0;
 		int oSteps = 0;
-		int g5Steps = 0;
 		int pwSteps = 0;
 		int tSteps = 1;
 		int attenSize = 0;
@@ -3369,6 +3368,8 @@ public:
 	// Host-side storage for the above
 	std::vector<std::vector<std::vector<int32_t>>> projWindowHost;
 	bool useProjWindow = false;
+	bool sharedProjectionGeometry = false;
+	bool sharedProjectionIndices = false;
 	std::vector<std::vector<size_t>> erotusBP, erotusPDHG;
 #if defined(CUDA) || defined(HIP)
 	// Buffers allocated by makeDeviceBuffer and owned by this object; released in the destructor.
@@ -3534,9 +3535,9 @@ public:
 			}
 		}
 		if (memAlloc.geom5) {
-			for (int kk = 0; kk < memAlloc.g5Steps; kk++) {
-				getErrorString(cuMemFree(d_geomProj5[kk]));
-			}
+			for (auto& buffer : d_geomProj5)
+				if (buffer)
+					getErrorString(cuMemFree(buffer));
 		}
 		if (memAlloc.projWindow) {
 			// One buffer per subset and volume, the unallocated ones are zero
@@ -4434,6 +4435,37 @@ public:
 				return (STATUS_t)(-1);
 			}
 		}
+		const size_t frameViews = static_cast<size_t>(pituus[inputScalars.subsets]);
+		const size_t totalViews = static_cast<size_t>(pituus[static_cast<size_t>(inputScalars.Nt) * inputScalars.subsets]);
+		const size_t detectorStride = inputScalars.pitch ? 6 : (inputScalars.useHelical ? 1 : 2);
+		const bool projectionGeometry = (inputScalars.CT || inputScalars.SPECT) &&
+			inputScalars.listmode == 0 && inputScalars.projector_type != 6;
+		const bool sharedGeometry = projectionGeometry && inputScalars.size_of_x == frameViews * 6 &&
+			inputScalars.size_z == frameViews * detectorStride;
+		sharedProjectionGeometry = sharedGeometry;
+		const bool projectionMask = inputScalars.maskFP && inputScalars.maskFPZ > 1 &&
+			!(inputScalars.SPECT && inputScalars.maskFPZ == inputScalars.nHeads);
+		const bool sharedMask = projectionMask && inputScalars.maskFPZ == frameViews;
+		const bool usesSubsetIndices = !(inputScalars.CT || inputScalars.SPECT || inputScalars.PET) &&
+			inputScalars.listmode == 0 && !inputScalars.raw && inputScalars.subsets > 1 &&
+			(inputScalars.subsetType == 3 || inputScalars.subsetType == 6 || inputScalars.subsetType == 7);
+		const bool sharedSubsetIndices = usesSubsetIndices && inputScalars.sizeXY == frameViews && inputScalars.sizeZ == frameViews;
+		sharedProjectionIndices = sharedSubsetIndices;
+		const bool sharedIndices = inputScalars.PET || inputScalars.raw || sharedSubsetIndices;
+		if (usesSubsetIndices && (!xy_index || !z_index || (!sharedSubsetIndices &&
+			(inputScalars.sizeXY != totalViews || inputScalars.sizeZ != totalViews)))) {
+			mexPrint("Projection subset indices must cover one shared frame or all frames.\n");
+			return (STATUS_t)(-1);
+		}
+		if (projectionGeometry && (!x || !z_det || (!sharedGeometry &&
+			(inputScalars.size_of_x != totalViews * 6 || inputScalars.size_z != totalViews * detectorStride)))) {
+			mexPrint("Projection coordinates and detector directions must cover one shared frame or all frames.\n");
+			return (STATUS_t)(-1);
+		}
+		if (projectionMask && (!w_vec.maskFP || (!sharedMask && inputScalars.maskFPZ != totalViews))) {
+			mexPrint("Forward projection mask must cover one shared frame or all frames.\n");
+			return (STATUS_t)(-1);
+		}
 		// Check for the correct size of the inputs
 		{
 			bool missing = false;
@@ -4485,6 +4517,11 @@ public:
 						mexPrintBase("subset %u ", kk);
 						mexPrintBase("of timestep %u contains no measurements\n", timestep);
 						mexEval();
+						missing = true;
+					}
+					else if (inputScalars.listmode == 0 && (sharedGeometry || sharedMask || sharedIndices || inputScalars.offset) &&
+						length[idx] != length[kk]) {
+						mexPrint("Shared projection geometry, indices, offset weights and masks require matching subset lengths across frames.\n");
 						missing = true;
 					}
 				}
@@ -4694,7 +4731,7 @@ public:
 								maskArrayFP[timestep].resize(inputScalars.subsetsUsed);
 								for (uint32_t kk = inputScalars.osa_iter0; kk < inputScalars.subsetsUsed; kk++) {
 									const uint32_t indD = kk + timestep * inputScalars.subsets;
-									CREATE_MASK_TEXTURE3D_FROM_HOST(d_maskFP3[timestep][kk], d_maskFP3[timestep][kk], maskArrayFP[timestep][kk], &w_vec.maskFP[pituus[indD] * vecSize],
+									CREATE_MASK_TEXTURE3D_FROM_HOST(d_maskFP3[timestep][kk], d_maskFP3[timestep][kk], maskArrayFP[timestep][kk], &w_vec.maskFP[pituus[sharedMask ? kk : indD] * vecSize],
 										inputScalars.nRowsD, inputScalars.nColsD, length[indD], length[indD], length[indD], BACKEND_TEXTURE_READ_AS_INTEGER);
 									CHECK(status, "\n", (STATUS_t)(-1));
 								}
@@ -4957,23 +4994,25 @@ public:
 					memAlloc.offsetT = true;
 					memAlloc.oSteps++;
 				}
-				if (inputScalars.BPType == 5 && inputScalars.CT && inputScalars.listmode == 0 && !inputScalars.useHelical) {
-					ALLOC_BUFFER(d_geomProj5[kk], CL_MEM_READ_ONLY, sizeof(float) * length[kk] * 16);
-					CHECK(status, "\n", (STATUS_t)-1);
-#if defined(CUDA) || defined(HIP)
-					memAlloc.geom5 = true;
-					memAlloc.g5Steps++;
-#endif // END CUDA
-				}
-				// First and one past the last projection of each axial voxel block, for each volume
-				if (useProjWindow) {
-					for (uint32_t ii = 0; ii <= inputScalars.nMultiVolumes; ii++) {
-						ALLOC_BUFFER(d_projWindow[kk][ii], CL_MEM_READ_ONLY, sizeof(int32_t) * 2 * projectionWindowBlocks(inputScalars, ii));
+				for (uint32_t timestep = 0; timestep < (sharedGeometry ? 1U : inputScalars.Nt); timestep++) {
+					const uint32_t indD = kk + timestep * inputScalars.subsets;
+					if (inputScalars.BPType == 5 && inputScalars.CT && inputScalars.listmode == 0 && !inputScalars.useHelical) {
+						ALLOC_BUFFER(d_geomProj5[indD], CL_MEM_READ_ONLY, sizeof(float) * length[indD] * 16);
 						CHECK(status, "\n", (STATUS_t)-1);
 #if defined(CUDA) || defined(HIP)
-						memAlloc.projWindow = true;
-						memAlloc.pwSteps++;
+						memAlloc.geom5 = true;
 #endif // END CUDA
+					}
+					// First and one past the last projection of each axial voxel block, for each volume
+					if (useProjWindow) {
+						for (uint32_t ii = 0; ii <= inputScalars.nMultiVolumes; ii++) {
+							ALLOC_BUFFER(d_projWindow[indD][ii], CL_MEM_READ_ONLY, sizeof(int32_t) * 2 * projectionWindowBlocks(inputScalars, ii));
+							CHECK(status, "\n", (STATUS_t)-1);
+#if defined(CUDA) || defined(HIP)
+							memAlloc.projWindow = true;
+							memAlloc.pwSteps++;
+#endif // END CUDA
+						}
 					}
 				}
 				// Indices corresponding to the detector index (Sinogram data) or the detector number (raw data) at each measurement
@@ -4984,14 +5023,16 @@ public:
 					memAlloc.raw = true;
 					memAlloc.lSteps++;
 				}
-				else if (inputScalars.listmode != 1 && ((!inputScalars.CT && !inputScalars.SPECT && !inputScalars.PET) && 
-					(inputScalars.subsets > 1 && (inputScalars.subsetType == 3 || inputScalars.subsetType == 6 || inputScalars.subsetType == 7)))) {
-					ALLOC_BUFFER(d_xyindex[kk], CL_MEM_READ_ONLY, sizeof(uint32_t) * length[kk]);
-					CHECK(status, "\n", (STATUS_t)(-1));
-					ALLOC_BUFFER(d_zindex[kk], CL_MEM_READ_ONLY, sizeof(uint16_t) * length[kk]);
-					CHECK(status, "\n", (STATUS_t)(-1));
-					memAlloc.subInd = true;
-					memAlloc.iSteps++;
+				else if (usesSubsetIndices) {
+					for (uint32_t timestep = 0; timestep < (sharedSubsetIndices ? 1U : inputScalars.Nt); timestep++) {
+						const uint32_t indD = kk + timestep * inputScalars.subsets;
+						ALLOC_BUFFER(d_xyindex[indD], CL_MEM_READ_ONLY, sizeof(uint32_t) * length[indD]);
+						CHECK(status, "\n", (STATUS_t)(-1));
+						ALLOC_BUFFER(d_zindex[indD], CL_MEM_READ_ONLY, sizeof(uint16_t) * length[indD]);
+						CHECK(status, "\n", (STATUS_t)(-1));
+						memAlloc.subInd = true;
+						memAlloc.iSteps++;
+					}
 				}
 			}
 		}
@@ -5080,7 +5121,7 @@ public:
 						for (uint32_t timestep = 0; timestep < inputScalars.Nt; timestep++)
 							for (uint32_t kk = inputScalars.osa_iter0; kk < inputScalars.subsetsUsed; kk++) {
 								const uint32_t indD = kk + timestep * inputScalars.subsets;
-								WRITE_BUFFER(d_maskFPB[timestep][kk], sizeof(uint8_t) * inputScalars.nRowsD * inputScalars.nColsD * length[indD], &w_vec.maskFP[pituus[indD] * vecSize]);
+								WRITE_BUFFER(d_maskFPB[timestep][kk], sizeof(uint8_t) * inputScalars.nRowsD * inputScalars.nColsD * length[indD], &w_vec.maskFP[pituus[sharedMask ? kk : indD] * vecSize]);
 							}
 					else {
 						for (uint32_t timestep = 0; timestep < inputScalars.Nt; timestep++)
@@ -5184,7 +5225,7 @@ public:
 							kerroin = 6;
 						else if (inputScalars.useHelical)
 							kerroin = 1;
-						WRITE_BUFFER(d_z[timestep][kk], sizeof(float) * length[indD] * kerroin, &z_det[pituus[indD] * kerroin]);
+						WRITE_BUFFER(d_z[timestep][kk], sizeof(float) * length[indD] * kerroin, &z_det[pituus[sharedGeometry ? kk : indD] * kerroin]);
 						CHECK(status, "\n", (STATUS_t)(-1));
 						memSize += sizeof(float) * length[indD] * kerroin;
 					}
@@ -5204,7 +5245,7 @@ public:
 						CHECK(status, "\n", (STATUS_t)(-1));
 					}
 					if ((inputScalars.CT || inputScalars.SPECT) && inputScalars.listmode == 0) {
-						WRITE_BUFFER(d_x[timestep][kk], sizeof(float) * length[indD] * 6, &x[pituus[indD] * 6]);
+						WRITE_BUFFER(d_x[timestep][kk], sizeof(float) * length[indD] * 6, &x[pituus[sharedGeometry ? kk : indD] * 6]);
 						CHECK(status, "\n", (STATUS_t)(-1));
 						memSize += sizeof(float) * length[indD] * 6;
 					}
@@ -5290,60 +5331,63 @@ public:
 				}
 				// Per projection: s (3), d3 (3), normX (3), normY (3), crossP (3), upperPart (1), i.e. 16 floats.
 				// Previously computed in the kernel itself
-				if (inputScalars.BPType == 5 && inputScalars.CT && inputScalars.listmode == 0 && !inputScalars.useHelical) {
-					const float indX = static_cast<float>(inputScalars.nRowsD) / 2.f;
-					const float indY = static_cast<float>(inputScalars.nColsD) / 2.f;
-					const size_t uvStride = inputScalars.pitch ? 6 : 2;
-					const float* xs = &x[pituus[kk] * 6];
-					const float* uv = &z_det[pituus[kk] * uvStride];
-					geomProj5Host[kk].resize(static_cast<size_t>(length[kk]) * 16);
-					for (int64_t pp = 0; pp < length[kk]; pp++) {
-						const float sX = xs[pp * 6], sY = xs[pp * 6 + 1], sZ = xs[pp * 6 + 2];
-						const float dX = xs[pp * 6 + 3], dY = xs[pp * 6 + 4], dZ = xs[pp * 6 + 5];
-						float aXx, aXy, aXz, aYx, aYy, aYz;
-						if (inputScalars.pitch) {
-							aXx = uv[pp * 6] * indX; aXy = uv[pp * 6 + 1] * indX; aXz = uv[pp * 6 + 2] * indX;
-							aYx = uv[pp * 6 + 3] * indY; aYy = uv[pp * 6 + 4] * indY; aYz = uv[pp * 6 + 5] * indY;
+				for (uint32_t timestep = 0; timestep < (sharedGeometry ? 1U : inputScalars.Nt); timestep++) {
+					const uint32_t indD = kk + timestep * inputScalars.subsets;
+					if (inputScalars.BPType == 5 && inputScalars.CT && inputScalars.listmode == 0 && !inputScalars.useHelical) {
+						const float indX = static_cast<float>(inputScalars.nRowsD) / 2.f;
+						const float indY = static_cast<float>(inputScalars.nColsD) / 2.f;
+						const size_t uvStride = inputScalars.pitch ? 6 : 2;
+						const float* xs = &x[pituus[indD] * 6];
+						const float* uv = &z_det[pituus[indD] * uvStride];
+						geomProj5Host[indD].resize(static_cast<size_t>(length[indD]) * 16);
+						for (int64_t pp = 0; pp < length[indD]; pp++) {
+							const float sX = xs[pp * 6], sY = xs[pp * 6 + 1], sZ = xs[pp * 6 + 2];
+							const float dX = xs[pp * 6 + 3], dY = xs[pp * 6 + 4], dZ = xs[pp * 6 + 5];
+							float aXx, aXy, aXz, aYx, aYy, aYz;
+							if (inputScalars.pitch) {
+								aXx = uv[pp * 6] * indX; aXy = uv[pp * 6 + 1] * indX; aXz = uv[pp * 6 + 2] * indX;
+								aYx = uv[pp * 6 + 3] * indY; aYy = uv[pp * 6 + 4] * indY; aYz = uv[pp * 6 + 5] * indY;
+							}
+							else {
+								aXx = uv[pp * 2] * indX; aXy = uv[pp * 2 + 1] * indX; aXz = 0.f;
+								aYx = 0.f; aYy = 0.f; aYz = indY * w_vec.dPitchY;
+							}
+							// d3 = d - apuX - apuY
+							const float d3x = dX - aXx - aYx, d3y = dY - aXy - aYy, d3z = dZ - aXz - aYz;
+							// d2 = apuX - apuY
+							const float d2x = aXx - aYx, d2y = aXy - aYy, d2z = aXz - aYz;
+							const float nXl = std::sqrt(aXx * aXx + aXy * aXy + aXz * aXz);
+							const float nYl = std::sqrt(aYx * aYx + aYy * aYy + aYz * aYz);
+							// d3 - d = -apuX - apuY
+							const float ddx = d3x - dX, ddy = d3y - dY, ddz = d3z - dZ;
+							// crossP = cross(d2, d3 - d)
+							const float cx = d2y * ddz - d2z * ddy;
+							const float cy = d2z * ddx - d2x * ddz;
+							const float cz = d2x * ddy - d2y * ddx;
+							// upperPart = dot(crossP, s - d)
+							const float up = cx * (sX - dX) + cy * (sY - dY) + cz * (sZ - dZ);
+							float* g = &geomProj5Host[indD][pp * 16];
+							g[0] = sX; g[1] = sY; g[2] = sZ;
+							g[3] = d3x; g[4] = d3y; g[5] = d3z;
+							g[6] = aXx / nXl; g[7] = aXy / nXl; g[8] = aXz / nXl;
+							g[9] = aYx / nYl; g[10] = aYy / nYl; g[11] = aYz / nYl;
+							g[12] = cx; g[13] = cy; g[14] = cz;
+							g[15] = up;
 						}
-						else {
-							aXx = uv[pp * 2] * indX; aXy = uv[pp * 2 + 1] * indX; aXz = 0.f;
-							aYx = 0.f; aYy = 0.f; aYz = indY * w_vec.dPitchY;
-						}
-						// d3 = d - apuX - apuY
-						const float d3x = dX - aXx - aYx, d3y = dY - aXy - aYy, d3z = dZ - aXz - aYz;
-						// d2 = apuX - apuY
-						const float d2x = aXx - aYx, d2y = aXy - aYy, d2z = aXz - aYz;
-						const float nXl = std::sqrt(aXx * aXx + aXy * aXy + aXz * aXz);
-						const float nYl = std::sqrt(aYx * aYx + aYy * aYy + aYz * aYz);
-						// d3 - d = -apuX - apuY
-						const float ddx = d3x - dX, ddy = d3y - dY, ddz = d3z - dZ;
-						// crossP = cross(d2, d3 - d)
-						const float cx = d2y * ddz - d2z * ddy;
-						const float cy = d2z * ddx - d2x * ddz;
-						const float cz = d2x * ddy - d2y * ddx;
-						// upperPart = dot(crossP, s - d)
-						const float up = cx * (sX - dX) + cy * (sY - dY) + cz * (sZ - dZ);
-						float* g = &geomProj5Host[kk][pp * 16];
-						g[0] = sX; g[1] = sY; g[2] = sZ;
-						g[3] = d3x; g[4] = d3y; g[5] = d3z;
-						g[6] = aXx / nXl; g[7] = aXy / nXl; g[8] = aXz / nXl;
-						g[9] = aYx / nYl; g[10] = aYy / nYl; g[11] = aYz / nYl;
-						g[12] = cx; g[13] = cy; g[14] = cz;
-						g[15] = up;
-					}
-					WRITE_BUFFER(d_geomProj5[kk], sizeof(float) * length[kk] * 16, geomProj5Host[kk].data());
-					CHECK(status, "\n", (STATUS_t)-1);
-					memSize += (sizeof(float) * length[kk] * 16);
-				}
-				// Projection window of the helical backprojection. The host vector has to stay alive until the (possibly non-blocking)
-				// write has finished
-				if (useProjWindow) {
-					for (uint32_t ii = 0; ii <= inputScalars.nMultiVolumes; ii++) {
-						computeProjectionWindow(projWindowHost[kk][ii], &x[pituus[kk] * 6], &z_det[pituus[kk]], length[kk], inputScalars,
-							w_vec.dPitchY, ii);
-						WRITE_BUFFER(d_projWindow[kk][ii], sizeof(int32_t) * projWindowHost[kk][ii].size(), projWindowHost[kk][ii].data());
+						WRITE_BUFFER(d_geomProj5[indD], sizeof(float) * length[indD] * 16, geomProj5Host[indD].data());
 						CHECK(status, "\n", (STATUS_t)-1);
-						memSize += (sizeof(int32_t) * projWindowHost[kk][ii].size());
+						memSize += (sizeof(float) * length[indD] * 16);
+					}
+					// Projection window of the helical backprojection. The host vector has to stay alive until the (possibly non-blocking)
+					// write has finished
+					if (useProjWindow) {
+						for (uint32_t ii = 0; ii <= inputScalars.nMultiVolumes; ii++) {
+							computeProjectionWindow(projWindowHost[indD][ii], &x[pituus[indD] * 6], &z_det[pituus[indD] * detectorStride], length[indD], inputScalars,
+								w_vec.dPitchY, ii);
+							WRITE_BUFFER(d_projWindow[indD][ii], sizeof(int32_t) * projWindowHost[indD][ii].size(), projWindowHost[indD][ii].data());
+							CHECK(status, "\n", (STATUS_t)-1);
+							memSize += (sizeof(int32_t) * projWindowHost[indD][ii].size());
+						}
 					}
 				}
 				if (inputScalars.raw && inputScalars.listmode != 1) {
@@ -5351,13 +5395,15 @@ public:
 					CHECK(status, "\n", (STATUS_t)(-1));
 					memSize += (sizeof(uint16_t) * length[kk] * 2);
 				}
-				else if (inputScalars.listmode != 1 && ((!inputScalars.CT && !inputScalars.SPECT && !inputScalars.PET) && (inputScalars.subsets > 1 && 
-					(inputScalars.subsetType == 3 || inputScalars.subsetType == 6 || inputScalars.subsetType == 7)))) {
-					WRITE_BUFFER(d_zindex[kk], sizeof(uint16_t) * length[kk], &z_index[pituus[kk]]);
-					CHECK(status, "\n", (STATUS_t)(-1));
-					WRITE_BUFFER(d_xyindex[kk], sizeof(uint32_t) * length[kk], &xy_index[pituus[kk]]);
-					CHECK(status, "\n", (STATUS_t)(-1));
-					memSize += (sizeof(uint32_t) * length[kk] + sizeof(uint16_t) * length[kk]);
+				else if (usesSubsetIndices) {
+					for (uint32_t timestep = 0; timestep < (sharedSubsetIndices ? 1U : inputScalars.Nt); timestep++) {
+						const uint32_t indD = kk + timestep * inputScalars.subsets;
+						WRITE_BUFFER(d_zindex[indD], sizeof(uint16_t) * length[indD], &z_index[pituus[indD]]);
+						CHECK(status, "\n", (STATUS_t)(-1));
+						WRITE_BUFFER(d_xyindex[indD], sizeof(uint32_t) * length[indD], &xy_index[pituus[indD]]);
+						CHECK(status, "\n", (STATUS_t)(-1));
+						memSize += (sizeof(uint32_t) * length[indD] + sizeof(uint16_t) * length[indD]);
+					}
 				}
 			}
 			FINISH_QUEUE(status, "Buffer write failed\n", (STATUS_t)(-1));
@@ -5433,8 +5479,8 @@ public:
 		if (inputScalars.raw)
 			d_L.resize(inputScalars.subsetsUsed);
 		if ((inputScalars.subsetType == 3 || inputScalars.subsetType == 6 || inputScalars.subsetType == 7) && inputScalars.subsets > 1) {
-			d_xyindex.resize(inputScalars.subsetsUsed);
-			d_zindex.resize(inputScalars.subsetsUsed);
+			d_xyindex.resize(length.size());
+			d_zindex.resize(length.size());
 		}
 			if (inputScalars.normalization_correction)
 				d_norm.resize(inputScalars.Nt);
@@ -5500,13 +5546,13 @@ public:
 		if (inputScalars.offset && ((inputScalars.BPType == 4 && inputScalars.CT) || inputScalars.BPType == 5))
 			d_T.resize(inputScalars.subsetsUsed);
 		if (inputScalars.BPType == 5 && inputScalars.CT && inputScalars.listmode == 0 && !inputScalars.useHelical) {
-			d_geomProj5.resize(inputScalars.subsetsUsed);
-			geomProj5Host.resize(inputScalars.subsetsUsed);
+			d_geomProj5.resize(length.size());
+			geomProj5Host.resize(length.size());
 		}
 		if (useProjWindow) {
-			d_projWindow.resize(inputScalars.subsetsUsed);
-			projWindowHost.resize(inputScalars.subsetsUsed);
-			for (uint32_t kk = 0; kk < inputScalars.subsetsUsed; kk++) {
+			d_projWindow.resize(length.size());
+			projWindowHost.resize(length.size());
+			for (size_t kk = 0; kk < length.size(); kk++) {
 				d_projWindow[kk].resize(inputScalars.nMultiVolumes + 1);
 				projWindowHost[kk].resize(inputScalars.nMultiVolumes + 1);
 			}
@@ -6008,24 +6054,24 @@ public:
 #endif // END CUDA
 		// Per-launch copy of the work-group range: the 1D branch below has to flatten it, and local is a
 		// member shared with the backprojection and with the other, multidimensional launches here.
+		const uint32_t indD = osa_iter + timestep * inputScalars.subsets;
 		WORKRANGE_t localFP = local;
 		if (inputScalars.FPType == 5) {
 			SET_LAUNCH_RANGE3(global, inputScalars.nRowsD + erotus[0], (inputScalars.nColsD + forwardProjectionColumns(inputScalars) - 1) / forwardProjectionColumns(inputScalars) + erotus[1],
-				length[osa_iter + timestep * inputScalars.subsets], localFP);
+				length[indD], localFP);
 		}
 		else if ((inputScalars.CT || inputScalars.SPECT || inputScalars.PET) && inputScalars.listmode == 0) {
 			SET_LAUNCH_RANGE3(global, inputScalars.nRowsD + erotus[0], inputScalars.nColsD + erotus[1],
-				length[osa_iter + timestep * inputScalars.subsets], localFP);
+				length[indD], localFP);
 		}
 		else {
-			erotus[0] = length[osa_iter + timestep * inputScalars.subsets] % local_size[0];
+			erotus[0] = length[indD] % local_size[0];
 			if (erotus[0] > 0)
 				erotus[0] = (local_size[0] - erotus[0]);
 			SET_RANGE2(localFP, local_size[0], 1);
-			SET_LAUNCH_RANGE3(global, length[osa_iter + timestep * inputScalars.subsets] + erotus[0], 1, 1, localFP);
+			SET_LAUNCH_RANGE3(global, length[indD] + erotus[0], 1, 1, localFP);
 		}
 #if defined(METAL)
-		const uint32_t indD = osa_iter + timestep * inputScalars.subsets;
 		kParams.d_N = { static_cast<unsigned int>(VEC_X(d_N[ii])), static_cast<unsigned int>(VEC_Y(d_N[ii])), static_cast<unsigned int>(VEC_Z(d_N[ii])) };
 		kParams.d = d[ii];
 		kParams.b = b[ii];
@@ -6229,8 +6275,8 @@ public:
 			KARG_SCALAR(kTemp, kernelFP, kernelIndFPSubIter, length[osa_iter + timestep * inputScalars.subsets]);
 			if ((inputScalars.subsetType == 3 || inputScalars.subsetType == 6 || inputScalars.subsetType == 7) && inputScalars.subsets > 1 && !inputScalars.CT && !inputScalars.SPECT && !inputScalars.PET && inputScalars.listmode == 0) {
 				KARG_METAL_SLOT(kernelIndFPSubIter, 9);
-				KARG(kTemp, kernelFP, kernelIndFPSubIter, d_xyindex[osa_iter]);
-				KARG(kTemp, kernelFP, kernelIndFPSubIter, d_zindex[osa_iter]);
+				KARG(kTemp, kernelFP, kernelIndFPSubIter, d_xyindex[sharedProjectionIndices ? osa_iter : indD]);
+				KARG(kTemp, kernelFP, kernelIndFPSubIter, d_zindex[sharedProjectionIndices ? osa_iter : indD]);
 			}
 			if (inputScalars.listmode > 0 && inputScalars.indexBased) {
 				KARG_METAL_SLOT(kernelIndFPSubIter, 9);
@@ -6366,8 +6412,8 @@ public:
 			KARG_SCALAR(kTemp, kernelFP, kernelIndFPSubIter, bmax[ii]);
 			if ((inputScalars.subsetType == 3 || inputScalars.subsetType == 6 || inputScalars.subsetType == 7) && inputScalars.subsets > 1 && !inputScalars.CT && !inputScalars.SPECT && !inputScalars.PET && inputScalars.listmode == 0) {
 				KARG_METAL_SLOT(kernelIndFPSubIter, 13);
-				KARG(kTemp, kernelFP, kernelIndFPSubIter, d_xyindex[osa_iter]);
-				KARG(kTemp, kernelFP, kernelIndFPSubIter, d_zindex[osa_iter]);
+				KARG(kTemp, kernelFP, kernelIndFPSubIter, d_xyindex[sharedProjectionIndices ? osa_iter : indD]);
+				KARG(kTemp, kernelFP, kernelIndFPSubIter, d_zindex[sharedProjectionIndices ? osa_iter : indD]);
 			}
 			if (inputScalars.listmode > 0 && inputScalars.indexBased) {
 				KARG_METAL_SLOT(kernelIndFPSubIter, 15);
@@ -6876,8 +6922,8 @@ public:
 			KARG_SCALAR(kTemp, kernelBP, kernelIndBPSubIter, bmax[ii]);
 			if ((inputScalars.subsetType == 3 || inputScalars.subsetType == 6 || inputScalars.subsetType == 7) && inputScalars.subsets > 1 && !inputScalars.CT && !inputScalars.SPECT && !inputScalars.PET && inputScalars.listmode == 0) {
 				KARG_METAL_SLOT(kernelIndBPSubIter, 13);
-				KARG(kTemp, kernelBP, kernelIndBPSubIter, d_xyindex[osa_iter]);
-				KARG(kTemp, kernelBP, kernelIndBPSubIter, d_zindex[osa_iter]);
+				KARG(kTemp, kernelBP, kernelIndBPSubIter, d_xyindex[sharedProjectionIndices ? osa_iter : indD]);
+				KARG(kTemp, kernelBP, kernelIndBPSubIter, d_zindex[sharedProjectionIndices ? osa_iter : indD]);
 			}
 			if (inputScalars.listmode > 0 && inputScalars.indexBased && !compSens) {
 				KARG_METAL_SLOT(kernelIndBPSubIter, 15);
@@ -7235,7 +7281,7 @@ public:
 #if defined(METAL)
 						KARG_METAL_SLOT(kernelIndBPSubIter, 10);
 #endif
-						KARG(kTemp, kernelBP, kernelIndBPSubIter, d_projWindow[osa_iter][ii]);
+						KARG(kTemp, kernelBP, kernelIndBPSubIter, d_projWindow[sharedProjectionGeometry ? osa_iter : indD][ii]);
 					}
 					KARG_METAL_SLOT(kernelIndBPSubIter, 7);
 					KARG(kTemp, kernelBP, kernelIndBPSubIter, d_Summ[ee]);
@@ -7261,12 +7307,12 @@ public:
 					if (inputScalars.BPType == 5 && inputScalars.CT && inputScalars.listmode == 0 && !inputScalars.useHelical)
 					{
 						KARG_METAL_SLOT(kernelIndBPSubIter, 26);
-						KARG(kTemp, kernelBP, kernelIndBPSubIter, d_geomProj5[osa_iter]);
+						KARG(kTemp, kernelBP, kernelIndBPSubIter, d_geomProj5[sharedProjectionGeometry ? osa_iter : indD]);
 					}
 					// Only when the kernel was built with -DPROJWINDOW
 					if (useProjWindow) {
 						KARG_METAL_SLOT(kernelIndBPSubIter, 27);
-						KARG(kTemp, kernelBP, kernelIndBPSubIter, d_projWindow[osa_iter][ii]);
+						KARG(kTemp, kernelBP, kernelIndBPSubIter, d_projWindow[sharedProjectionGeometry ? osa_iter : indD][ii]);
 					}
 					KARG_METAL_SLOT(kernelIndBPSubIter, 2);
 					KARG(kTemp, kernelBP, kernelIndBPSubIter, d_inputImage);
@@ -7423,8 +7469,8 @@ public:
 				KARG_SCALAR(kTemp, kernelBP, kernelIndBPSubIter, length[indD]);
 				if ((inputScalars.subsetType == 3 || inputScalars.subsetType == 6 || inputScalars.subsetType == 7) && inputScalars.subsets > 1 && !inputScalars.CT && !inputScalars.SPECT && !inputScalars.PET && inputScalars.listmode == 0) {
 					KARG_METAL_SLOT(kernelIndBPSubIter, 9);
-					KARG(kTemp, kernelBP, kernelIndBPSubIter, d_xyindex[osa_iter]);
-					KARG(kTemp, kernelBP, kernelIndBPSubIter, d_zindex[osa_iter]);
+					KARG(kTemp, kernelBP, kernelIndBPSubIter, d_xyindex[sharedProjectionIndices ? osa_iter : indD]);
+					KARG(kTemp, kernelBP, kernelIndBPSubIter, d_zindex[sharedProjectionIndices ? osa_iter : indD]);
 				}
 				if (inputScalars.listmode > 0 && inputScalars.indexBased && !compSens) {
 					KARG_METAL_SLOT(kernelIndBPSubIter, 9);

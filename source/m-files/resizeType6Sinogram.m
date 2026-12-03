@@ -41,18 +41,22 @@ sinogramSizeCols = double(sinogramSizeCols);
 [endSinogramCols, exactCols] = nearestIntegerRatio(double(endSinogramCols));
 
 if exactRows && mod(size(SinM, 1) - endSinogramRows, 2) == 0
-    SinM = resize(SinM, endSinogramRows, Dimension=1, FillValue=0, Side="both"); % Pad or trim sinogram rows (symmetric)
+    SinM = padTrimCentered(SinM, endSinogramRows, 1);
 else
     SinM = resampleDetectorAxis(SinM, 1, sinogramSizeRows, endSinogramRows / sinogramSizeRows);
 end
 if exactCols && mod(size(SinM, 2) - endSinogramCols, 2) == 0
-    SinM = resize(SinM, endSinogramCols, Dimension=2, FillValue=0, Side="both"); % Pad or trim sinogram columns (symmetric)
+    SinM = padTrimCentered(SinM, endSinogramCols, 2);
 else
     SinM = resampleDetectorAxis(SinM, 2, sinogramSizeCols, endSinogramCols / sinogramSizeCols);
 end
 % Now the sinogram and FOV XZ-plane match in physical dimensions but not in resolution.
 if size(SinM, 1) ~= sinogramSizeRows || size(SinM, 2) ~= sinogramSizeCols % Resampling to the same size is the identity
-    SinM = imresize(SinM, [sinogramSizeRows, sinogramSizeCols]); % Resample the sinogram
+    projectionCount = size(SinM, 3);
+    frameCount = size(SinM, 4);
+    planes = reshape(SinM, size(SinM, 1), size(SinM, 2), []);
+    SinM = reshape(imresize(planes, [sinogramSizeRows, sinogramSizeCols]), ...
+        sinogramSizeRows, sinogramSizeCols, projectionCount, frameCount);
 end
 end
 

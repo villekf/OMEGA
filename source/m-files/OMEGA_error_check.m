@@ -205,9 +205,6 @@ end
 if options.SPECT && options.implementation == 3 && options.projector_type == 6
     error('Implementation 3 is not supported with projector type 6.')
 end
-if options.SPECT && options.implementation == 5 && options.projector_type == 6
-    error('Implementation 5 is not supported with projector type 6.')
-end
 if partitions < 1
     warning('Number of time steps is less than one. Using one time step.')
     options.partitions = 1;
@@ -428,7 +425,8 @@ if options.implementation == 3 && exist('OpenCL_matrixfree_multi_gpu','file') ~=
     error(['OpenCL reconstruction (implementation 3) selected, but OpenCL MEX-files were not installed. Run install_mex to build OpenCL MEX-files.' sprintf('\n') ...
         'If you already ran install_mex, make sure you have installed OpenCL and it can be found on path.'])
 end
-if options.implementation == 5 && exist('OpenCL_matrixfree_multi_gpu','file') ~= 3 && exist('CUDA_matrixfree_multi_gpu','file') ~= 3
+if options.implementation == 5 && options.projector_type ~= 6 && ...
+        exist('OpenCL_matrixfree_multi_gpu','file') ~= 3 && exist('CUDA_matrixfree_multi_gpu','file') ~= 3
     error(['Implementation 5 selected, but neither the OpenCL nor the CUDA MEX-files were installed. Run install_mex to build them.' sprintf('\n') ...
         'If you already ran install_mex, make sure you have installed OpenCL (or, for gpuArray support, the CUDA toolkit) and it can be found on path.'])
 end

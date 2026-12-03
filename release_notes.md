@@ -1,7 +1,11 @@
 # Release notes
 
+## OMEGA v2.3.0 (unreleased, still subject to change)
+
 - SPECT ellipse normalization uses one shared physical region for all resolution volumes, including shifted EFOVs. Explicit radii are preserved.
-- The SPECT Gaussian projector retains its collimator origin for blur calculations and uses the clipped ellipse chord for normalization.
+- SPECT projector type 2 traces from the original collimator origin through the full chord for both binned and list-mode data. Blur depth is measured from that origin. With `options.useTotLength`, all resolution volumes use the same clipped chord per ray for normalization.
+  - Without image attenuation, type 2 traverses voxel slabs within the finite support of the Gaussian or custom PSF. The PSF can reach a tile even when the central ray misses it. A ray with no clipped chord in the full normalization region still contributes zero.
+  - With image attenuation, the final backprojection slabs keep the same detector correction factors as the preceding slabs.
 - Fixed zero-sized peripheral buffers in MATLAB multi-resolution projection operators.
 
 - Dynamic reconstruction improvements

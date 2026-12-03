@@ -80,7 +80,13 @@ if options.useEFOV
         dyM = options.FOVyOrig / NyM;
         dzM = options.axialFOVOrig / NzM;
         type6MultiRes = isfield(options, 'projector_type') && options.projector_type == 6;
-        sideVoxels = @(len, d) max(0, ceil(double(len) / double(d) - 1e-6));
+        legacyEFOV = isfield(options, 'legacyEFOV') && options.legacyEFOV;
+        coarseSlabSpacing = type6MultiRes || legacyEFOV;
+        if legacyEFOV
+            sideVoxels = @(len, d) round(double(len) / double(d));
+        else
+            sideVoxels = @(len, d) max(0, ceil(double(len) / double(d) - 1e-6));
+        end
 
         % A shifted EFOV can leave one side with zero or negative thickness
         % at the active coarse resolution. Disable that EFOV direction before
@@ -89,7 +95,7 @@ if options.useEFOV
         if options.axialEFOV
             zLow = (options.axial_fov - options.axialFOVOrig) / 2 - options.eFOVShift(3);
             zHigh = (options.axial_fov - options.axialFOVOrig) / 2 + options.eFOVShift(3);
-            if type6MultiRes
+            if coarseSlabSpacing
                 sideCounts = [sideVoxels(zLow, dzM), sideVoxels(zHigh, dzM)];
             else
                 sideCounts = [round(zLow / dzM), round(zHigh / dzM)];
@@ -106,7 +112,7 @@ if options.useEFOV
             xHigh = (options.FOVa_x - options.FOVxOrig) / 2 + options.eFOVShift(1);
             yLow = (options.FOVa_y - options.FOVyOrig) / 2 - options.eFOVShift(2);
             yHigh = (options.FOVa_y - options.FOVyOrig) / 2 + options.eFOVShift(2);
-            if type6MultiRes
+            if coarseSlabSpacing
                 sideCounts = [sideVoxels(xLow, dxM), sideVoxels(xHigh, dxM), ...
                     sideVoxels(yLow, dyM), sideVoxels(yHigh, dyM)];
             else
@@ -146,7 +152,7 @@ if options.useEFOV
 
             requestedZLow = (options.axial_fov - options.axialFOVOrig) / 2 - options.eFOVShift(3);
             requestedZHigh = (options.axial_fov - options.axialFOVOrig) / 2 + options.eFOVShift(3);
-            if type6MultiRes
+            if coarseSlabSpacing
                 NzM1 = sideVoxels(requestedZLow, dzM);
                 NzM2 = sideVoxels(requestedZHigh, dzM);
                 FOVzM1 = NzM1 * dzM;
@@ -168,7 +174,7 @@ if options.useEFOV
             FOVxM6 = options.FOVxOrig;
             NxM5 = NxM;
             NxM6 = NxM;
-            if type6MultiRes
+            if coarseSlabSpacing
                 NxM3 = sideVoxels(requestedXLow, dxM);
                 NxM4 = sideVoxels(requestedXHigh, dxM);
                 FOVxM3 = NxM3 * dxM;
@@ -206,7 +212,7 @@ if options.useEFOV
             options.FOVa_y = [FOVyM0, FOVyM1, FOVyM2, FOVyM3, FOVyM4, FOVyM5, FOVyM6];
             options.Ny = uint32([NyM0, NyM1, NyM2, NyM3, NyM4, NyM5, NyM6]);
 
-            if type6MultiRes
+            if coarseSlabSpacing
                 NzM3 = NzM + NzM1 + NzM2;
                 FOVzM3 = NzM3 * dzM;
             else
@@ -246,7 +252,7 @@ if options.useEFOV
             options.Nz = uint32([NzM0, NzM1, NzM2]);
         end
 
-        if type6MultiRes
+        if type6MultiRes && ~legacyEFOV
             fineSpacing = double(options.imageAttenuationFineSpacing(:).');
             padLowMm = [0, 0, 0];
             padHighMm = [0, 0, 0];
@@ -337,6 +343,7 @@ if options.useEFOV
         options.NyPrior = options.Ny(1);
         options.NzPrior = options.Nz(1);
         else
+            options.useEFOV = false;
             options.useMultiResolutionVolumes = false;
             options.nMultiVolumes = 0;
             options.Nx = options.NxOrig;
@@ -345,6 +352,19 @@ if options.useEFOV
             options.FOVa_x = options.FOVxOrig;
             options.FOVa_y = options.FOVyOrig;
             options.axial_fov = options.axialFOVOrig;
+            originalSize = double([options.Nx, options.Ny, options.Nz]);
+            fullSize = double([nx, ny, nz]);
+            added = fullSize - originalSize;
+            first = 1 + max(0, min(added, round(added / 2 - ...
+                double(options.eFOVShift(:).') ./ options.imageAttenuationFineSpacing)));
+            if numel(options.x0) == prod(fullSize)
+                initialImage = reshape(options.x0, fullSize);
+                options.x0 = initialImage(first(1) + (0:originalSize(1)-1), ...
+                    first(2) + (0:originalSize(2)-1), first(3) + (0:originalSize(3)-1));
+            end
+            options.NxFull = options.Nx;
+            options.NyFull = options.Ny;
+            options.NzFull = options.Nz;
             options.eFOVShift = [0 0 0];
             options.eFOVIndices = ones(options.Nz, 1, 'uint8');
             options.maskPrior = ones(options.Nx, options.Ny, 'uint8');

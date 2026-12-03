@@ -136,9 +136,7 @@ function outputFP = forwardProjectionType6(options, recApu, loopVar, koko, nMeas
             if isfield(options, 'CDRFOnTheFly') && options.CDRFOnTheFly
                 PSF = type6CDRFKernel(options, ii, u1, gridSize, gridNz);
             elseif ~isempty(options.gFilter)
-                PSF = imtranslate(options.gFilter, [0, 0, options.blurPlanes(u1)], FillValues=0);
-                PSF = PSF(:, :, 1:gridNx);
-                PSF = permute(PSF, [3 2 1]);
+                PSF = type6ShiftFilter(options.gFilter, options.blurPlanes(u1), gridNx);
             else
                 PSF = [];
             end

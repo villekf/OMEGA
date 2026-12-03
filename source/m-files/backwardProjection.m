@@ -50,6 +50,10 @@ projType = options.projector_type;
 if projType == 1 || projType == 11
     projType = 1;
 end
+if options.listmode > 0
+    options.compute_sensitivity_image = options.compute_sensitivity_image && ...
+        isfield(options, 'listmodeSensitivityBackprojection') && options.listmodeSensitivityBackprojection;
+end
 listmodeSPECTSensitivity = options.listmode > 0 && options.compute_sensitivity_image && options.SPECT;
 if listmodeSPECTSensitivity
 	if isfield(options, 'sensitivityViewWeights') && ~isempty(options.sensitivityViewWeights)
@@ -177,9 +181,7 @@ function output = backwardProjectionType6(options, input, koko, norm_input, corr
             if isfield(options, 'CDRFOnTheFly') && options.CDRFOnTheFly
                 PSF = type6CDRFKernel(options, volume, u1, gridSize, gridNz);
             elseif ~isempty(options.gFilter)
-                PSF = imtranslate(options.gFilter, [0, 0, options.blurPlanes(u1)], FillValues=0);
-                PSF = PSF(:, :, 1:gridNx);
-                PSF = permute(PSF, [3 2 1]);
+                PSF = type6ShiftFilter(options.gFilter, options.blurPlanes(u1), gridNx);
             else
                 PSF = [];
             end

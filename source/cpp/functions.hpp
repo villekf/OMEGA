@@ -4041,7 +4041,6 @@ inline af::array type6CentralRayPathWeights(const Weighting& w_vec, const scalar
 	const float cx = inputScalars.ellipseCenterX, cy = inputScalars.ellipseCenterY, cz = inputScalars.ellipseCenterZ;
 	const float rx = inputScalars.ellipseRadiusX, ry = inputScalars.ellipseRadiusY, rz = inputScalars.ellipseRadiusZ;
 	const bool box = inputScalars.ellipsePower > 1.0e20f;
-	const bool ellipse = inputScalars.ellipsePower == 2.f;
 	const af::array rowIndex = af::tile(af::range(af::dim4(rows, 1), 0), 1, cols);
 	const af::array colIndex = af::tile(af::range(af::dim4(1, cols), 1), rows, 1);
 	const af::array rowOffset = (rowIndex - .5f * static_cast<float>(rows - 1)) * w_vec.dPitchX;
@@ -4084,7 +4083,7 @@ inline af::array type6CentralRayPathWeights(const Weighting& w_vec, const scalar
 			}
 			chord = af::max(hi - af::max(lo, sourceN), 0.f);
 			valid = valid & (chord > 1.0e-6f);
-		} else if (ellipse) {
+		} else {
 			const float invRx2 = 1.f / (rx * rx), invRy2 = 1.f / (ry * ry);
 			const float A = nx * nx * invRx2 + ny * ny * invRy2;
 			const af::array px = qx - cx, py = qy - cy;
@@ -4096,9 +4095,6 @@ inline af::array type6CentralRayPathWeights(const Weighting& w_vec, const scalar
 			const af::array tEntry = (-B - root) / (2.f * A);
 			chord = af::max(tExit - af::max(tEntry, sourceN), 0.f);
 			valid = valid & (disc > 1.0e-12f) & (chord > 1.0e-6f);
-		} else {
-			mexPrint("Projector type 6 path normalization requires box or elliptical SPECT support");
-			return af::constant(0.f, rows, cols, length);
 		}
 		const af::array plane = af::select(valid, voxelVolume / af::max(chord, 1.0e-6f), 0.f);
 		stacked = kk == 0 ? plane : af::join(2, stacked, plane);
@@ -4116,7 +4112,14 @@ inline af::array type6Weights(const scalarStruct& inputScalars, const Weighting&
 		return af::array();
 	}
 	const bool useMask = inputScalars.maskFP;
-	const af::array pathWeight = type6CentralRayPathWeights(w_vec, inputScalars, uu, length, timestep);
+	if (inputScalars.useTotLength && inputScalars.ellipsePower != 2.f && !(inputScalars.ellipsePower > 1.0e20f)) {
+		mexPrint("Projector type 6 path normalization requires box or elliptical SPECT support");
+		proj.type6Error = true;
+		return af::array();
+	}
+	const af::array pathWeight = inputScalars.useTotLength
+		? type6CentralRayPathWeights(w_vec, inputScalars, uu, length, timestep)
+		: af::constant(1.f, inputScalars.nRowsD, inputScalars.nColsD, length);
 	if (!useNorm && !useScat && !useGlobal && !useMask)
 		return pathWeight;
 	const size_t nDet = static_cast<size_t>(inputScalars.nRowsD) * static_cast<size_t>(inputScalars.nColsD);

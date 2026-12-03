@@ -2,6 +2,10 @@ function weights = type6CentralRayWeights(options, views)
 %TYPE6CENTRALRAYWEIGHTS Voxel-volume / clipped central-ray length per detector bin.
 % Uses the same panel geometry and elliptical-cylinder or box support as
 % type6CentralRayPathWeights in the native reconstruction projector.
+if isfield(options, 'useTotLength') && ~options.useTotLength
+    weights = cast(1, options.cType);
+    return
+end
 rows = double(options.nRowsD);
 cols = double(options.nColsD);
 rowOffset = ((0:rows-1)' - (rows-1)/2) * double(options.dPitchX);

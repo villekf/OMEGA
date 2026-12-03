@@ -202,9 +202,8 @@ def _resampleType6Measurements(options):
     same grid. Dynamic data (a list of frames or a 4-D array) is supported.
     Integer data is returned as float32 (resampled counts are not integers).
 
-    This must run before parseInputs(). The built-in reconstruction may call it after addProjector() when it
-    loads measurements from fpath, so the detector-size dependent fields are refreshed here too. The
-    measurement arrays are rebound, never written in place (the arrays can be shared with the caller).
+    Run before addProjector() derives subset sizes and before corrections are applied.
+    Normalization is supplied on the resulting grid.
 
     Parameters
     ----------
@@ -220,10 +219,11 @@ def _resampleType6Measurements(options):
         return
     if getattr(options, 'listmode', False):
         return
-    if (isinstance(sinM, np.ndarray) and sinM.ndim == 1 and
-            np.asarray(getattr(options, 'x', np.empty(0))).size == sinM.size * 6):
-        # Listmode SPECT uses SinM as event weights and x as one source/detector
-        # coordinate tuple per event, not as a flattened detector image.
+    coords = getattr(options, 'x', np.empty(0))
+    if isinstance(sinM, list) and isinstance(coords, list) and len(sinM) == len(coords):
+        if all(np.asarray(x).size == np.asarray(y).size * 6 for x, y in zip(coords, sinM)):
+            return
+    if isinstance(sinM, np.ndarray) and sinM.ndim == 1 and np.asarray(coords).size == sinM.size * 6:
         return
 
     def scalar(name):
@@ -232,11 +232,6 @@ def _resampleType6Measurements(options):
             raise ValueError('options.' + name + ' is empty, it is required for the type-6 measurement resampling!')
         return float(values[0])
 
-    sinM = options.SinM
-    reference = _firstArray(sinM)
-    if reference is None:
-        # Nothing to resample (e.g. the measurements are loaded later)
-        return
     dPitchX = scalar('dPitchX')
     dPitchY = scalar('dPitchY')
     # The same pixel size defaults as in addProjector
@@ -248,7 +243,7 @@ def _resampleType6Measurements(options):
     if dPitchY == 0. and dPitchX > 0.:
         dPitchY = dPitchX
     FOVx = scalar('FOVa_x')
-    axialFOV = scalar('axial_fov')
+    axialFOV = scalar('axial_fov') or dPitchY
     if min(dPitchX, dPitchY, FOVx, axialFOV) <= 0.:
         raise ValueError('The type-6 measurement resampling requires positive options.dPitchX (or dPitch), options.dPitchY, '
                          'options.FOVa_x and options.axial_fov!')
@@ -305,16 +300,27 @@ def _resampleType6Measurements(options):
     def matches(array):
         return isinstance(array, np.ndarray) and array.ndim >= 2 and array.shape[0] == measRows and array.shape[1] == measCols
 
+    projections = int(getattr(options, 'nProjections', 0)) or (reference.shape[2] if reference.ndim >= 3 else 1)
+    if isinstance(sinM, (list, tuple)):
+        totalProjections = sum(frame.shape[2] if frame.ndim >= 3 else 1 for frame in sinM)
+    else:
+        totalProjections = projections * (reference.shape[3] if reference.ndim == 4 else 1)
+    projectionDepths = {1, projections, totalProjections}
+    inputSizes = {measRows * measCols * depth for depth in projectionDepths}
+    outputSizes = {newRows * newCols * depth for depth in projectionDepths}
+
     def resample(value, isSinM):
         if isinstance(value, list):
             return [resample(v, isSinM) for v in value]
         if isinstance(value, tuple):
             return tuple(resample(v, isSinM) for v in value)
         if isinstance(value, np.ndarray) and value.size > 0:
-            if isSinM and value.ndim == 1:
+            if isSinM and value.ndim <= 2:
                 if value.size % (measRows * measCols) != 0:
                     raise ValueError('The number of elements in options.SinM is not a multiple of nRowsD * nColsD!')
                 value = np.reshape(value, (measRows, measCols, -1), order='F')
+            if value.ndim == 1 and value.size in inputSizes and value.size not in outputSizes:
+                value = value.reshape((measRows, measCols, -1), order='F')
             if matches(value):
                 value = _resampleArray(value, endRows, endCols, outputRows, outputCols)
                 if crop:
@@ -322,16 +328,19 @@ def _resampleType6Measurements(options):
                 return np.asfortranarray(value)
         return value
 
-    if getattr(options, 'useMaskFP', False):
-        mask = np.asarray(options.maskFP)
-        planes = int(options.maskFPZ)
-        if mask.size != measRows * measCols * planes:
-            raise ValueError('The type-6 forward mask must match the input detector dimensions and maskFPZ.')
-        mask = mask.reshape((measRows, measCols, planes), order='F')
-        mask = _resampleDetectorMask(
-            mask, outputRows, outputCols, endRows / outputRows, endCols / outputCols,
-        )
-        options.maskFP = np.asfortranarray(mask[rowStart:rowStart + newRows, colStart:colStart + newCols])
+    mask = np.asarray(getattr(options, 'maskFP', np.empty(0)))
+    if mask.size > 1:
+        heads = int(getattr(options, 'nHeads', 1))
+        inputSizes.add(measRows * measCols * heads)
+        outputSizes.add(newRows * newCols * heads)
+        onInputGrid = (mask.shape[:2] == (measRows, measCols) if mask.ndim >= 2
+                       else mask.size in inputSizes and mask.size not in outputSizes)
+        if onInputGrid:
+            mask = mask.reshape((measRows, measCols, -1), order='F')
+            mask = _resampleDetectorMask(
+                mask, outputRows, outputCols, endRows / outputRows, endCols / outputCols,
+            )
+            options.maskFP = np.asfortranarray(mask[rowStart:rowStart + newRows, colStart:colStart + newCols])
 
     if getattr(options, 'verbose', 1) > 0:
         suffix = ' (off-centre detector window)' if offCentre else ''
@@ -339,19 +348,11 @@ def _resampleType6Measurements(options):
               (measRows, measCols, newRows, newCols, suffix))
     options.SinM = resample(options.SinM, True)
     options.ScatterC = resample(options.ScatterC, False)
+    if hasattr(options, 'corrVector'):
+        options.corrVector = np.asarray(resample(options.corrVector, False), dtype=np.float32).ravel(order='F')
     if hasattr(options, 'SinDelayed'):
         options.SinDelayed = resample(options.SinDelayed, False)
     options.cropProjections = crop
     options.nRowsD = newRows
     options.nColsD = newCols
     options._type6MeasurementsResampled = True
-    # Keep any detector dimensions that addProjector() initialized in sync
-    # with the newly resampled arrays before native transfer or parseInputs().
-    nProjections = int(getattr(options, 'nProjections', 0))
-    for name, value in (('measurement_nRowsD', newRows), ('measurement_nColsD', newCols),
-                        ('Ndist', newRows), ('Nang', newCols),
-                        ('det_per_ring', newRows * nProjections),
-                        ('det_w_pseudo', newRows * nProjections),
-                        ('cryst_per_block', newRows * newCols)):
-        if hasattr(options, name):
-            setattr(options, name, value)
