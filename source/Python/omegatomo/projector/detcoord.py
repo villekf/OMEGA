@@ -1491,50 +1491,51 @@ def _prepare_odrt_psf(options: proj.projectorClass) -> None:
     (u, v, depth) table using explicit mm spacing. ODRT values are applied
     directly as response weights (use density values in mm^-2 when matching
     the analytic Gaussian's scale). The public ``options.gFilter`` input is
-    shared in pure modes; hybrid types 26/62 retain type-6 semantics and use
+    shared in pure modes; PyTorch type 6 converts physical tables to its
+    rotated image lattice. Hybrid types 26/62 retain type-6 semantics and use
     the analytic ODRT response because they need both representations.
     """
-    try:
-        raw_filter = np.asarray(options.gFilter)
-    except (TypeError, ValueError) as exc:
-        raise ValueError('ODRT gFilter must be a 2-D or 3-D numeric array') from exc
+    options.gFilter, options.gFilterSpacing = _validate_spect_psf_table(
+        options.gFilter, options.gFilterSpacing, 'ODRT',
+    )
+    options.gFilterCustom = bool(options.gFilter.size)
+    shape = options.gFilter.shape if options.gFilterCustom else (0, 0, 0)
+    options.gFilterNu, options.gFilterNv, options.gFilterNd = map(int, shape)
 
-    # The class default is a one-dimensional empty array. Keep that as the
-    # explicit disabled state, and clear metadata in case an options object is
-    # reused after a filter was previously prepared.
+
+def _validate_spect_psf_table(g_filter, g_spacing, label):
+    try:
+        raw_filter = np.asarray(g_filter)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{label} gFilter must be a 2-D or 3-D numeric array') from exc
+
     if raw_filter.size == 0:
         if raw_filter.ndim > 1:
-            raise ValueError('ODRT gFilter must have non-zero dimensions')
-        options.gFilter = np.empty(0, dtype=np.float32)
-        options.gFilterSpacing = np.empty(0, dtype=np.float32)
-        options.gFilterCustom = False
-        options.gFilterNu = 0
-        options.gFilterNv = 0
-        options.gFilterNd = 0
-        return
+            raise ValueError(f'{label} gFilter must have non-zero dimensions')
+        return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32)
 
     if not np.issubdtype(raw_filter.dtype, np.number) or np.iscomplexobj(raw_filter):
-        raise ValueError('ODRT gFilter must be a real numeric array')
+        raise ValueError(f'{label} gFilter must be a real numeric array')
 
     try:
         with np.errstate(over='ignore', invalid='ignore'):
-            filter_array = np.asarray(options.gFilter, dtype=np.float32)
+            filter_array = np.asarray(raw_filter, dtype=np.float32)
     except (TypeError, ValueError) as exc:
-        raise ValueError('ODRT gFilter must be a 2-D or 3-D numeric array') from exc
+        raise ValueError(f'{label} gFilter must be a 2-D or 3-D numeric array') from exc
     # MATLAB cannot retain a trailing singleton third dimension (ndims reports
     # 2 for an N-by-M-by-1 array), so treat a 2-D input as a one-slice depth
     # table in both front ends.
     if filter_array.ndim == 2:
         filter_array = filter_array[:, :, np.newaxis]
     if filter_array.ndim != 3 or min(filter_array.shape) < 1:
-        raise ValueError('ODRT gFilter must be a non-empty 2-D or 3-D array with axes (u, v, depth)')
+        raise ValueError(f'{label} gFilter must be a non-empty 2-D or 3-D array with axes (u, v, depth)')
     if not np.all(np.isfinite(filter_array)):
-        raise ValueError('ODRT gFilter values must be finite float32 values')
+        raise ValueError(f'{label} gFilter values must be finite float32 values')
     if np.any(filter_array < 0.) or not np.any(filter_array > 0.):
-        raise ValueError('ODRT gFilter must contain non-negative weights and at least one positive value')
+        raise ValueError(f'{label} gFilter must contain non-negative weights and at least one positive value')
 
     try:
-        spacing = np.asarray(options.gFilterSpacing, dtype=np.float64).reshape(-1)
+        spacing = np.asarray(g_spacing, dtype=np.float64).reshape(-1)
     except (TypeError, ValueError) as exc:
         raise ValueError('gFilterSpacing must contain three positive finite values (du, dv, dd)') from exc
     if spacing.size != 3 or not np.all(np.isfinite(spacing)) or np.any(spacing <= 0.):
@@ -1544,18 +1545,17 @@ def _prepare_odrt_psf(options: proj.projectorClass) -> None:
     if not np.all(np.isfinite(spacing)) or np.any(spacing <= 0.):
         raise ValueError('gFilterSpacing values must be representable as positive float32 values')
 
-    options.gFilter = np.asfortranarray(filter_array)
-    options.gFilterSpacing = np.ascontiguousarray(spacing, dtype=np.float32)
-    options.gFilterCustom = True
-    options.gFilterNu, options.gFilterNv, options.gFilterNd = map(int, filter_array.shape)
+    return np.asfortranarray(filter_array), np.ascontiguousarray(spacing, dtype=np.float32)
+
+
 def _type6_cdrf_resources(options: proj.projectorClass, manualCDRF: bool, multires: bool):
-    explicitOff = options.CDRFOnTheFly is not None and not options.CDRFOnTheFly
     """Sub-voxel type-6 geometry and analytic CDRF coefficients for the C library path.
 
     Uses the main volume (index 0). ``blurPlanesF`` includes the collimator length and
     detector distance so that the depth is the distance from the collimator surface.
     Expects raveled angles, swivelAngles and radiusPerProj.
     """
+    explicitOff = options.CDRFOnTheFly is not None and not options.CDRFOnTheFly
     panel_tilt = np.deg2rad(np.asarray(options.swivelAngles, dtype=np.float64).reshape(-1) -
                             np.asarray(options.angles, dtype=np.float64).reshape(-1) + 180.)
     radius = np.asarray(options.radiusPerProj, dtype=np.float64).reshape(-1)
@@ -1578,6 +1578,10 @@ def _type6_cdrf_resources(options: proj.projectorClass, manualCDRF: bool, multir
     Axy = 2. * float(options.colR) / col_l_xy if validLengths else 0.
     options.CDRFCoeffs6 = np.ascontiguousarray(
         np.array([Az, Az * offset_z, Axy, Axy * offset_xy, float(options.iR)], dtype=np.float32))
+    if getattr(options, '_type6_custom_psf', False):
+        if not validLengths:
+            raise ValueError('A custom type-6 table requires positive collimator lengths for its depth origin.')
+        return
     if options.CDRFOnTheFly is None:
         # The on-the-fly response is faster than the precomputed filter bank (with the fused GPU pipeline
         # several times so) and more accurate, so it is the default whenever the collimator parameters
@@ -1697,7 +1701,20 @@ def SPECTParameters(options: proj.projectorClass):
     # 26/62 need both a type-6 image-grid convolution kernel and a ray-local
     # ODRT table; retain the legacy gFilter interpretation there and leave
     # ODRT analytic until both representations can be supplied or converted.
-    if options.projector_type in (2, 12, 21, 22):
+    from .type6_psf import has_type6_psf_table, validate_type6_psf_options
+    options._type6_custom_psf = has_type6_psf_table(options)
+    if options._type6_custom_psf:
+        validate_type6_psf_options(options)
+        table, spacing = _validate_spect_psf_table(options.gFilter, options.gFilterSpacing, 'Type-6')
+        if not table.size:
+            raise ValueError('A custom type-6 PSF requires gFilter and gFilterSpacing.')
+        options.gFilter = table.copy(order='F')
+        options.gFilterSpacing = spacing.copy()
+        options.gFilter.flags.writeable = False
+        options.gFilterSpacing.flags.writeable = False
+        options.gFilterCustom = False
+        options.gFilterNu = options.gFilterNv = options.gFilterNd = 0
+    elif options.projector_type in (2, 12, 21, 22):
         _prepare_odrt_psf(options)
     elif options.projector_type in (6, 16, 26, 61, 62, 66):
         # Clear only ODRT metadata; these projectors retain their established
@@ -1752,7 +1769,8 @@ def SPECTParameters(options: proj.projectorClass):
                 (len(options.gFilter) > 0 if isinstance(options.gFilter, (list, tuple)) else np.asarray(options.gFilter).size > 0)
                 or _type6_sigma_provided(options.sigmaZ) or _type6_sigma_provided(options.sigmaXY)
             )
-            options.gFilter = _type6_multires_filter_resources(options, volume_count, filter_depth)
+            if not options._type6_custom_psf:
+                options.gFilter = _type6_multires_filter_resources(options, volume_count, filter_depth)
             options.type6TotalLength = _type6_total_lengths(options)
             _type6_cdrf_resources(options, manualCDRF, True)
             if not options.useTotLength:
@@ -1854,7 +1872,8 @@ def SPECTParameters(options: proj.projectorClass):
         options.uu = 1
         options.ub = 1
 
-        options.gFilter = [np.asfortranarray(options.gFilter.astype(dtype=np.float32))]
+        if not options._type6_custom_psf:
+            options.gFilter = [np.asfortranarray(options.gFilter.astype(dtype=np.float32))]
         options.angles = options.angles.ravel('F').astype(dtype=np.float32)
         options.swivelAngles = options.swivelAngles.ravel('F').astype(dtype=np.float32)
         options.radiusPerProj = options.radiusPerProj.ravel('F').astype(dtype=np.float32)

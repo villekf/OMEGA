@@ -127,6 +127,11 @@ class projectorClass:
     CDRFCoeffs6: npt.NDArray[np.float32] = np.zeros(5, dtype = np.float32) # {Az, Bz, Axy, Bxy, C} for the on-the-fly CDRF
     CDRFOnTheFly: Optional[bool] = None # Compute the CDRF per projection in the native library (None = automatic)
     type6BPRotation: str = 'adjoint' # Projector type 6: how the backprojection rotates a view back into the image, 'adjoint' (default, exact transpose of the forward rotation) or 'fast' (cheaper gather, only an approximate transpose)
+    # Custom PyTorch type-6 table (gFilter with gFilterSpacing in mm).
+    type6PSFMode: str = 'dense'  # 'dense', 'crop', or 'rank1'
+    type6PSFAxialRadiusMM: float = 59.04
+    type6PSFCacheMB: float = 2048.0  # PSF, rotation grid, and CT factor cache in MiB.
+    type6PSFViewBatch: int = 8  # PyTorch dense/crop views per batch; one uses the per-view path.
     type6AttenuationCache: float = 0.4 # Projector type 6: fraction of the available GPU memory the attenuation cache may use (clamped to [0, 0.9], 0 = keep nothing)
     CDRFModel: str = 'gaussian' # Projector type 6: the model of the collimator response of the on-the-fly CDRF, 'gaussian' (default) or 'square' (square holes: a triangle convolved with the intrinsic Gaussian)
     cropProjections: Optional[bool] = None # Type-6 SPECT detector-window crop; automatic by default, forced on for an off-centre FOV

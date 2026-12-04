@@ -440,6 +440,12 @@ def _upload_static_buffers(self: Any, torch: Any) -> None:
     self.mps_empty_uint32 = torch.empty(0, dtype=torch.uint32, device='mps')
     self.dummy_buffer = self.mps_empty_float32
     self.d_Sens = torch.zeros(1, dtype=torch.float32, device='mps')
+    if getattr(self, '_type6_custom_psf', False):
+        # The Torch projector uploads correction slices for the active view batch.
+        self.d_detectorVector = self.d_attenuation_image = None
+        self.d_attenuation = self.d_norm = self.d_scatter = self.d_maskFP = None
+        self.d_maskBP = self.d_gFilter = None
+        return
 
     from .init import _initialize_coordinate_buffers, _initialize_detector_vector_buffers
     _initialize_coordinate_buffers(self, lambda value: _mps_tensor_from_numpy(torch, value, np.float32))
@@ -771,6 +777,7 @@ def _projection_size(self: Any, timestep: int, subset: int) -> int:
 
 def forward_projection_mps(self: Any, f: Any, subset: int, timestep: int) -> Any:
     import torch
+    from .projfunctions import _type6_torch_ops, _type6_view_batch
     if not 0 <= timestep < self.Nt or not 0 <= subset < self.subsets:
         raise IndexError('timestep and subset must identify an initialized frame/subset pair')
     _validate_configuration(self)
@@ -783,16 +790,20 @@ def forward_projection_mps(self: Any, f: Any, subset: int, timestep: int) -> Any
         if image.numel() != self.N[volume]:
             raise ValueError(f'Volume {volume} has {image.numel()} elements, expected {self.N[volume]}')
         inputs[volume] = image
+    batch_type6 = (self.FPType == 6 and _type6_view_batch(self)
+                   and self.nProjSubset[timestep, subset] > 1)
+    ops = _type6_torch_ops(self) if self.FPType == 6 else None
     output = torch.zeros(_projection_size(self, timestep, subset), dtype=torch.float32, device='mps')
     for volume, image in enumerate(inputs):
         if self.use_psf:
             image = self.computeConvolution(image, volume)
         partial = torch.zeros_like(output)
         if self.FPType == 6:
-            from .projfunctions import _type6_torch_ops, type6_forward
+            from .projfunctions import type6_forward
             with torch.no_grad(): # Disabling GradMode prevents MPS from retaining per-view state across OSEM subsets.
-                type6_forward(self, image, partial, volume, subset, timestep, ops=_type6_torch_ops(self))
-            torch.mps.synchronize()
+                type6_forward(self, image, partial, volume, subset, timestep, ops=ops)
+            if not batch_type6:
+                torch.mps.synchronize()
         else:
             args = _kernel_args(self, self.d_scalar_params[timestep][subset][volume], image, partial, subset, timestep, 'forward', volume)
             self.knlF(
@@ -801,11 +812,14 @@ def forward_projection_mps(self: Any, f: Any, subset: int, timestep: int) -> Any
                 group_size=tuple(int(value) for value in self.localSizeFP),
             )
         output += partial
+    if batch_type6:
+        torch.mps.synchronize()
     return output
 
 
 def backward_projection_mps(self: Any, y: Any, subset: int, timestep: int) -> Any:
     import torch
+    from .projfunctions import _type6_torch_ops, _type6_view_batch
     if not 0 <= timestep < self.Nt or not 0 <= subset < self.subsets:
         raise IndexError('timestep and subset must identify an initialized frame/subset pair')
     _validate_configuration(self)
@@ -813,14 +827,18 @@ def backward_projection_mps(self: Any, y: Any, subset: int, timestep: int) -> An
     expected = _projection_size(self, timestep, subset)
     if y.numel() != expected:
         raise ValueError(f'Backprojection input has {y.numel()} elements, expected {expected}')
+    batch_type6 = (self.BPType == 6 and _type6_view_batch(self)
+                   and self.nProjSubset[timestep, subset] > 1)
+    ops = _type6_torch_ops(self) if self.BPType == 6 else None
     outputs: list[Any] = []
     for volume in range(int(self.nMultiVolumes) + 1):
         output = torch.zeros(int(np.asarray(self.N).reshape(-1)[volume]), dtype=torch.float32, device='mps')
         if self.BPType == 6:
-            from .projfunctions import _type6_torch_ops, type6_backward
+            from .projfunctions import type6_backward
             with torch.no_grad():
-                type6_backward(self, y, output, volume, subset, timestep, ops=_type6_torch_ops(self))
-            torch.mps.synchronize()
+                type6_backward(self, y, output, volume, subset, timestep, ops=ops)
+            if not batch_type6:
+                torch.mps.synchronize()
         else:
             args = _kernel_args(self, self.d_scalar_params[timestep][subset][volume], y, output, subset, timestep, 'backward', volume)
             self.knlB(
@@ -829,4 +847,6 @@ def backward_projection_mps(self: Any, y: Any, subset: int, timestep: int) -> An
                 group_size=tuple(int(value) for value in self.localSizeBP),
             )
         outputs.append(self.computeConvolution(output, volume) if self.use_psf else output)
+    if batch_type6:
+        torch.mps.synchronize()
     return outputs[0] if self.nMultiVolumes == 0 else outputs

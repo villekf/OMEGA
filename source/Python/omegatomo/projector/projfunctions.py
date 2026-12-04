@@ -2087,6 +2087,29 @@ def _type6_axis_offset(self: Any, volume: int) -> tuple[float, float]:
             -float(by[volume]) / spacing[1][volume] - n[1] / 2.)
 
 
+def _type6_detector_pitch(self: Any) -> tuple[float, float]:
+    """Spacing of the public measurement lattice in transverse and axial mm."""
+    return (
+        float(getattr(self, 'dPitchX', 0.) or np.asarray(self.dy).flat[0]),
+        float(getattr(self, 'dPitchY', 0.) or np.asarray(self.dz).flat[0]),
+    )
+
+
+def _type6_detector_map(self: Any, volume: int, grid: tuple[int, int]):
+    """Map physical detector rows and columns onto the rotated image lattice."""
+    rows = int(getattr(self, 'measurement_nRowsD', self.nRowsD))
+    cols = int(getattr(self, 'measurement_nColsD', self.nColsD))
+    pitch_x, pitch_y = _type6_detector_pitch(self)
+    dy, dz = (float(np.asarray(getattr(self, name)).flat[volume]) for name in ('dy', 'dz'))
+    bz = float(np.asarray(self.bz).flat[volume])
+    pad_lo, _ = _type6_padding_z(self, volume)
+    trans_scale = pitch_x / dy
+    axial_scale = pitch_y / dz
+    trans_origin = (grid[0] - 1) / 2. - (rows - 1) * trans_scale / 2.
+    axial_origin = -bz / dz - (cols - 1) * axial_scale / 2. - .5 + pad_lo
+    return rows, cols, trans_scale, trans_origin, axial_scale, axial_origin
+
+
 def _type6_panel_shift(self: Any, volume: int, view: int, grid_ny: int) -> float:
     """Native type-6 detector-panel shift in the requested volume's voxels."""
     values = np.asarray(getattr(self, 'blurPlanes2F', np.empty(0)), dtype=np.float64).reshape(-1)
@@ -2105,7 +2128,10 @@ def _type6_panel_shift(self: Any, volume: int, view: int, grid_ny: int) -> float
     centered = (abs(ox) < 1e-3 and abs(oy) < 1e-3 and
                 abs(float(bz[0] + int(self.Nz[0]) * dz[0] * .5)) < 1e-3 * float(dz[0]))
     grid_nz = int(self.Nz[volume]) + pad_lo + pad_hi
+    pitch_x, pitch_y = _type6_detector_pitch(self)
     resample = (volume > 0 or not centered or pad_lo != pad_hi or
+                not np.isclose(pitch_x, float(np.asarray(self.dy).flat[volume])) or
+                not np.isclose(pitch_y, dz[volume]) or
                 int(self.nRowsD) > grid_ny or int(self.nColsD) > grid_nz)
     if not resample and (grid_ny - int(self.nRowsD)) % 2:
         shift += .5
@@ -2130,8 +2156,8 @@ def _type6_rotation_grid(self: Any, volume: int) -> tuple[int, int]:
     radius = float(np.sqrt(max(x0 * x0, x1 * x1) + max(y0 * y0, y1 * y1)))
     radius_y = radius
     dx0 = float(dx[0])
-    dy0 = float(dy[0])
-    if .5 * float(getattr(self, 'nRowsD', 0)) * dy0 > radius:
+    pitch_x, _ = _type6_detector_pitch(self)
+    if .5 * float(getattr(self, 'nRowsD', 0)) * pitch_x > radius:
         shifts = np.asarray(getattr(self, 'blurPlanes2F', np.empty(0)), dtype=np.float64)
         if shifts.size:
             radius_y += float(np.max(np.abs(shifts))) * dx0
@@ -2567,7 +2593,11 @@ def _type6_torch_resource(self: Any, name: str, timestep: int, subset: int, *, f
         except (IndexError, TypeError):
             value = None
     if value is None:
-        value = fallback
+        if getattr(self, '_type6_custom_psf', False) and name in ('d_maskFP', 'd_norm', 'd_attenuation', 'd_scatter'):
+            from .type6_psf import type6_measurement_correction
+            value = type6_measurement_correction(self, name, timestep, subset)
+        else:
+            value = fallback
     if isinstance(value, torch.Tensor):
         return value.to(device=device, dtype=dtype)
     return torch.as_tensor(np.ascontiguousarray(np.asarray(value, dtype=np.float32)), device=device, dtype=dtype)
@@ -2667,10 +2697,17 @@ def _type6_torch_measurement_weights(self: Any, data: Any, projections: int, tim
     detector = _type6_torch_detector_vector(self, timestep, subset, device)
     weights = torch.ones_like(data)
 
-    weights *= torch.as_tensor(
-        _type6_numpy_central_ray_weights(self, projections, timestep, subset),
-        dtype=data.dtype, device=device,
-    )
+    def central_ray_weights():
+        return torch.as_tensor(
+            _type6_numpy_central_ray_weights(self, projections, timestep, subset),
+            dtype=data.dtype, device=device,
+        )
+
+    if getattr(self, '_type6_custom_psf', False):
+        key = ('central-rays', timestep, subset)
+        weights *= self._type6_psf_cache.get(key, data, central_ray_weights)
+    else:
+        weights *= central_ray_weights()
 
     def expand(values: Any) -> Any | None:
         if values.numel() == 0:
@@ -2967,18 +3004,8 @@ def _type6_arrayfire_ops(self: Any):
         return af.data.reorder(moved, 1, 0, 2)
 
     def detector_axis_matrices(volume: int, grid: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-        """Native tent-sampling maps from rotated image grid (Ny,Nz) to detector."""
-        rows = int(getattr(self, 'measurement_nRowsD', self.nRowsD))
-        cols = int(getattr(self, 'measurement_nColsD', self.nColsD))
-        dy = np.asarray(self.dy, dtype=np.float64).reshape(-1)
-        dz = np.asarray(self.dz, dtype=np.float64).reshape(-1)
-        bz = np.asarray(self.bz, dtype=np.float64).reshape(-1)
-        pad_lo, _ = _type6_padding_z(self, volume)
-        trans_a = float(dy[0] / dy[volume])
-        trans_b = .5 * int(grid[0]) + (.5 - .5 * rows) * trans_a - .5
-        axial_a = float(dz[0] / dz[volume])
-        axial_b = (-float(bz[volume]) / dz[volume]
-                   + (.5 - .5 * cols) * axial_a - .5 + pad_lo)
+        """Tent-sampling weights from the rotated image grid to the detector."""
+        rows, cols, trans_a, trans_b, axial_a, axial_b = _type6_detector_map(self, volume, grid)
         det_rows = np.arange(rows, dtype=np.float64)[:, None]
         src_rows = np.arange(int(grid[0]), dtype=np.float64)[None, :]
         det_cols = np.arange(cols, dtype=np.float64)[:, None]
@@ -3414,6 +3441,10 @@ def _type6_torch_ops(self: Any):
     from torchvision.transforms import InterpolationMode
     from torchvision.transforms.functional import affine, rotate
     attenuation_source_cache = {}
+    custom_psf = getattr(self, '_type6_custom_psf', False)
+    if custom_psf:
+        from .type6_psf import Type6PSFCache
+        shared_ct = Type6PSFCache(min(64, self.type6PSFCacheMB / 4))
 
     def shift_kernel(kernel: Any, plane: int, nx: int) -> Any:
         shifted = torch.zeros_like(kernel)
@@ -3439,16 +3470,16 @@ def _type6_torch_ops(self: Any):
         return result
 
     def blur(value: Any, kernel: Any, *, adjoint: bool = False) -> Any:
-        kernel = kernel.permute(2, 0, 1).contiguous()
-        if adjoint:
-            kernel = kernel.flip((-2, -1))
-        kernel = kernel.unsqueeze(1)
-        return functional.conv2d(
-            value.permute(2, 1, 0).unsqueeze(0),
-            kernel,
-            padding=(int(kernel.shape[2]) // 2, int(kernel.shape[3]) // 2),
-            groups=int(kernel.shape[0]),
-        ).squeeze(0).permute(2, 1, 0)
+        filters = kernel if custom_psf else (kernel.permute(2, 0, 1).contiguous(),)
+        result = value.permute(2, 1, 0).unsqueeze(0)
+        for weights in reversed(filters) if adjoint else filters:
+            weights = weights.flip((-2, -1)) if adjoint else weights
+            result = functional.conv2d(
+                result, weights[:, None],
+                padding=(weights.shape[1] // 2, weights.shape[2] // 2),
+                groups=weights.shape[0],
+            )
+        return result.squeeze(0).permute(2, 1, 0)
 
     def shift_projection(value: Any, pixels: float) -> Any:
         if pixels == 0.0:
@@ -3468,9 +3499,7 @@ def _type6_torch_ops(self: Any):
             shifted[:, :width + pixels, :] = value[:, -pixels:, :]
         return shifted
 
-    def rotate_volume(value: Any, angle: float, volume: int, view: int) -> Any:
-        grid_nx, grid_ny = _type6_rotation_grid(self, volume)
-        nz, in_ny, in_nx = (int(v) for v in value.shape)
+    def rotation_affine(angle, volume, view, grid_nx, grid_ny, in_nx, in_ny):
         dx = float(np.asarray(self.dx).reshape(-1)[volume])
         dy = float(np.asarray(self.dy).reshape(-1)[volume])
         ox, oy = _type6_axis_offset(self, volume)
@@ -3483,11 +3512,17 @@ def _type6_torch_ops(self: Any):
         # native type-6 sampler's src_x = c*x - s*y, src_y = s*x + c*y.
         radians = -float(angle) * np.pi / 180.
         cosine, sine = float(np.cos(radians)), float(np.sin(radians))
-        theta = torch.tensor([[[
+        return ((
             cosine * grid_nx / in_nx, sine * dy * grid_ny / (dx * in_nx), ox * 2. / in_nx,
-        ], [
+        ), (
             -sine * dx * grid_nx / (dy * in_ny), cosine * grid_ny / in_ny, oy * 2. / in_ny,
-        ]]], dtype=value.dtype, device=value.device)
+        ))
+
+    def rotate_volume(value: Any, angle: float, volume: int, view: int) -> Any:
+        grid_nx, grid_ny = _type6_rotation_grid(self, volume)
+        nz, in_ny, in_nx = value.shape
+        affine = rotation_affine(angle, volume, view, grid_nx, grid_ny, in_nx, in_ny)
+        theta = torch.tensor([affine], dtype=value.dtype, device=value.device)
         grid = functional.affine_grid(theta.expand(nz, -1, -1), (nz, 1, grid_ny, grid_nx), align_corners=False)
         rotated = functional.grid_sample(value.unsqueeze(1), grid, mode='bilinear', padding_mode='zeros', align_corners=False).squeeze(1)
         pad_lo, pad_hi = _type6_padding_z(self, volume)
@@ -3510,19 +3545,7 @@ def _type6_torch_ops(self: Any):
         return torch.matmul(torch.matmul(axial.transpose(0, 1), value), trans)
 
     def detector_matrices(like: Any, volume: int, grid: tuple[int, int]) -> tuple[Any, Any]:
-        # Native mapType6/detectorWeightsType6: detector bin d samples lattice
-        # coordinate A*d+B with linear tent weights and zero support outside.
-        rows = int(getattr(self, 'measurement_nRowsD', self.nRowsD))
-        cols = int(getattr(self, 'measurement_nColsD', self.nColsD))
-        dx = np.asarray(self.dx, dtype=np.float64).reshape(-1)
-        dy = np.asarray(self.dy, dtype=np.float64).reshape(-1)
-        dz = np.asarray(self.dz, dtype=np.float64).reshape(-1)
-        bz = np.asarray(self.bz, dtype=np.float64).reshape(-1)
-        pad_lo, _ = _type6_padding_z(self, volume)
-        axial_a = float(dz[0] / dz[volume])
-        axial_b = -float(bz[volume]) / dz[volume] + (.5 - .5 * cols) * axial_a - .5 + pad_lo
-        trans_a = float(dy[0] / dy[volume])
-        trans_b = .5 * grid[0] + (.5 - .5 * rows) * trans_a - .5
+        rows, cols, trans_a, trans_b, axial_a, axial_b = _type6_detector_map(self, volume, grid)
         det_z = torch.arange(cols, dtype=like.dtype, device=like.device)[:, None]
         src_z = torch.arange(grid[1], dtype=like.dtype, device=like.device)[None, :]
         det_y = torch.arange(rows, dtype=like.dtype, device=like.device)[:, None]
@@ -3547,9 +3570,18 @@ def _type6_torch_ops(self: Any):
         if not self.useMaskBP:
             return image
         nz, ny, nx = (int(self.Nz[volume]), int(self.Ny[volume]), int(self.Nx[volume]))
+        host_mask = np.asarray(getattr(self, 'maskBP', np.empty(0))).ravel(order='F')
+        mask_nz = int(self.maskBPZ)
+        if custom_psf:
+            counts = np.asarray(self.Nx) * np.asarray(self.Ny)
+            if mask_nz > 1:
+                counts = counts * np.asarray(self.Nz)
+            if host_mask.size == int(counts.sum()):
+                start = int(counts[:volume].sum())
+                host_mask = host_mask[start:start + int(counts[volume])]
+                mask_nz = nz if mask_nz > 1 else 1
         mask = _type6_torch_resource(
-            self, 'd_maskBP', timestep, subset,
-            fallback=np.asarray(getattr(self, 'maskBP', np.empty(0))).ravel(order='F'),
+            self, 'd_maskBP', timestep, subset, fallback=host_mask,
             dtype=torch.float32, device=image.device,
         )
         if mask.numel() == 0:
@@ -3557,8 +3589,8 @@ def _type6_torch_ops(self: Any):
         if mask.numel() == nx * ny:
             mask = mask.reshape(ny, nx).unsqueeze(0).expand(nz, -1, -1)
         else:
-            mask = mask.reshape(int(self.maskBPZ), ny, nx)
-            if int(self.maskBPZ) != nz:
+            mask = mask.reshape(mask_nz, ny, nx)
+            if mask_nz != nz:
                 mask = functional.interpolate(
                     mask.unsqueeze(0).unsqueeze(0), size=(nz, ny, nx), mode='nearest'
                 ).squeeze(0).squeeze(0)
@@ -3589,6 +3621,98 @@ def _type6_torch_ops(self: Any):
         resampled = _type6_resample_attenuation_numpy(
             host_map.numpy(), self, volume, bxMap, byMap, bzMap, NxMap, NyMap, NzMap)
         return torch.as_tensor(resampled, dtype=like.dtype, device=like.device)
+
+    def attenuation_transmission(rotated, dx_path):
+        accumulated = torch.cumsum(rotated, dim=-1)
+        previous = torch.cat((torch.zeros_like(accumulated[..., :1]), accumulated[..., :-1]), dim=-1)
+        from os import environ
+        try:
+            attenuation_mode = int(environ.get('TYPE6_ATTCONV', '2')[:1])
+        except (TypeError, ValueError):
+            attenuation_mode = 2
+        if attenuation_mode == 0:
+            factors_group = torch.exp(-dx_path * accumulated)
+        elif attenuation_mode == 1:
+            factors_group = torch.exp(-0.5 * dx_path * (previous + accumulated))
+        else:
+            optical_depth = dx_path * (accumulated - previous)
+            safe_depth = torch.where(torch.abs(optical_depth) < 1e-4, torch.ones_like(optical_depth), optical_depth)
+            voxel_average = -torch.expm1(-safe_depth) / safe_depth
+            small = torch.abs(optical_depth) < 1e-4
+            voxel_average = torch.where(
+                small, 1. - optical_depth * (0.5 - optical_depth * (1. / 6. - optical_depth / 24.)),
+                voxel_average,
+            )
+            factors_group = torch.exp(-dx_path * previous) * voxel_average
+        return factors_group
+
+    def batched_attenuation_factors(volume, timestep, views, like, axial, trans):
+        from os import environ
+
+        cache = self._type6_psf_cache
+        group = cache.get_geometry(('ct-group-geometry', volume), lambda: _type6_attenuation_group(self, volume))
+        members, group_rows, group_bz, group_nz, att_nx, z_offsets = group
+        representative = members[0]
+        _, _, _, nx_map, ny_map, nz_map = _type6_attenuation_map_extent(self)
+        frame_size = nx_map * ny_map * nz_map
+        raw = np.asarray(self.vaimennus, dtype=np.float32).ravel(order='F')
+        if raw.size not in (frame_size, frame_size * self.Nt):
+            raise ValueError(f'Expected one or {self.Nt} type-6 attenuation frames of {frame_size} elements.')
+        frame = 0 if raw.size == frame_size else timestep
+
+        def build_source():
+            volume_map = raw[frame * frame_size:(frame + 1) * frame_size].reshape(nz_map, ny_map, nx_map)
+            values, source_nx = _type6_attenuation_source_numpy(
+                self, volume_map, representative, bz_override=group_bz, nz_override=group_nz,
+            )
+            if source_nx != att_nx:
+                raise RuntimeError('Type-6 attenuation group grid changed while building its source lattice')
+            return like.new_tensor(values)
+
+        source = cache.get(('ct-source', representative, frame), like, build_source)
+        src_nz, src_ny, src_nx = source.shape
+        grid_nx, grid_ny = _type6_rotation_grid(self, volume)
+        pad_lo, _ = axial_grid(volume)[1:]
+        dx, dy = float(self.dx[volume]), float(self.dy[volume])
+        panel = np.asarray(self.blurPlanes2F).ravel()
+        z = z_offsets[volume] + torch.arange(axial.start, axial.stop, device=like.device) - pad_lo
+        y = (group_rows - grid_ny) // 2 + torch.arange(trans.start, trans.stop, device=like.device)
+        x = (att_nx - grid_nx) // 2 + torch.arange(grid_nx, device=like.device)
+        valid = ((z[:, None, None] >= 0) & (z[:, None, None] < src_nz)
+                 & (y[None, :, None] >= 0) & (y[None, :, None] < group_rows)
+                 & (x[None, None, :] >= 0) & (x[None, None, :] < att_nx))
+        z, y, x = z.clamp(0, src_nz - 1), y.clamp(0, group_rows - 1), x.clamp(0, att_nx - 1)
+
+        # The scan along depth must start at the full group boundary. Only
+        # materialize the detector window after the accumulated path is known.
+        step = max(1, (2**22) // (src_nz * group_rows * att_nx))
+        windows = []
+        for start in range(views.start, views.stop, step):
+            stop = min(start + step, views.stop)
+            def build_group():
+                angle = np.deg2rad(np.asarray(self.swivelAngles[start:stop], dtype=np.float64))
+                cosine, sine = np.cos(angle), np.sin(angle)
+                shift = panel[start:stop].astype(np.float64) * float(self.dx[0]) / dx if panel.size else 0.
+                theta = np.empty((stop - start, 2, 3))
+                theta[:, 0, 0] = cosine * att_nx / src_nx
+                theta[:, 0, 1] = -sine * dy * group_rows / (dx * src_nx)
+                theta[:, 0, 2] = -2. * sine * shift / src_nx
+                theta[:, 1, 0] = sine * dx * att_nx / (dy * src_ny)
+                theta[:, 1, 1] = cosine * group_rows / src_ny
+                theta[:, 1, 2] = 2. * cosine * shift / src_ny
+                grid = functional.affine_grid(
+                    like.new_tensor(theta), (stop - start, src_nz, group_rows, att_nx), align_corners=False,
+                )
+                rotated = functional.grid_sample(
+                    source.unsqueeze(0).expand(stop - start, -1, -1, -1), grid, align_corners=False,
+                )
+                return attenuation_transmission(rotated, dx)
+
+            key = ('ct-group', representative, frame, start, stop, environ.get('TYPE6_ATTCONV', '2'))
+            factors = shared_ct.get(key, like, build_group) if len(members) > 1 else build_group()
+            window = factors[:, z[:, None, None], y[None, :, None], x[None, None, :]]
+            windows.append(torch.where(valid, window, 1.))
+        return windows[0] if len(windows) == 1 else torch.cat(windows)
 
     def attenuation_factors(volume: int, timestep: int, subset: int, view: int, like: Any) -> Any:
         attenMap, (bxMap, byMap, bzMap, NxMap, NyMap, NzMap) = attenuation_map(timestep, subset, like)
@@ -3625,28 +3749,7 @@ def _type6_torch_ops(self: Any):
         rotated = functional.grid_sample(
             source.unsqueeze(1), sample_grid, mode='bilinear', padding_mode='zeros', align_corners=False
         ).squeeze(1)
-        accumulated = torch.cumsum(rotated, dim=2)
-        previous = torch.cat((torch.zeros_like(accumulated[:, :, :1]), accumulated[:, :, :-1]), dim=2)
-        dx_path = float(self.dx[volume])
-        import os
-        try:
-            attenuation_mode = int(os.environ.get('TYPE6_ATTCONV', '2')[:1])
-        except (TypeError, ValueError):
-            attenuation_mode = 2
-        if attenuation_mode == 0:
-            factors_group = torch.exp(-dx_path * accumulated)
-        elif attenuation_mode == 1:
-            factors_group = torch.exp(-0.5 * dx_path * (previous + accumulated))
-        else:
-            optical_depth = dx_path * (accumulated - previous)
-            safe_depth = torch.where(torch.abs(optical_depth) < 1e-4, torch.ones_like(optical_depth), optical_depth)
-            voxel_average = -torch.expm1(-safe_depth) / safe_depth
-            small = torch.abs(optical_depth) < 1e-4
-            voxel_average = torch.where(
-                small, 1. - optical_depth * (0.5 - optical_depth * (1. / 6. - optical_depth / 24.)),
-                voxel_average,
-            )
-            factors_group = torch.exp(-dx_path * previous) * voxel_average
+        factors_group = attenuation_transmission(rotated, float(self.dx[volume]))
         pad_lo, _ = _type6_padding_z(self, volume)
         row_off = (group_rows - gridNy) // 2
         xoff = (attNx - gridNx) // 2
@@ -3663,7 +3766,28 @@ def _type6_torch_ops(self: Any):
                  & (x_group[None, None, :] >= 0) & (x_group[None, None, :] < attNx))
         return torch.where(valid, factors, torch.ones_like(factors))
 
-    def kernel(volume: int, timestep: int, subset: int, view: int, like: Any) -> Any:
+    def cached_attenuation_factors(volume: int, timestep: int, subset: int, view: int, like: Any) -> Any:
+        if not custom_psf:
+            return attenuation_factors(volume, timestep, subset, view, like)
+        from os import environ
+        nz = axial_grid(volume)[0]
+        ny = _type6_rotation_grid(self, volume)[1]
+        key = ('ct', volume, timestep, view, environ.get('TYPE6_ATTCONV', '2'))
+        return self._type6_psf_cache.get(
+            key, like,
+            lambda: batched_attenuation_factors(
+                volume, timestep, range(view, view + 1), like, slice(0, nz), slice(0, ny),
+            )[0],
+        )
+
+    def kernel(volume: int, timestep: int, subset: int, view: int, like: Any, *, cache: bool = True) -> Any:
+        if custom_psf:
+            from .type6_psf import sample_type6_psf
+            def build():
+                return sample_type6_psf(self, volume, view, _type6_rotation_grid(self, volume)[0], like)
+
+            key = ('psf', volume, view, self.type6PSFMode, self.type6PSFAxialRadiusMM)
+            return self._type6_psf_cache.get(key, like, build) if cache else build()
         if bool(getattr(self, 'CDRFOnTheFly', False)):
             return torch.as_tensor(_type6_on_the_fly_cdrf(self, volume, view),
                                    dtype=like.dtype, device=like.device)
@@ -3677,6 +3801,16 @@ def _type6_torch_ops(self: Any):
             )
         )
 
+    frame_weights = {}
+
+    def measurement_weights(data, projections, timestep, subset):
+        if not custom_psf:
+            return _type6_torch_measurement_weights(self, data, projections, timestep, subset)
+        key = (timestep, subset, data.device, data.dtype)
+        if key not in frame_weights:
+            frame_weights[key] = _type6_torch_measurement_weights(self, data, projections, timestep, subset)
+        return frame_weights[key]
+
     return SimpleNamespace(
         zeros=lambda shape, like: torch.zeros(shape, dtype=like.dtype, device=like.device),
         reshape_image=lambda value, shape: value.reshape(shape),
@@ -3689,8 +3823,10 @@ def _type6_torch_ops(self: Any):
         expand_kernel=expand_kernel,
         rotate=lambda value, angle: rotate(value, angle, interpolation=InterpolationMode.BILINEAR, fill=0.0),
         rotate_volume=rotate_volume,
+        rotation_affine=rotation_affine,
         rotate_volume_adjoint=rotate_volume_adjoint,
         resample_adjoint=resample_adjoint,
+        detector_matrices=detector_matrices,
         attenuation=lambda value, mu, dx: value * torch.exp(-torch.cumsum(mu, dim=2) * dx),
         shift_kernel=shift_kernel,
         blur=blur,
@@ -3709,14 +3845,20 @@ def _type6_torch_ops(self: Any):
             else resample_resize_proj6(value, self, volume, direction=direction)
         ),
         attenuation_image=attenuation_image,
-        attenuation_factors=attenuation_factors,
+        attenuation_factors=cached_attenuation_factors,
+        batched_attenuation_factors=batched_attenuation_factors,
         kernel=kernel,
-        weights=lambda data, projections, timestep, subset: _type6_torch_measurement_weights(
-            self, data, projections, timestep, subset,
-        ),
+        weights=measurement_weights,
         apply_bp_mask=apply_bp_mask,
         device=lambda value: value.device,
         synchronize=lambda device: torch.mps.synchronize() if device.type == 'mps' else None,
+    )
+
+
+def _type6_view_batch(self):
+    return (
+        getattr(self, '_type6_custom_psf', False)
+        and self.type6PSFMode in ('dense', 'crop') and self.type6PSFViewBatch > 1
     )
 
 
@@ -3730,28 +3872,37 @@ def type6_forward(self: Any, image: Any, output: Any, volume: int, subset: int, 
     grid_nz, _, _ = ops.axial_grid(volume)
     source = ops.reshape_image(image, (nz, ny, nx))
     use_attenuation = bool(self.attenuation_correction and self.CTAttenuation)
-    image_views = []
-    for local_view in range(projections):
-        view = start + local_view
-        angle = float(self.swivelAngles[view])
-        # Match native type-6: the continuous panel translation is folded into
-        # the rotation sampling coordinates, scaled from the main-volume grid.
-        rotated = ops.rotate_volume(source, angle, volume, view)
-        if use_attenuation:
-            rotated = rotated * ops.attenuation_factors(volume, timestep, subset, view, image)
-        depth_shift = int(_type6_volume_view_value(self, 'blurPlanes', volume, view))
-        kernel = ops.kernel(volume, timestep, subset, view, image)
-        shifted_kernel = (ops.shift_kernel(kernel, 0, grid_nx)
-                          if bool(getattr(self, 'CDRFOnTheFly', False))
-                          else ops.expand_kernel(ops.shift_kernel(kernel, depth_shift, nx), volume, grid_nx))
-        blurred = ops.blur(rotated, shifted_kernel)
-        projection = ops.sum_x(blurred) * _type6_path_weight(self, volume, view, nx)
-        if int(projection.shape[0]) != grid_nz or int(projection.shape[1]) != grid_ny:
-            projection = ops.resize(projection, (grid_nz, grid_ny))
-        image_views.append(projection)
-        if (local_view + 1) % 16 == 0:
-            ops.synchronize(ops.device(image))
-    measurement = ops.resample(ops.stack_views(image_views), volume, 'image_to_measurement', grid=(grid_ny, grid_nz))
+    if _type6_view_batch(self) and projections > 1:
+        from .type6_batch import Type6ViewBatches
+        batches = Type6ViewBatches(self, ops, volume, timestep, subset, start, projections)
+        image_views = batches.forward(source)
+    else:
+        image_views = []
+        for local_view in range(projections):
+            view = start + local_view
+            angle = float(self.swivelAngles[view])
+            # Match native type-6: the continuous panel translation is folded into
+            # the rotation sampling coordinates, scaled from the main-volume grid.
+            rotated = ops.rotate_volume(source, angle, volume, view)
+            if use_attenuation:
+                rotated = rotated * ops.attenuation_factors(volume, timestep, subset, view, image)
+            depth_shift = int(_type6_volume_view_value(self, 'blurPlanes', volume, view))
+            kernel = ops.kernel(volume, timestep, subset, view, image)
+            if getattr(self, '_type6_custom_psf', False):
+                shifted_kernel = kernel
+            elif self.CDRFOnTheFly:
+                shifted_kernel = ops.shift_kernel(kernel, 0, grid_nx)
+            else:
+                shifted_kernel = ops.expand_kernel(ops.shift_kernel(kernel, depth_shift, nx), volume, grid_nx)
+            blurred = ops.blur(rotated, shifted_kernel)
+            projection = ops.sum_x(blurred) * _type6_path_weight(self, volume, view, nx)
+            if int(projection.shape[0]) != grid_nz or int(projection.shape[1]) != grid_ny:
+                projection = ops.resize(projection, (grid_nz, grid_ny))
+            image_views.append(projection)
+            if (local_view + 1) % 16 == 0:
+                ops.synchronize(ops.device(image))
+        image_views = ops.stack_views(image_views)
+    measurement = ops.resample(image_views, volume, 'image_to_measurement', grid=(grid_ny, grid_nz))
     measurement = ops.multiply(measurement, ops.weights(measurement, projections, timestep, subset))
     ops.add_to(output, ops.flatten_measurement(measurement))
 
@@ -3775,29 +3926,37 @@ def type6_backward(self: Any, y: Any, output: Any, volume: int, subset: int, tim
     grid_nz, _, _ = ops.axial_grid(volume)
     data = ops.resample_adjoint(data, volume, grid=(grid_ny, grid_nz))
     use_attenuation = bool(self.attenuation_correction and self.CTAttenuation)
-    image = ops.zeros((nz, ny, nx), y)
-    for local_view in range(projections):
-        view = start + local_view
-        angle = float(self.swivelAngles[view])
-        projection = data[local_view]
-        if int(projection.shape[0]) != grid_nz or int(projection.shape[1]) != grid_ny:
-            projection = ops.resize(projection, (grid_nz, grid_ny))
-        depth_shift = int(_type6_volume_view_value(self, 'blurPlanes', volume, view))
-        kernel = ops.kernel(volume, timestep, subset, view, y)
-        smeared = ops.smear(projection, grid_nx) * _type6_path_weight(self, volume, view, nx)
-        # The forward projection attenuates before blurring (see type6_forward and the C++
-        # reference backProjectionType6Angle in functions.hpp), and the two steps do not
-        # commute, so the adjoint has to blur first and attenuate second, using the same
-        # rotated/shifted attenuation map as before.
-        shifted_kernel = (ops.shift_kernel(kernel, 0, grid_nx)
-                          if bool(getattr(self, 'CDRFOnTheFly', False))
-                          else ops.expand_kernel(ops.shift_kernel(kernel, depth_shift, nx), volume, grid_nx))
-        blurred = ops.blur(smeared, shifted_kernel, adjoint=True)
-        if use_attenuation:
-            blurred = blurred * ops.attenuation_factors(volume, timestep, subset, view, y)
-        ops.add_to(image, ops.rotate_volume_adjoint(blurred, angle, volume, view))
-        if (local_view + 1) % 16 == 0:
-            ops.synchronize(ops.device(y))
+    if _type6_view_batch(self) and projections > 1:
+        from .type6_batch import Type6ViewBatches
+        batches = Type6ViewBatches(self, ops, volume, timestep, subset, start, projections)
+        image = batches.backward(data)
+    else:
+        image = ops.zeros((nz, ny, nx), y)
+        for local_view in range(projections):
+            view = start + local_view
+            angle = float(self.swivelAngles[view])
+            projection = data[local_view]
+            if int(projection.shape[0]) != grid_nz or int(projection.shape[1]) != grid_ny:
+                projection = ops.resize(projection, (grid_nz, grid_ny))
+            depth_shift = int(_type6_volume_view_value(self, 'blurPlanes', volume, view))
+            kernel = ops.kernel(volume, timestep, subset, view, y)
+            smeared = ops.smear(projection, grid_nx) * _type6_path_weight(self, volume, view, nx)
+            # The forward projection attenuates before blurring (see type6_forward and the C++
+            # reference backProjectionType6Angle in functions.hpp), and the two steps do not
+            # commute, so the adjoint has to blur first and attenuate second, using the same
+            # rotated/shifted attenuation map as before.
+            if getattr(self, '_type6_custom_psf', False):
+                shifted_kernel = kernel
+            elif self.CDRFOnTheFly:
+                shifted_kernel = ops.shift_kernel(kernel, 0, grid_nx)
+            else:
+                shifted_kernel = ops.expand_kernel(ops.shift_kernel(kernel, depth_shift, nx), volume, grid_nx)
+            blurred = ops.blur(smeared, shifted_kernel, adjoint=True)
+            if use_attenuation:
+                blurred = blurred * ops.attenuation_factors(volume, timestep, subset, view, y)
+            ops.add_to(image, ops.rotate_volume_adjoint(blurred, angle, volume, view))
+            if (local_view + 1) % 16 == 0:
+                ops.synchronize(ops.device(y))
     if self.useMaskBP:
         image = ops.apply_bp_mask(image, volume, timestep, subset)
     ops.add_to(output, ops.flatten_image(image))

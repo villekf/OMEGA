@@ -1029,6 +1029,9 @@ def initProjector(self):
     # in addProjector() (proj.py), not here -- see the comment there. addProjector() always runs
     # before initProjector(), so self.CTAttenuation is already set by this point.
     self.projectorInitialized = False
+    if getattr(self, '_type6_custom_psf', False):
+        from .type6_psf import Type6PSFCache
+        self._type6_psf_cache = Type6PSFCache(self.type6PSFCacheMB)
     if self.useAF:
         try:
             import arrayfire as af
@@ -1535,7 +1538,9 @@ def initProjector(self):
         linesBP = None
         bOptFP = ()
         bOptBP = ()
-        if self.useCUDA:
+        if getattr(self, '_type6_custom_psf', False):
+            self.d_gFilter = None
+        elif self.useCUDA:
             if self.useTorch:
                 #self.gFilter = np.ascontiguousarray(self.gFilter)
                 #self.gFilter = np.transpose(self.gFilter, (1, 0, 2))

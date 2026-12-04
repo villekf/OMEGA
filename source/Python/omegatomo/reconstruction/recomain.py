@@ -990,6 +990,12 @@ def reconstructions_main(options):
     from .prepass import parseInputs
     from .prepass import loadCorrections
     from .prepass import _prepare_image_domain_attenuation
+    from omegatomo.projector.type6_psf import has_type6_psf_table
+    if has_type6_psf_table(options):
+        raise ValueError(
+            'Native SPECT type 6 does not resample a physical PSF table from gFilter and gFilterSpacing. '
+            'Use the PyTorch type-6 projector operators for this input.'
+        )
     tic = time.perf_counter()
     # addProjector() and initProj() change many options in place and not idempotently (Nx/Ny/Nz become arrays, dL is rescaled,
     # angles are offset, projections are flipped, corrections are loaded, ...), and this function calls addProjector() again.
