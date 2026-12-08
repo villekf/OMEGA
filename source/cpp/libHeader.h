@@ -1582,6 +1582,36 @@ void device_to_host(const RecMethods& MethodList, AF_im_vectors& vec, float* out
     }
 }
 
+// Single scatter simulation (SSS) PET scatter estimation. The library counterpart of the SSS_matrixfree MEX, with the same
+// inputs except that the geometry/scalars come from the inputStruct (copyStruct fills them) rather than from a MATLAB options
+// struct. The argument order differs from the MEX inputs in two places: header_directory is the second argument here, and the
+// caller-allocated output buffers scatterScaled, scatterRaw and tailMask come right after verbose. scatterRaw and tailMask may be
+// nullptr. Unlike the MEX, nothing here checks the sizes of the arrays, so the caller has to.
+// eff (nullptr = none) is the per-LOR detector efficiency, Ndist*Nang*NSinos entries (not TOF dimensioned), i.e. the factor that
+// multiplies the forward projection in the reconstruction; when given, the tail fit is done on eff .* s and scatterScaled is in
+// measured units (efficiency included).
+// maskAtten (nullptr = none) is an attenuation image of the same size as mu that is used only for the scatter-tail mask, e.g. mu
+// without the patient bed; without it the tail mask is built from mu.
+// detEffExp is the exponent p of the energy-dependent detection efficiency (511/E)^p; 0 = off (the old behavior).
+// dssAngleStep and dssPlaneStep (the last two arguments, >= 1) are the angle and plane step of the thinned LOR grid on which the
+// double scatter is evaluated (the double scatter is interpolated in between; 1 = every angle / plane; the radial dimension is
+// never thinned).
+extern "C" DLL_FUNCTION
+int omegaSSS(inputStruct options, const char* header_directory,
+    const float* image, const float* mu, const float* prompts, const float* randoms,
+    const float* spWorld, const float* spMu, const float* T, const float* Zc,
+    const uint32_t* idxTA, const uint32_t* idxTB, const uint32_t* idxZA, const uint32_t* idxZB,
+    const uint32_t* zPairStart, const uint32_t* zPairCount, const uint32_t nPairs,
+    const uint32_t nScatter, const uint32_t nT, const uint32_t nZ,
+    const uint32_t Ndist, const uint32_t Nang, const uint32_t NSinos, const uint32_t coarse,
+    const float E_LLD, const float E_UHD, const float Delta_E, const float detDim, const float spVolume, const float sigmaKN511,
+    const int32_t tailMargin, const uint32_t scatterScale,
+    const uint32_t useDSS, const uint32_t nDSSpairs, const float DSSRs,
+    const uint32_t nTOF, const uint32_t nUbins, const float uBinW, const float sigmaTOF, const float* TOFCenter,
+    const uint32_t device, const uint32_t verbose,
+    float* scatterScaled, float* scatterRaw, uint8_t* tailMask, const float* eff, const float* maskAtten, const float detEffExp,
+    const uint32_t dssAngleStep, const uint32_t dssPlaneStep);
+
 extern "C" DLL_FUNCTION
 #if defined(MTYPE) && !defined(MTYPE2)
 int omegaMain(inputStruct options, const char* header_directory, const uint16_t * Sino, float* outputPtr, float* FPptr = nullptr, float* residual = nullptr);

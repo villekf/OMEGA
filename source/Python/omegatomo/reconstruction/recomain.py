@@ -677,113 +677,18 @@ def _expandFrameCorrections(options):
                 options.ScatterC = np.stack([frame] * nFrames, axis=4)
 
 
-def reconstructions_mainCT(options):
+def _loadMeasurementData(options):
     """
-    This function simply does certain CT-specific adjustments before calling
-    the main built-in reconstruction function
-    Parameters
-    ----------
-    options : class object
-        OMEGA class object used to contain all the necessary data.
+    Loads the measurement data (options.SinM) and the randoms data (options.SinDelayed) of the built-in reconstruction from the
+    measurement file (options.fpath, or a file selected with a file dialog) if they have not been input, and resolves
+    options.precorrect. The object has to be initialized (addProjector()). The data is stored as it was loaded: not precorrected
+    with the randoms/scatter/normalization, not divided into subsets and with all its TOF bins (see _sumTOFBins()).
 
-    Returns
-    -------
-    pz : NumPy Array
-        the reconstructed image volume.
-    FPOutputP : NumPy Array
-        The (optional) forward projections.
-    residual : NumPy Array
-        the (optional) residual/primal-dual gap.
+    This block was moved here unchanged from reconstructions_main(), which calls it. The single scatter simulation (SSS) scatter
+    estimation (scatterSSS.py) calls it as well, to load the measured prompts and randoms once for all its nested
+    reconstructions.
     """
-    options.CT = True
-    return reconstructions_main(options)
-
-def reconstructions_mainSPECT(options):
-    """
-    This function simply does certain SPECT-specific adjustments before calling
-    the main built-in reconstruction function
-    Parameters
-    ----------
-    options : class object
-        OMEGA class object used to contain all the necessary data.
-
-    Returns
-    -------
-    pz : NumPy Array
-        the reconstructed image volume.
-    FPOutputP : NumPy Array
-        The (optional) forward projections.
-    """
-    options.SPECT = True
-    return reconstructions_main(options)
-
-def reconstructions_main(options):
-    """
-    The main built-in reconstruction function
-    Parameters
-    ----------
-    options : class object
-        OMEGA class object used to contain all the necessary data.
-
-    Returns
-    -------
-    pz : NumPy Array
-        the reconstructed image volume.
-    FPOutputP : NumPy Array
-        The (optional) forward projections.
-    residual : NumPy Array
-        the (optional) residual/primal-dual gap.
-
-    Notes
-    -----
-    After the reconstruction the settings used are stored as the dictionary options.image_properties (the equivalent of the
-    second output of MATLAB's reconstructions_main), see imageProperties(). The dictionary is stored in the object that was given
-    to this function (and in the private working copy, if options.keepOptionsUnchanged is True). It can be given as the options
-    input of saveInterfile/saveMetaImage/saveImage.
-    """
-    import time
     import os
-    from .prepass import prepassPhase
-    from .prepass import parseInputs
-    from .prepass import loadCorrections
-    tic = time.perf_counter()
-    # addProjector() and initProj() change many options in place and not idempotently (Nx/Ny/Nz become arrays, dL is rescaled,
-    # angles are offset, projections are flipped, corrections are loaded, ...), and this function calls addProjector() again.
-    # An already initialized object would therefore be processed twice, silently giving wrong results, so it is refused here,
-    # before anything touches the object.
-    if getattr(options, 'projectorAdded', False):
-        raise ValueError('The options object has already been initialized (addProjector() or initProj() has been called, e.g. by a '
-                         'custom reconstruction or by a previous reconstructions_main call with keepOptionsUnchanged = False), '
-                         'which changes several options in place. Use a new projectorClass object with reconstructions_main.')
-    # Work on a private copy (MATLAB value semantics): the pipeline below changes the
-    # options in place and not idempotently, so repeated calls with the same object
-    # must always start from the user's original values (opt out: keepOptionsUnchanged = False).
-    callerOptions = options
-    if getattr(options, 'keepOptionsUnchanged', True):
-        options = _privateOptionsCopy(options)
-    if options.CT and np.size(options.flat) > 1:
-        # An array-valued flat field (e.g. one value for each projection or detector pixel) is reduced to its maximum, as in MATLAB
-        options.flat = np.max(np.asarray(options.flat))
-    if options.SPECT and int(options.projector_type) == 6:
-        # As in MATLAB's projectorClass: pad/crop and resample the SPECT measurements to the Nx x Nz grid of the rotation-based projector.
-        # Done before addProjector(), which derives the detector-size dependent values and flips the projections.
-        from omegatomo.util.measurementResampling import _resampleType6Measurements
-        _resampleType6Measurements(options)
-    options.addProjector()
-    if options.errorChecking:
-        options._checkAlgorithmSelection()
-    # A7: per-frame lists / one frame of the randoms and scatter data to the layouts of the dynamic reconstruction
-    _expandFrameCorrections(options)
-    # These projector types are accepted by the projector class (custom operators), but the native library has no
-    # forward/backward projector mapping for them and would silently fall back to Siddon (MATLAB errors)
-    if int(options.projector_type) in (16, 26, 61, 62, 66):
-        raise ValueError('Projector type ' + str(options.projector_type) + ' is only available through the projector operators, '
-                         'not the built-in reconstruction (reconstructions_main)!')
-    print('Preparing for reconstruction...')
-    if not options.builtin:
-        raise ValueError('No reconstruction method selected, aborting.')
-    if np.size(options.weights) > 0:
-        options.empty_weight = False
     fname, suffix = os.path.splitext(options.fpath)
     if isinstance(options.SinM, list):
         if len(options.SinM) == 0:
@@ -842,7 +747,7 @@ def reconstructions_main(options):
             options.precorrect = True
             print('Corrections selected and options.corrections_during_reconstruction = False: the input measurement data is precorrected (as in MATLAB). Set options.precorrect = False if the data has already been corrected.')
         else:
-            print('Corrections selected and measurement data found, but options.precorrect = False was set explicitly. The input measurement data WILL NOT BE PRECORRECTED!!!!!! If you wish to have OMEGA-based precorrection, make sure options.precorrect = True')
+            print('Corrections selected and measurement data found, but options.precorrect = False was set explicitly. The input measurement data WILL NOT BE PRECORRECTED! If you wish to have OMEGA-based precorrection, make sure options.precorrect = True')
     if options.precorrect is None:
         options.precorrect = False
     if options.randoms_correction and not options.reconstruct_scatter and not options.reconstruct_trues and options.SinDelayed.size < 1:
@@ -875,8 +780,14 @@ def reconstructions_main(options):
                     print('Randoms correction selected but no randoms data found. The randoms data should be saved as SinDelayed. Disabling randoms correction')
                 else:
                     options.SinDelayed = varList[name]
-    # The randoms/scatter data that were loaded from the files above
-    _expandFrameCorrections(options)
+
+
+def _sumTOFBins(options):
+    """
+    Sums the TOF bins of the measurement data (options.SinM) when TOF data is reconstructed without TOF
+    (options.TOF_bins_used == 1), and turns TOF off (options.TOF, options.TOF_bins). Moved here unchanged from
+    reconstructions_main(), which calls it after _loadMeasurementData(). Also used by the SSS scatter estimation (scatterSSS.py).
+    """
     if options.TOF and options.TOF_bins_used == 1:
         options.TOF_bins = options.TOF_bins_used
         if isinstance(options.SinM, list):
@@ -888,6 +799,134 @@ def reconstructions_main(options):
         else:
             options.SinM = np.sum(options.SinM, axis=3)
         options.TOF = False
+
+
+def reconstructions_mainCT(options):
+    """
+    This function simply does certain CT-specific adjustments before calling
+    the main built-in reconstruction function.
+    Parameters
+    ----------
+    options : class object
+        OMEGA class object used to contain all the necessary data.
+
+    Returns
+    -------
+    pz : NumPy Array
+        the reconstructed image volume.
+    FPOutputP : NumPy Array
+        The (optional) forward projections.
+    residual : NumPy Array
+        the (optional) residual/primal-dual gap.
+    """
+    options.CT = True
+    return reconstructions_main(options)
+
+def reconstructions_mainSPECT(options):
+    """
+    This function simply does certain SPECT-specific adjustments before calling
+    the main built-in reconstruction function.
+    Parameters
+    ----------
+    options : class object
+        OMEGA class object used to contain all the necessary data.
+
+    Returns
+    -------
+    pz : NumPy Array
+        the reconstructed image volume.
+    FPOutputP : NumPy Array
+        The (optional) forward projections.
+    """
+    options.SPECT = True
+    return reconstructions_main(options)
+
+def reconstructions_main(options):
+    """
+    The main built-in reconstruction function.
+    Parameters
+    ----------
+    options : class object
+        OMEGA class object used to contain all the necessary data.
+
+    Returns
+    -------
+    pz : NumPy Array
+        the reconstructed image volume.
+    FPOutputP : NumPy Array
+        The (optional) forward projections.
+    residual : NumPy Array
+        the (optional) residual/primal-dual gap.
+
+    Notes
+    -----
+    After the reconstruction the settings used are stored as the dictionary options.image_properties (the equivalent of the
+    second output of MATLAB's reconstructions_main), see imageProperties(). The dictionary is stored in the object that was given
+    to this function (and in the private working copy, if options.keepOptionsUnchanged is True). It can be given as the options
+    input of saveInterfile/saveMetaImage/saveImage.
+
+    With options.computePETScatter = True (PET) the scatter is first estimated with the single scatter simulation (SSS) and the
+    data is then reconstructed with the estimate as the additive scatter term, see omegatomo.reconstruction.scatterSSS. The
+    return values are those of the final reconstruction. With options.keepOptionsUnchanged = True (default) the object given to
+    this function is not modified (except for options.image_properties). With options.keepOptionsUnchanged = False the scatter
+    is still estimated with private copies of the options, and only the final reconstruction is run with the given object, which
+    then also holds the loaded measurement data and the scatter estimate (options.ScatterC).
+    """
+    import time
+    import os
+    from .prepass import prepassPhase
+    from .prepass import parseInputs
+    from .prepass import loadCorrections
+    tic = time.perf_counter()
+    # addProjector() and initProj() change many options in place and not idempotently (Nx/Ny/Nz become arrays, dL is rescaled,
+    # angles are offset, projections are flipped, corrections are loaded, ...), and this function calls addProjector() again.
+    # An already initialized object would therefore be processed twice, silently giving wrong results, so it is refused here,
+    # before anything touches the object.
+    if getattr(options, 'projectorAdded', False):
+        raise ValueError('The options object has already been initialized (addProjector() or initProj() has been called, e.g. by a '
+                         'custom reconstruction or by a previous reconstructions_main call with keepOptionsUnchanged = False), '
+                         'which changes several options in place. Use a new projectorClass object with reconstructions_main.')
+    # Single scatter simulation (SSS) based PET scatter correction. The scatter sinogram is estimated with nested
+    # reconstructions (reconstruct -> simulate -> tail fit, options.nScatterIter times) and the data is then reconstructed with
+    # the estimate as the additive scatter term. Nothing of this runs on the object that was given here: every nested
+    # reconstruction and the final one is a normal call of this function with an uninitialized private copy of the options (the
+    # final one with the caller's own object if options.keepOptionsUnchanged is False), see _reconstructWithSSS() in scatterSSS.py.
+    if getattr(options, 'computePETScatter', False):
+        from .scatterSSS import _reconstructWithSSS
+        return _reconstructWithSSS(options)
+    # Work on a private copy (MATLAB value semantics): the pipeline below changes the
+    # options in place and not idempotently, so repeated calls with the same object
+    # must always start from the user's original values (opt out: keepOptionsUnchanged = False).
+    callerOptions = options
+    if getattr(options, 'keepOptionsUnchanged', True):
+        options = _privateOptionsCopy(options)
+    if options.CT and np.size(options.flat) > 1:
+        # An array-valued flat field (e.g. one value for each projection or detector pixel) is reduced to its maximum, as in MATLAB
+        options.flat = np.max(np.asarray(options.flat))
+    if options.SPECT and int(options.projector_type) == 6:
+        # As in MATLAB's projectorClass: pad/crop and resample the SPECT measurements to the Nx x Nz grid of the rotation-based projector.
+        # Done before addProjector(), which derives the detector-size dependent values and flips the projections.
+        from omegatomo.util.measurementResampling import _resampleType6Measurements
+        _resampleType6Measurements(options)
+    options.addProjector()
+    if options.errorChecking:
+        options._checkAlgorithmSelection()
+    # A7: per-frame lists / one frame of the randoms and scatter data to the layouts of the dynamic reconstruction
+    _expandFrameCorrections(options)
+    # These projector types are accepted by the projector class (custom operators), but the native library has no
+    # forward/backward projector mapping for them and would silently fall back to Siddon (MATLAB errors)
+    if int(options.projector_type) in (16, 26, 61, 62, 66):
+        raise ValueError('Projector type ' + str(options.projector_type) + ' is only available through the projector operators, '
+                         'not the built-in reconstruction (reconstructions_main)!')
+    print('Preparing for reconstruction...')
+    if not options.builtin:
+        raise ValueError('No reconstruction method selected, aborting.')
+    if np.size(options.weights) > 0:
+        options.empty_weight = False
+    _loadMeasurementData(options)
+    # The randoms/scatter data that were loaded from the files above
+    _expandFrameCorrections(options)
+    _sumTOFBins(options)
     loadCorrections(options)
     # if options.normalization_correction and options.corrections_during_reconstruction == True:
     #     normdir = os.path.abspath(os.path.join(os.path.dirname( __file__ ), '..', '..', '..', '..', 'mat-files')) + "/"

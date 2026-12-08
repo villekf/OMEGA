@@ -23,7 +23,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <fstream>
+#include <limits>
+#include <locale>
+#include <sstream>
 #include <string>
 
 // ======== OpenCL / CUDA / Metal compatibility aliases and macros ========
@@ -330,10 +334,25 @@ using TimerPoint = std::chrono::steady_clock::time_point;
 #endif
 // Append an integer-valued build option "FLAG=VALUE". CUDA stores the formatted std::string
 // directly in the (std::string) options vector; OpenCL appends it to the options string.
+// Format a floating point build option value. std::to_string follows the C locale (a decimal comma would turn "-DX=0,5" into a comma
+// expression in the kernel) and prints six decimals only, so the value is formatted with a stream imbued with the classic locale, 9
+// significant digits (round-trips a float), and an integral value gets ".0" so that the result is always a valid C floating literal.
+inline std::string sssFormatFloat(const double value) {
+	std::ostringstream ss;
+	ss.imbue(std::locale::classic());
+	ss.precision(9);
+	ss << value;
+	std::string str = ss.str();
+	if (str.find_first_of(".eEnN") == std::string::npos)
+		str += ".0";
+	return str;
+}
 #if defined(CUDA) || defined(HIP) || defined(METAL)
 #define ADD_OPT_INT(OPTS, FLAG, VALUE) OPTS.push_back(FLAG "=" + std::to_string(VALUE))
+#define ADD_OPT_FLOAT(OPTS, FLAG, VALUE) OPTS.push_back(FLAG "=" + sssFormatFloat(static_cast<double>(VALUE)))
 #elif defined(OPENCL)
 #define ADD_OPT_INT(OPTS, FLAG, VALUE) OPTS += (" " FLAG "=" + std::to_string(VALUE))
+#define ADD_OPT_FLOAT(OPTS, FLAG, VALUE) OPTS += (" " FLAG "=" + sssFormatFloat(static_cast<double>(VALUE)))
 #endif
 #if defined(CUDA) || defined(HIP)
 #define BACKEND_STR "CUDA"
@@ -2495,6 +2514,1630 @@ class ProjectorClass {
 			}
 		}
 	}
+public:
+
+#if defined(AF)
+	// SSS needs ArrayFire (the tail scaling and the output buffers are af::arrays). The builds without -DAF (the multi-GPU MEX,
+	// implementations 3 and 5) include this header too and have no af:: namespace, so computeSSS/scaleSSSTails are compiled only with AF.
+	// ================================ SSS PET SCATTER ESTIMATION ================================
+	// Computes the single scatter simulation (SSS) scatter estimate with the detector driven ray-sum lookup table scheme of Werling et al.
+	// (2002, 10.1088/0031-9155/47/16/310) sec. 2.2.1, using the four kernels of projectorTypeSSS.cl (compiled with -DSSS so they reuse the 
+	// same Siddon ray tracer as the reconstruction):
+	//   1) SSSRaySums     : one traversal per (scatter point, sampled detector) -> attenuation and emission lookup tables. The sampled
+	//                       detectors are the DEDUPLICATED endpoints of the sampled LORs (transaxial list T x axial list Zc), so each ray
+	//                       sum is computed once and reused by every LOR ending on that detector.
+	//   2) SSSAttLOR      : one traversal per sampled LOR for the detector A -> B attenuation used by the tail mask (launched once).
+	//   3) SSSCombine     : one work item per sampled LOR, looks the ray sums up from the tables (no ray tracing) and accumulates.
+	//   4) SSSInterpolate : expands the coarse estimate to the full sinogram and builds the tail mask, on the device.
+	// The scatter points are processed in chunks so that the lookup tables always fit in the memory budget below, SSSCombine accumulates
+	// across chunks. Everything that scales with the sinogram (the interpolation and the tail-scaling fit) stays on the device via
+	// ArrayFire, only the final sinogram(s) are ever read back to the host.
+	//
+	// Double scatter simulation (useDSS, Watson et al. 2020, 10.1109/TRPMS.2020.2990335), see the DSS section of projectorTypeSSS.cl:
+	//   * GLOBAL pair set. With N = nScatter, M = nDSSpairs and strideG = max(1, floor(N / (M + 1))), pair pIdx = i * M + (k - 1), k = 1..M, joins
+	//     scatter point i and j = i + k * strideG and is valid if and only if j < N (the points were shuffled by the caller). The pair set does NOT depend
+	//     on the memory chunking. Its ray sums (SSSPairSums/SSSPairSumsTOF, N * M entries, times nUbinsPairEff = nUbinsEff + sssTofHalfW for the 
+	//     TOF profiles, which are padded by the convolution half width on the S1 side) and the attenuation ray sums from every point to every 
+	//     sampled detector (SSSAttTable, d_attG, N * nDet floats) are computed ONCE before the chunk loop. They are allocated outside the chunk 
+	//     budget, so large N, M or TOF profiles can exhaust the device memory (an allocation failure reports the size in GB, lower nbr, i.e. N, 
+	//     or nDSSpairs). pairVolume = V_S^2 * (N (N - 1) / 2) / nValidPairs.
+	//   * Per chunk, SSSCombineDouble(TOF) adds R11 and R12 of the valid pairs whose first point is in the chunk (loop A) and R22 of the valid 
+	//     pairs whose second point is in the chunk (loop B, a host-built CSR list of pair indices sorted by the chunk of the second point, 
+	//     uploaded once), so every term of every pair is added exactly once whatever the chunk size is.
+	//   * Pairs closer than DSSRs are NOT sampled: SSSCombine(TOF) with useNear = 2 adds their integral analytically per scatter point (near
+	//     field, tables from SSSNearTables, activity at the point taken from the emission image on the host) WITHOUT the single scatter.
+	//   * THINNED ROW SET. The double scatter is smooth in the sinogram angle and across the planes of a segment, but sharp radially, so it is
+	//     evaluated on a thinned set of rows only: every dssAngleStep-th angle (plus the last) and, inside each segment, every dssPlaneStep-th
+	//     plane (plus the segment's last plane), all radial bins. The segments are the blocks of consecutive planes whose mean axial midpoint
+	//     (mean over their ring pairs) increases (sssThinMaps). A new block starts where it stops increasing, which is exactly where the plane
+	//     order restarts at a new segment (span > 1: segment table order, span 1: one ring-pair column per block). Per chunk the launches are
+	//       (i)   SSSCombine(TOF), useNear = 0, FULL row set (identity map)  -> d_scatterS   (exactly the single scatter without DSS),
+	//       (ii)  SSSCombine(TOF), useNear = 2, thinned row set              -> d_dssS       (near field only),
+	//       (iii) SSSCombineDouble(TOF), thinned row set                     -> d_dssS       (sampled pairs).
+	//     After the chunk loop SSSExpandDSS adds d_dssS to d_scatterS, interpolated bilinearly in (angle, plane) on per-ring-pair values
+	//     (divided by the plane's ring pair count before and multiplied back after the plane interpolation), BEFORE the radial
+	//     interpolation SSSInterpolate. With dssAngleStep = dssPlaneStep = 1 the thinned set is the full set, and the host takes a shortcut
+	//     (dssFull): per chunk only SSSCombine(TOF) with useNear = 1 (single scatter + near field) on the identity map and SSSCombineDouble(TOF)
+	//     on the identity map run, both straight into d_scatterS. This saves the second pass over the full row set, the thinned accumulator
+	//     d_dssS (nCoarse * nTOF floats, a 1-element dummy then), the thinned maps and SSSExpandDSS.
+	//     Without DSS only (i) runs, on the identity map, and nothing else is allocated beyond 1-element dummies.
+	//
+	/// <summary>
+	/// Computes the single (and optionally double) scatter simulation PET scatter estimate, see the description above.
+	/// </summary>
+	/// <param name="header_directory the location of the kernel and header files"></param>
+	/// <param name="inputScalars various scalar parameters (image geometry, device and build settings, verbosity)"></param>
+	/// <param name="atten attenuation image, mu at 511 keV in 1/mm, Nx * Ny * Nz floats (image size from inputScalars). Used for the ray sums, the tail mask (unless maskAtten
+	///                    is given) and the near-field attenuation grid of the double scatter"></param>
+	/// <param name="emis current activity (emission) image estimate used for the emission ray sums, same size as atten (Nx * Ny * Nz floats)"></param>
+	/// <param name="prompts measured prompt sinogram used to scale the raw estimate to the tails, Ndist * Nang * NSinos entries (times nTOF when TOF)"></param>
+	/// <param name="randoms optional (nullptr to skip) measured randoms (delayed) sinogram, same size as prompts, subtracted from prompts in the tail scaling. May be nullptr when
+	///                      no randoms correction data is available"></param>
+	/// <param name="eff optional (nullptr to skip) per-LOR detector efficiency e, Ndist * Nang * NSinos entries (NOT TOF dimensioned, it is tiled over the TOF bins). e is the
+	///                  factor that multiplies the forward projection in OMEGA's reconstruction model, ybar = e .* (A x) + scatter + randoms. When given, the tail fit is done
+	///                  on e .* s instead of s and the scaled output is lambda * e .* s, i.e. it is in MEASURED units (efficiency included) and is meant to be added to ybar
+	///                  as it is. Without eff the scaled output is lambda * s (no efficiency)"></param>
+	/// <param name="spDet all scatter points in world coordinates (mm), 3 floats (x, y, z) per point, 3 * nScatter floats"></param>
+	/// <param name="spMu attenuation coefficient mu at 511 keV (1/mm) of each scatter point, nScatter floats"></param>
+	/// <param name="T deduplicated transaxial detector positions (mm), 2 floats (x, y) per detector, 2 * nT floats"></param>
+	/// <param name="Zc deduplicated axial detector (ring) z positions (mm), 1 float per detector, nZ floats"></param>
+	/// <param name="idxTA transaxial detector index (into T) of the A endpoint of each sampled transaxial bin, nRadial * Nang entries (nRadial = ceil(Ndist / coarse)). Every
+	///                    entry must be below nT"></param>
+	/// <param name="idxTB transaxial detector index (into T) of the B endpoint of each sampled transaxial bin, nRadial * Nang entries, see idxTA"></param>
+	/// <param name="idxZA axial detector index (into Zc) of the A endpoint of each ring pair, nPairs entries, every entry must be below nZ. Sinogram plane p owns the ring pairs
+	///                    zPairStart[p] ... zPairStart[p] + zPairCount[p] - 1"></param>
+	/// <param name="idxZB axial detector index (into Zc) of the B endpoint of each ring pair, nPairs entries, see idxZA"></param>
+	/// <param name="zPairStart index of the first ring pair of each sinogram plane, NSinos entries (a span-compressed plane is the sum of its ring pairs)"></param>
+	/// <param name="zPairCount number of ring pairs of each sinogram plane, NSinos entries. zPairStart + zPairCount must not exceed nPairs"></param>
+	/// <param name="nPairs number of ring pairs, the length of idxZA and idxZB"></param>
+	/// <param name="nScatter total number of scatter points (the number of points in spDet and spMu)"></param>
+	/// <param name="nT number of deduplicated transaxial detector positions (the length of T is 2 * nT floats). The sampled detectors are nDet = nT * nZ"></param>
+	/// <param name="nZ number of deduplicated axial detector positions (the length of Zc). The sampled detectors are nDet = nT * nZ"></param>
+	/// <param name="Ndist number of radial bins of the sinogram"></param>
+	/// <param name="Nang number of sinogram angles"></param>
+	/// <param name="NSinos number of sinogram planes"></param>
+	/// <param name="coarse coarseness factor: every coarse-th radial bin is simulated (nRadial = ceil(Ndist / coarse)), all angles and planes, and the rest of the radial bins
+	///                     are interpolated"></param>
+	/// <param name="E_LLD lower energy discriminator (keV)"></param>
+	/// <param name="E_UHD upper energy discriminator (keV). Must be above E_LLD, otherwise the function prints an error and returns -1"></param>
+	/// <param name="Delta_E energy resolution (FWHM) at 511 keV (keV)"></param>
+	/// <param name="detDim detector element size (mm). The kernels use detDim * detDim as the detector face area, so the caller passes sqrt(cr_p * cr_pz)"></param>
+	/// <param name="spVolume the scatter point representative volume (mm^3), already divided by the TOTAL scatter point count host-side"></param>
+	/// <param name="sigmaKN511 total Klein-Nishina cross section at 511 keV, in the units of SSSKleinNishinaSigma (the kernels use only ratios to it)"></param>
+	/// <param name="tailMargin radial guard band (bins) between the object edge and the tail mask (the radial tail search margin of SSSInterpolate)"></param>
+	/// <param name="scatterScale 0 = ONE global tail least-squares factor, lambda = sum(s*(p-r)) / sum(s^2) over the tail (p-r is NOT clamped), 1 = a separate factor per axial
+	///                           (direct) plane, i.e. per group of sinogram planes that share the axial midpoint of their ring pairs, with validity limits and 5-tap smoothing. See
+	///                           scaleSSSTails"></param>
+	/// <param name="useDSS double scatter switch (0 = single scatter only, otherwise the double scatter simulation is added). The double scatter is controlled by nDSSpairs,
+	///                     DSSRs, dssAngleStep and dssPlaneStep"></param>
+	/// <param name="nDSSpairs double scatter: number of pairs per scatter point (M in the description above), only used with useDSS"></param>
+	/// <param name="DSSRs double scatter: radial limit Rs (mm) of the sampled pairs, pairs closer than Rs are handled analytically as the near field. Must be finite and not
+	///                    negative, only used with useDSS"></param>
+	/// <param name="nTOF number of TOF bins (1 = non-TOF)"></param>
+	/// <param name="nUbins TOF only: the profile length that covers the longest ray at the step uBinW. The emission profile along a ray is NOT sampled at uBinW but at a finer
+	///                     step uStep = min(uBinW, sigmaTOF / 4), so the host rescales nUbins to nUbinsEff. The MEX/omegaSSS interfaces are unchanged. The per-pair profile of
+	///                     the double scatter (R12) is nUbinsPairEff = nUbinsEff + sssTofHalfW samples long: it is padded on the S1 side by the half width of the TOF bin-
+	///                     response convolution, so that the response tail at negative distance from S1 is not lost"></param>
+	/// <param name="uBinW TOF only: the TOF bin width as a distance (mm), see nUbins"></param>
+	/// <param name="sigmaTOF TOF only: TOF spatial resolution as a standard deviation (mm), the caller passes options.sigma_x. Must be finite and not negative when nTOF is more
+	///                       than 1, see nUbins"></param>
+	/// <param name="TOFCenter TOF bin centers as signed positions along the LOR (mm), nTOF floats. Required (not nullptr) when nTOF is more than 1, unused otherwise"></param>
+	/// <param name="scatterScaled output, the tail-scaled scatter estimate, Ndist * Nang * NSinos (times nTOF when TOF). Always written. In measured units, including the detector
+	///                            efficiency when eff is given"></param>
+	/// <param name="scatterRaw optional output (pass nullptr to skip), the raw (unscaled, never multiplied by eff) estimate, Ndist * Nang * NSinos (times nTOF when TOF)"></param>
+	/// <param name="tailMask optional output (pass nullptr to skip), the tail mask, Ndist * Nang * NSinos (not TOF dimensioned), 1 = tail bin, 0 = object bin"></param>
+	/// <param name="maskAtten optional (nullptr = the tail mask is built from atten). An attenuation image of the same size as atten (Nx * Ny * Nz floats) that is used ONLY for the 
+	///                        tail mask: SSSAttLOR is launched a second time with it, and the tail threshold becomes 1e-3 of ITS maximum LOR attenuation. The scatter simulation 
+	///                        itself, and the near-field attenuation grid of the double scatter, keep using atten. It is meant to be atten without thin non-emitting structures (the 
+	///                        patient bed, see sssMaskAttenuation.m): LORs that only cross the bed then do not count as object, so the tail lies next to the patient and not beyond 
+	///                        the bed"></param>
+	/// <param name="detEffExp exponent p of the energy-dependent detection efficiency (511 / E)^p relative to 511 keV that multiplies the energy-window acceptance of every photon
+	///                        (SSSEnergyEff, so the single, TOF, double scatter and near-field tables all see it). The photopeak efficiency rises at lower energy. 0 (the default)
+	///                        adds no build option. Must be finite"></param>
+	/// <param name="dssAngleStep double scatter: angle step (at least 1) of the thinned row set (see the description above), only used with useDSS. dssPlaneStep = 1 evaluates
+	///                           the double scatter on every row. The radial dimension is never thinned"></param>
+	/// <param name="dssPlaneStep double scatter: plane step (at least 1) inside each segment of the thinned row set, see dssAngleStep"></param>
+	/// <returns>0 on success, -1 on an error (a message is printed)</returns>
+	int computeSSS(const char* header_directory, scalarStruct& inputScalars,
+		const float* atten, const float* emis, const float* prompts, const float* randoms, const float* eff,
+		const float* spDet, const float* spMu,
+		const float* T, const float* Zc, const uint32_t* idxTA, const uint32_t* idxTB, const uint32_t* idxZA, const uint32_t* idxZB,
+		const uint32_t* zPairStart, const uint32_t* zPairCount, const uint32_t nPairs,
+		const uint32_t nScatter, const uint32_t nT, const uint32_t nZ,
+		const uint32_t Ndist, const uint32_t Nang, const uint32_t NSinos, const uint32_t coarse,
+		const float E_LLD, const float E_UHD, const float Delta_E, const float detDim, const float spVolume, const float sigmaKN511,
+		const int32_t tailMargin, const uint32_t scatterScale,
+		const uint32_t useDSS, const uint32_t nDSSpairs, const float DSSRs,
+		const uint32_t nTOF, const uint32_t nUbins, const float uBinW, const float sigmaTOF, const float* TOFCenter,
+		float* scatterScaled, float* scatterRaw, uint8_t* tailMask, const float* maskAtten = nullptr, const float detEffExp = 0.f,
+		const uint32_t dssAngleStep = 1u, const uint32_t dssPlaneStep = 1u) {
+#if defined(METAL)
+		mexPrint("SSS scatter estimation is not supported with the Metal backend\n");
+		return -1;
+#else
+		STATUS_t status = SUCCESS_VALUE;
+		// ---- Validation of the arguments, before anything is allocated ----
+		// A zero size would divide by zero below (coarse, chunk) or allocate empty device buffers, and an index outside its table is an
+		// out-of-bounds read on the device, which reports nothing. The sizes of the arrays themselves are the caller's responsibility
+		// (the MEX and omegaSSS check them).
+		if (nScatter == 0u) {
+			mexPrint("SSS: no scatter points: the attenuation image has no voxel above mu_limit on the sampling grid");
+			return -1;
+		}
+		if (nT == 0u || nZ == 0u) {
+			mexPrintBase("SSS: the sampled detector grid is empty (%u transaxial x ", nT);
+			mexPrintBase("%u axial detectors)\n", nZ);
+			return -1;
+		}
+		if (coarse == 0u) {
+			mexPrint("SSS: the coarse sampling factor is 0");
+			return -1;
+		}
+		if (Ndist == 0u || Nang == 0u || NSinos == 0u || nPairs == 0u) {
+			mexPrintBase("SSS: empty sinogram (Ndist = %u, Nang = %u, ", Ndist, Nang);
+			mexPrintBase("NSinos = %u, ring pairs = %u)\n", NSinos, nPairs);
+			return -1;
+		}
+		if (!atten || !emis || !prompts || !spDet || !spMu || !T || !Zc || !idxTA || !idxTB || !idxZA || !idxZB || !zPairStart || !zPairCount
+			|| !scatterScaled) {
+			mexPrint("SSS: a required input or output pointer is null (atten, emis, prompts, spDet, spMu, T, Zc, idxTA, idxTB, idxZA, idxZB, zPairStart, zPairCount, scatterScaled)");
+			return -1;
+		}
+		if ((size_t)inputScalars.Nx[0] * (size_t)inputScalars.Ny[0] * (size_t)inputScalars.Nz[0] == 0) {
+			mexPrint("SSS: the image size is zero");
+			return -1;
+		}
+		if (!(E_UHD > E_LLD)) {
+			mexPrintBase("SSS: the upper energy window limit E_UHD (%g) must be above the lower limit E_LLD ", (double)E_UHD);
+			mexPrintBase("(%g)\n", (double)E_LLD);
+			return -1;
+		}
+		if (!std::isfinite(detEffExp)) {
+			mexPrint("SSS: the detection efficiency exponent is not finite");
+			return -1;
+		}
+		if (useDSS && !(std::isfinite(DSSRs) && DSSRs >= 0.f)) {
+			mexPrintBase("DSS: the radial limit DSSRs (%g) must be finite and not negative\n", (double)DSSRs);
+			return -1;
+		}
+		if (nTOF > 1u) {
+			if (!TOFCenter) {
+				mexPrint("SSS TOF: TOFCenter is null but nTOF > 1");
+				return -1;
+			}
+			if (!(std::isfinite(sigmaTOF) && sigmaTOF >= 0.f)) {
+				mexPrintBase("SSS TOF: sigmaTOF (%g) must be finite and not negative\n", (double)sigmaTOF);
+				return -1;
+			}
+			if (!(std::isfinite(uBinW) && uBinW > 0.f)) {
+				mexPrintBase("SSS TOF: the TOF bin width uBinW (%g) must be positive\n", (double)uBinW);
+				return -1;
+			}
+			if (nUbins == 0u) {
+				mexPrint("SSS TOF: nUbins is 0");
+				return -1;
+			}
+		}
+		// The ArrayFire stage (tail scaling, tiling, interpolation output) indexes the full estimate with 32-bit values
+		const unsigned long long nFullAF = (unsigned long long)Ndist * (unsigned long long)Nang * (unsigned long long)NSinos * (unsigned long long)std::max<uint32_t>(nTOF, 1u);
+		if (nFullAF >= 2147483648ULL) {
+			mexPrintBase("SSS: the full estimate has %llu elements, too many for the ArrayFire stage (the limit is 2^31 - 1), ", nFullAF);
+			mexPrint("use fewer TOF bins or a smaller sinogram");
+			return -1;
+		}
+		{
+			const uint64_t nBinsV = (uint64_t)((Ndist + coarse - 1u) / coarse) * (uint64_t)Nang;
+			for (uint64_t ii = 0; ii < nBinsV; ii++)
+				if (idxTA[ii] >= nT || idxTB[ii] >= nT) {
+					mexPrintBase("SSS: idxTA/idxTB entry %llu is outside the transaxial detector table ", (unsigned long long)ii);
+					mexPrintBase("(nT = %u)\n", nT);
+					return -1;
+				}
+			for (uint32_t ii = 0u; ii < nPairs; ii++)
+				if (idxZA[ii] >= nZ || idxZB[ii] >= nZ) {
+					mexPrintBase("SSS: idxZA/idxZB entry %u is outside the axial detector table ", ii);
+					mexPrintBase("(nZ = %u)\n", nZ);
+					return -1;
+				}
+			for (uint32_t pl = 0u; pl < NSinos; pl++)
+				if ((uint64_t)zPairStart[pl] + (uint64_t)zPairCount[pl] > (uint64_t)nPairs) {
+					mexPrintBase("SSS: the ring pair range of plane %u (zPairStart + zPairCount) exceeds the number of ring pairs ", pl);
+					mexPrintBase("(%u)\n", nPairs);
+					return -1;
+				}
+		}
+		const size_t imDim = (size_t)inputScalars.Nx[0] * (size_t)inputScalars.Ny[0] * (size_t)inputScalars.Nz[0];
+		const uint32_t nRadial = (Ndist + coarse - 1u) / coarse;
+		const size_t nBins = (size_t)nRadial * (size_t)Nang;          // sampled transaxial bins
+		const size_t nCoarse = nBins * (size_t)NSinos;                // sampled LORs
+		const size_t nFull = (size_t)Ndist * (size_t)Nang * (size_t)NSinos;
+		const size_t nDet = (size_t)nT * (size_t)nZ;
+		std::string kernelFile = header_directory;
+
+		// Chunk the scatter points so that the two lookup tables stay within the budget. One scatter point costs nDet*2 floats.
+		constexpr size_t SSSTableBudget = 256ULL * 1024ULL * 1024ULL;   // 256 MB for attTab + emisTab
+		// With TOF the emission is tabulated as a profile along the ray (one entry per TOF spatial
+		// sample) instead of a single number, so a scatter point costs nDet*(1 + nUbinsEff) floats.
+		const bool useTOF = (nTOF > 1u);
+		const size_t nTOFout = useTOF ? (size_t)nTOF : 1ULL;
+		// The profile along a ray is sampled at uStep, which is decoupled from the TOF bin width uBinW (= tofBinW): sampling it at the bin
+		// width and interpolating linearly over-broadened the TOF scatter (+2.7 % RMS width at 200 ps bins, +10.7 % at 500 ps, CTR 311 ps),
+		// so the step follows the resolution (sigma / 4) when the bins are coarser than that. The caller's nUbins covers the longest ray at
+		// the uBinW step, so the profile length is rescaled to the finer step (+1 for the CIC deposit's upper neighbor sample). Without TOF
+		// nothing changes (nUbinsEff == nUbins).
+		const float tofBinW = uBinW;
+		const float uStep = (useTOF && sigmaTOF > 0.f && uBinW > 0.f) ? std::min(uBinW, sigmaTOF / 4.f) : uBinW;
+		const uint32_t nUbinsEff = (useTOF && uStep > 0.f)
+			? (uint32_t)std::ceil((double)nUbins * (double)uBinW / (double)uStep - 1e-9) + 1u : nUbins;
+		const size_t emisPer = useTOF ? (size_t)nUbinsEff : 1ULL;
+		// Half width of the TOF bin-response convolution, in profile samples (uStep units): the response is followed out to 6 sigma (where
+		// OMEGA's own TOF projector cuts its Gaussian, TOF_CUTOFF) plus half a TOF bin. It sizes the convolution window (-DSSSTOFHALFW) and is also
+		// the padding of the DSS pair profile: the pair profile is indexed by the distance from S1 and the response of the emission next to S1
+		// reaches that many samples to NEGATIVE distance, so it gets sssTofHalfW extra samples on the S1 side (nUbinsPairEff in total), see the TOF
+		// section of projectorTypeSSS.cl. Only the pair profile is padded, the detector-referenced single scatter profiles are unchanged.
+		uint32_t sssTofHalfW = 1u;
+		if (useTOF && uStep > 0.f)
+			sssTofHalfW = (uint32_t)std::max(1.0, std::ceil((6.0 * (double)sigmaTOF + 0.5 * (double)uBinW) / (double)uStep));
+		const uint32_t nUbinsPairEff = useTOF ? nUbinsEff + sssTofHalfW : nUbinsEff;
+		const size_t pairEmisPer = useTOF ? (size_t)nUbinsPairEff : 1ULL;
+		// The DSS pair tables and the global attenuation table do NOT enter the chunk budget: the pair set is global (independent of the
+		// chunking) and those tables are allocated separately, once.
+		size_t chunk = SSSTableBudget / (nDet * (1ULL + emisPer) * sizeof(float));
+		if (chunk < 1ULL)
+			chunk = 1ULL;
+		if (chunk > (size_t)nScatter)
+			chunk = (size_t)nScatter;
+		const size_t nChunks = ((size_t)nScatter + chunk - 1ULL) / chunk;
+		if (inputScalars.verbose >= 2) {
+			mexPrintBase("SSS: %u scatter points, %u transaxial x %u axial sampled detectors\n", nScatter, nT, nZ);
+			mexPrintBase("SSS: %zu sampled detectors total, %zu chunk(s) of %zu points\n", nDet, nChunks, chunk);
+			mexEval();
+		}
+
+		// ---- Double scatter: the global pair set ----
+		// N = nScatter, M = nDSSpairs, strideG = max(1, floor(N / (M + 1))): pair pIdx = i * M + (k - 1), k = 1..M, joins i and j = i + k * strideG and
+		// is valid iff j < N. For a fixed k the valid pairs are the i < N - k * strideG, which gives the number of valid pairs in closed form.
+		const size_t sssN = (size_t)nScatter;
+		const size_t sssM = useDSS ? (size_t)nDSSpairs : 0ULL;
+		size_t strideG = 1ULL;
+		size_t nPairsTot = 0;   // valid pairs over the whole set (close pairs included, they are simply not sampled)
+		if (useDSS) {
+			if (nDSSpairs < 1u) {
+				mexPrint("DSS: nDSSpairs must be at least 1\n");
+				return -1;
+			}
+			// The pair index is a 32-bit value in the kernels' CSR list, so N * M has to fit in 32 bits
+			if ((unsigned long long)nScatter * (unsigned long long)nDSSpairs >= 4294967296ULL) {
+				mexPrintBase("DSS: the pair set is too large (%u scatter points x %u pairs per point >= 2^32), lower nbr or nDSSpairs\n", nScatter, nDSSpairs);
+				return -1;
+			}
+			strideG = sssN / (sssM + 1ULL);
+			if (strideG < 1ULL)
+				strideG = 1ULL;
+			for (size_t kk = 1; kk <= sssM; kk++) {
+				const size_t offK = kk * strideG;
+				if (offK < sssN)
+					nPairsTot += sssN - offK;
+			}
+			if (inputScalars.verbose >= 2) {
+				mexPrintBase("DSS: N = %zu scatter points, M = %zu pairs per point, strideG = %zu\n", sssN, sssM, strideG);
+				mexPrintBase("DSS: %zu valid pairs of %zu, Rs = %g mm\n", nPairsTot, sssN * sssM, (double)DSSRs);
+				mexPrintBase("DSS: pair tables %.1f MB, global attenuation table d_attG %.1f MB\n",
+					(double)sssN * (double)sssM * (1.0 + (double)pairEmisPer) * sizeof(float) / 1048576.0,
+					(double)sssN * (double)nDet * sizeof(float) / 1048576.0);
+				mexEval();
+			}
+		}
+
+		// ---- Double scatter: thinned row set (angle list x plane list, all radial bins) ----
+		if (dssAngleStep < 1u || dssPlaneStep < 1u) {
+			mexPrint("DSS: dssAngleStep and dssPlaneStep must be at least 1\n");
+			return -1;
+		}
+		// dssFull: the thinned row set is the full set (steps 1/1), so no thinned accumulator, maps or expansion are needed (see above).
+		// useThin: the thinned row set is a proper subset (DSS with a step above 1).
+		const bool dssFull = useDSS && dssAngleStep == 1u && dssPlaneStep == 1u;
+		const bool useThin = useDSS && !dssFull;
+		std::vector<uint32_t> dssAngR, dssPlaneR, dssIa0, dssIa1, dssIp0, dssIp1;
+		std::vector<float> dssWA, dssWP;
+		uint32_t dssNBlocks = 0u;
+		size_t dssNAng = (size_t)Nang, dssNPlane = (size_t)NSinos;
+		if (useThin) {
+			dssNBlocks = sssThinMaps(Zc, nZ, idxZA, idxZB, zPairStart, zPairCount, Nang, NSinos, dssAngleStep, dssPlaneStep,
+				dssAngR, dssPlaneR, dssIa0, dssIa1, dssWA, dssIp0, dssIp1, dssWP);
+			dssNAng = dssAngR.size();
+			dssNPlane = dssPlaneR.size();
+		}
+		else {
+			// No DSS, or DSS on the full row set: nothing of the thinned set is used, the buffers below are 1-element dummies (nRowsThin = nCoarse)
+			dssAngR.assign(1, 0u); dssPlaneR.assign(1, 0u); dssIa0.assign(1, 0u); dssIa1.assign(1, 0u); dssIp0.assign(1, 0u); dssIp1.assign(1, 0u);
+			dssWA.assign(1, 0.f); dssWP.assign(1, 0.f);
+		}
+		const size_t nRowsThin = (size_t)nRadial * dssNAng * dssNPlane;     // rows of the thinned set (DSS only; nCoarse when it is not thinned)
+		// Identity row map of the full coarse set (launch (i)): the single scatter indexes the sinogram exactly as without the row map
+		std::vector<uint32_t> idAngR(Nang), idPlaneR(NSinos);
+		std::iota(idAngR.begin(), idAngR.end(), 0u);
+		std::iota(idPlaneR.begin(), idPlaneR.end(), 0u);
+		if (dssFull && inputScalars.verbose >= 2) {
+			mexPrintBase("DSS: steps %u/%u, full row set: single scatter + near field in one pass, no thinned accumulator\n", dssAngleStep, dssPlaneStep);
+			mexEval();
+		}
+		if (useThin && inputScalars.verbose >= 2) {
+			mexPrintBase("DSS: thinned angles %zu of %u (step %u)\n", dssNAng, Nang, dssAngleStep);
+			mexPrintBase("DSS: thinned planes %zu of %u (step %u)\n", dssNPlane, NSinos, dssPlaneStep);
+			mexPrintBase("DSS: %u segment block(s), %zu of %zu coarse rows\n", dssNBlocks, nRowsThin, nCoarse);
+			mexEval();
+		}
+
+		// ---- Size the kernels' per-work-item TOF scratch arrays from the actual TOF setup ----
+		// SSSTOFMAXBINS / SSSTOFMAXU are the lengths of the local arrays in SSSCombineTOF, SSSCombineDoubleTOF and SSSEmisProfile and
+		// SSSTOFHALFW is the half width (in profile bins) of the TOF bin-response convolution (sssTofHalfW, computed above). SSSTOFMAXU has to fit
+		// the longest profile that SSSEmisProfile convolves: the padded pair profile (nUbinsPairEff) with DSS, otherwise nUbinsEff. 
+		// The profile sample spacing is uStep (not the TOF bin width uBinW). The convolution has to reach 6 sigma (where OMEGA's own TOF
+		// projector cuts its Gaussian, TOF_CUTOFF) plus half a TOF bin, counted in uStep units.
+		const uint32_t sssTofMaxBins = std::max<uint32_t>(nTOF, 1u);
+		const uint32_t sssTofMaxU = std::max<uint32_t>((useDSS && useTOF) ? nUbinsPairEff : nUbinsEff, 1u);
+		if (detEffExp != 0.f && inputScalars.verbose >= 2) {
+			mexPrintBase("SSS: energy-dependent detection efficiency (511/E)^%g\n", (double)detEffExp);
+			mexEval();
+		}
+		if (useTOF && inputScalars.verbose >= 2) {
+			mexPrintBase("SSS TOF: bin width %g mm, sigma %g mm, profile step %g mm\n", (double)uBinW, (double)sigmaTOF, (double)uStep);
+			mexPrintBase("SSS TOF: %u profile samples (caller %u), convolution half width %u samples\n", nUbinsEff, nUbins, sssTofHalfW);
+			if (useDSS)
+				mexPrintBase("SSS TOF: DSS pair profile %u samples (padded by %u on the S1 side)\n", nUbinsPairEff, sssTofHalfW);
+			mexEval();
+		}
+
+		// Grid sizes of the DSS near-field tables (SSSNearTables), passed to the kernels as -DSSSNEARNC etc. so that the host and the device agree.
+		// T11 has nC x nA1 x nX entries (cos theta, attenuation, mu * Rs), T12 nC x nA2 x nA2, each a quadrature over nDir Fibonacci-sphere directions.
+		constexpr uint32_t sssNearNC = 129u, sssNearNA1 = 128u, sssNearNA2 = 48u, sssNearNX = 24u, sssNearNDir = 2048u;
+		const size_t sssNearN11 = (size_t)sssNearNC * (size_t)sssNearNA1 * (size_t)sssNearNX;
+		const size_t sssNearN12 = (size_t)sssNearNC * (size_t)sssNearNA2 * (size_t)sssNearNA2;
+
+		// ---- Load the sources (general header + SSS kernels) ----
+		std::ifstream sourceHeaderS(kernelFile + "general_opencl_functions.h");
+		std::string contentHeaderS((std::istreambuf_iterator<char>(sourceHeaderS)), std::istreambuf_iterator<char>());
+		std::ifstream sourceSSS((kernelFile + "projectorTypeSSS.cl").c_str());
+		std::string contentSSSFile((std::istreambuf_iterator<char>(sourceSSS)), std::istreambuf_iterator<char>());
+
+		// ---- Device buffers (allocated and uploaded below) ----
+		DEVBUFF_t d_attenS, d_emisS, d_TS, d_ZcS, d_idxTAS, d_idxTBS, d_idxZAS, d_idxZBS, d_zPStart, d_zPCount;
+		DEVBUFF_t d_spDetS, d_spMuS, d_attTab, d_emisTab, d_scatterS, d_attLORS;
+		DEVBUFF_t d_attMaskS;                 // optional attenuation image for the tail mask only (allocated only when maskAtten is given)
+		DEVBUFF_t d_pairAtt, d_pairEmis;   // DSS: ray sums of ALL pairs of the global pair set (N * M entries)
+		DEVBUFF_t d_pairEmisTOF;           // DSS+TOF: per-pair emission PROFILE (N * M * nUbinsPairEff floats, padded on the S1 side)
+		DEVBUFF_t d_spDetG, d_spMuG;       // DSS: ALL scatter points (the per-chunk d_spDetS/d_spMuS are kept for the SSS kernels)
+		DEVBUFF_t d_attG;                  // DSS: attenuation ray sums from every scatter point to every sampled detector (N * nDet floats)
+		DEVBUFF_t d_pairListB;             // DSS: CSR list of the pair indices sorted by the chunk of the second point (loop B)
+		DEVBUFF_t d_spLamS, d_nearTab;     // near field: activity at the chunk's scatter points, near-field tables (1-element dummies without DSS)
+		// Allocation of the large global DSS tables: on failure report the requested size in GB and what to lower
+#define SSS_ALLOC_DSS(BUF, FLAGS, BYTES, WHAT) do { ALLOC_BUFFER(BUF, FLAGS, BYTES); if (status != SUCCESS_VALUE) { getErrorString(status); \
+	mexPrintBase("DSS: allocating the %s failed (%.3f GB requested); lower nbr or nDSSpairs\n", WHAT, (double)(BYTES) / 1073741824.0); return -1; } SSS_REG(BUF); } while(0)
+		DEVBUFF_t d_TOFCenterS;            // TOF: bin centers as signed positions along the LOR (mm)
+		DEVBUFF_t d_angRF, d_planeRF;      // row map of the FULL coarse set (identity), used by the single scatter combine
+		DEVBUFF_t d_angRT, d_planeRT;      // row map of the THINNED set (angle list, plane list); 1-element dummies without DSS
+		DEVBUFF_t d_ia0S, d_ia1S, d_wAS, d_ip0S, d_ip1S, d_wPS;   // SSSExpandDSS: bracketing thinned angle / plane indices and weights per sinogram angle / plane
+		DEVBUFF_t d_dssS;                  // thinned DSS accumulator (nRowsThin * nTOFout floats; 1 element without a thinned DSS row set)
+		PROGRAMHANDLE_t programSSSL;
+		// ---- Scope guards (cleanup on every return and on an exception) ----
+		// On CUDA/HIP the buffers are raw CUdeviceptr values and the module a raw handle, so the guard frees every registered buffer and unloads
+		// the module in its destructor: each CHECK(..., -1) below can return without leaking them. A buffer is registered right after its
+		// successful allocation (SSS_REG) and SSS_REL frees one early (it is then no longer freed at the end). On OpenCL the cl::Buffer objects
+		// release themselves, SSS_REG does nothing and SSS_REL assigns an empty buffer.
+#if defined(CUDA) || defined(HIP)
+		struct SSSDeviceGuard {
+			std::vector<DEVBUFF_t*> bufs;
+			PROGRAMHANDLE_t* module = nullptr;
+			void add(DEVBUFF_t& buf) { bufs.push_back(&buf); }
+			void release(DEVBUFF_t& buf) {
+				for (size_t ii = 0; ii < bufs.size(); ii++)
+					if (bufs[ii] == &buf) {
+						if (buf)
+							cuMemFree(buf);
+						buf = 0;
+						bufs.erase(bufs.begin() + static_cast<std::ptrdiff_t>(ii));
+						return;
+					}
+			}
+			~SSSDeviceGuard() {
+				for (DEVBUFF_t* p : bufs)
+					if (*p)
+						cuMemFree(*p);
+				if (module && *module)
+					cuModuleUnload(*module);
+			}
+		} sssDev;
+#define SSS_REG(BUF) sssDev.add(BUF)
+#define SSS_REL(BUF) sssDev.release(BUF)
+#else
+#define SSS_REG(BUF) do {} while(0)
+#define SSS_REL(BUF) BUF = DEVBUFF_t()
+#endif
+
+		// ---- Build the SSS program and create the kernels ----
+#if defined(CUDA) || defined(HIP)
+		std::string contentSSS = std::string("#include \"general_opencl_functions.h\"\n") + contentSSSFile;
+		std::vector<std::string> optSSS;
+#if defined(HIP)
+		hipDeviceProp_t hipPropS;
+		hipGetDeviceProperties(&hipPropS, CUDeviceID[0]);
+		optSSS.push_back(std::string("--gpu-architecture=") + hipPropS.gcnArchName);
+		ADD_OPT(optSSS, "-DHIP");
+#else
+		int compMajorS = 0, compMinorS = 0;
+		cuDeviceGetAttribute(&compMajorS, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CUDeviceID[0]);
+		cuDeviceGetAttribute(&compMinorS, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, CUDeviceID[0]);
+		optSSS.push_back("--gpu-architecture=compute_" + std::to_string(compMajorS) + std::to_string(compMinorS));
+		ADD_OPT(optSSS, "-DCUDA");
+#endif
+		ADD_OPT(optSSS, "-DSSS");
+		ADD_OPT(optSSS, "-DUSEGLOBAL");
+		ADD_OPT(optSSS, "-DPET");
+		ADD_OPT(optSSS, "-DSIDDON");
+		ADD_OPT_INT(optSSS, "-DLOCAL_SIZE", 64);
+		ADD_OPT_INT(optSSS, "-DLOCAL_SIZE2", 1);
+		ADD_OPT_INT(optSSS, "-DLOCAL_SIZE3", 1);
+		ADD_OPT_INT(optSSS, "-DSSSTOFMAXBINS", sssTofMaxBins);
+		ADD_OPT_INT(optSSS, "-DSSSTOFMAXU", sssTofMaxU);
+		ADD_OPT_INT(optSSS, "-DSSSTOFHALFW", sssTofHalfW);
+		ADD_OPT_INT(optSSS, "-DSSSNEARNC", sssNearNC);
+		ADD_OPT_INT(optSSS, "-DSSSNEARNA1", sssNearNA1);
+		ADD_OPT_INT(optSSS, "-DSSSNEARNA2", sssNearNA2);
+		ADD_OPT_INT(optSSS, "-DSSSNEARNX", sssNearNX);
+		ADD_OPT_INT(optSSS, "-DSSSNEARNDIR", sssNearNDir);
+		if (detEffExp != 0.f)
+			ADD_OPT_FLOAT(optSSS, "-DSSSDETEXP", detEffExp);
+		if (inputScalars.useMAD) {
+			// Fast math as in the main program (see the note at DIVIDE in general_opencl_functions.h), the OpenCL SSS program below has it too
+#if defined(HIP)
+			// HIPRTC is Clang-based and does not accept NVRTC's --use_fast_math: use the Clang flag instead.
+			optSSS.push_back("-ffast-math");
+#else
+			optSSS.push_back("--use_fast_math");
+#endif
+			ADD_OPT(optSSS, "-DUSEMAD");
+		}
+		// buildProgram returns nvrtcResult on CUDA/HIP, which is a different enum than STATUS_t (CUresult): check it with its own
+		// variable (mirrors createProgram's "nvrtcResult status" above) rather than assigning it into the CUresult-typed status below.
+		nvrtcResult statusBuildSSS = buildProgram(inputScalars.verbose, contentSSS, programSSSL, optSSS);
+		if (statusBuildSSS != NVRTC_SUCCESS) {
+			mexPrint("Failed to build the SSS program\n");
+			return -1;
+		}
+		sssDev.module = &programSSSL;   // unloaded by the guard
+#else
+		std::string contentSSS = contentHeaderS + contentSSSFile;
+		std::string optSSS = "-cl-single-precision-constant";
+		ADD_OPT(optSSS, "-DOPENCL");
+		ADD_OPT(optSSS, "-DSSS");
+		ADD_OPT(optSSS, "-DUSEGLOBAL");
+		ADD_OPT(optSSS, "-DPET");
+		ADD_OPT(optSSS, "-DSIDDON");
+		ADD_OPT_INT(optSSS, "-DLOCAL_SIZE", 64);
+		ADD_OPT_INT(optSSS, "-DLOCAL_SIZE2", 1);
+		ADD_OPT_INT(optSSS, "-DLOCAL_SIZE3", 1);
+		ADD_OPT_INT(optSSS, "-DSSSTOFMAXBINS", sssTofMaxBins);
+		ADD_OPT_INT(optSSS, "-DSSSTOFMAXU", sssTofMaxU);
+		ADD_OPT_INT(optSSS, "-DSSSTOFHALFW", sssTofHalfW);
+		ADD_OPT_INT(optSSS, "-DSSSNEARNC", sssNearNC);
+		ADD_OPT_INT(optSSS, "-DSSSNEARNA1", sssNearNA1);
+		ADD_OPT_INT(optSSS, "-DSSSNEARNA2", sssNearNA2);
+		ADD_OPT_INT(optSSS, "-DSSSNEARNX", sssNearNX);
+		ADD_OPT_INT(optSSS, "-DSSSNEARNDIR", sssNearNDir);
+		if (detEffExp != 0.f)
+			ADD_OPT_FLOAT(optSSS, "-DSSSDETEXP", detEffExp);
+		if (inputScalars.useMAD) {
+			ADD_OPT(optSSS, "-cl-fast-relaxed-math");
+			ADD_OPT(optSSS, "-DUSEMAD");
+		}
+		status = buildProgram(inputScalars.verbose, contentSSS, CLContext, CLDeviceID[0], programSSSL, inputScalars.atomic_64bit, inputScalars.atomic_32bit, optSSS);
+		CHECK(status, "Failed to build the SSS program\n", -1);
+#endif
+		KERNELHANDLE_t kernelRay, kernelAtt, kernelComb, kernelInt, kernelPair, kernelCombD;
+		CREATE_KERNEL(kernelRay, programSSSL, "SSSRaySums", "Failed to create the SSS ray-sum kernel\n");
+		CREATE_KERNEL(kernelAtt, programSSSL, "SSSAttLOR", "Failed to create the SSS attenuation kernel\n");
+		CREATE_KERNEL(kernelComb, programSSSL, "SSSCombine", "Failed to create the SSS combine kernel\n");
+		CREATE_KERNEL(kernelInt, programSSSL, "SSSInterpolate", "Failed to create the SSS interpolation kernel\n");
+		KERNELHANDLE_t kernelRayT, kernelCombT, kernelIntT, kernelPairT, kernelCombDT;
+		if (useTOF) {
+			CREATE_KERNEL(kernelRayT, programSSSL, "SSSRaySumsTOF", "Failed to create the TOF ray-sum kernel\n");
+			CREATE_KERNEL(kernelCombT, programSSSL, "SSSCombineTOF", "Failed to create the TOF combine kernel\n");
+			CREATE_KERNEL(kernelIntT, programSSSL, "SSSInterpolateTOF", "Failed to create the TOF interpolation kernel\n");
+		}
+		KERNELHANDLE_t kernelAttG, kernelNear;
+		if (useDSS) {
+			CREATE_KERNEL(kernelAttG, programSSSL, "SSSAttTable", "Failed to create the DSS global attenuation kernel\n");
+			CREATE_KERNEL(kernelNear, programSSSL, "SSSNearTables", "Failed to create the DSS near-field table kernel\n");
+			if (useTOF) {
+				CREATE_KERNEL(kernelPairT, programSSSL, "SSSPairSumsTOF", "Failed to create the TOF DSS pair ray-sum kernel\n");
+				CREATE_KERNEL(kernelCombDT, programSSSL, "SSSCombineDoubleTOF", "Failed to create the TOF DSS combine kernel\n");
+			}
+			else {
+				CREATE_KERNEL(kernelPair, programSSSL, "SSSPairSums", "Failed to create the DSS pair ray-sum kernel\n");
+				CREATE_KERNEL(kernelCombD, programSSSL, "SSSCombineDouble", "Failed to create the DSS combine kernel\n");
+			}
+		}
+		KERNELHANDLE_t kernelExp;
+		if (useThin) {
+			CREATE_KERNEL(kernelExp, programSSSL, "SSSExpandDSS", "Failed to create the DSS expansion kernel\n");
+		}
+
+		// ---- Allocate and upload the persistent (read-only) device buffers (declared above, next to the scope guard) ----
+		ALLOC_BUFFER(d_attenS, CL_MEM_READ_ONLY, sizeof(float) * imDim);              CHECK(status, "SSS: attenuation buffer allocation failed\n", -1); SSS_REG(d_attenS);
+		if (maskAtten) { ALLOC_BUFFER(d_attMaskS, CL_MEM_READ_ONLY, sizeof(float) * imDim);   CHECK(status, "SSS: mask attenuation buffer allocation failed\n", -1); SSS_REG(d_attMaskS); }
+		ALLOC_BUFFER(d_emisS, CL_MEM_READ_ONLY, sizeof(float) * imDim);               CHECK(status, "SSS: emission buffer allocation failed\n", -1); SSS_REG(d_emisS);
+		ALLOC_BUFFER(d_TS, CL_MEM_READ_ONLY, sizeof(float) * 2 * nT);                 CHECK(status, "SSS: transaxial detector buffer allocation failed\n", -1); SSS_REG(d_TS);
+		ALLOC_BUFFER(d_ZcS, CL_MEM_READ_ONLY, sizeof(float) * nZ);                    CHECK(status, "SSS: axial detector buffer allocation failed\n", -1); SSS_REG(d_ZcS);
+		if (useTOF) { ALLOC_BUFFER(d_TOFCenterS, CL_MEM_READ_ONLY, sizeof(float) * nTOF);  CHECK(status, "SSS: TOF center buffer allocation failed\n", -1); SSS_REG(d_TOFCenterS); }
+		ALLOC_BUFFER(d_idxTAS, CL_MEM_READ_ONLY, sizeof(uint32_t) * nBins);           CHECK(status, "SSS: idxTA buffer allocation failed\n", -1); SSS_REG(d_idxTAS);
+		ALLOC_BUFFER(d_idxTBS, CL_MEM_READ_ONLY, sizeof(uint32_t) * nBins);           CHECK(status, "SSS: idxTB buffer allocation failed\n", -1); SSS_REG(d_idxTBS);
+		ALLOC_BUFFER(d_idxZAS, CL_MEM_READ_ONLY, sizeof(uint32_t) * nPairs);          CHECK(status, "SSS: idxZA buffer allocation failed\n", -1); SSS_REG(d_idxZAS);
+		ALLOC_BUFFER(d_idxZBS, CL_MEM_READ_ONLY, sizeof(uint32_t) * nPairs);          CHECK(status, "SSS: idxZB buffer allocation failed\n", -1); SSS_REG(d_idxZBS);
+		ALLOC_BUFFER(d_zPStart, CL_MEM_READ_ONLY, sizeof(uint32_t) * NSinos);        CHECK(status, "SSS: ring pair offset buffer allocation failed\n", -1); SSS_REG(d_zPStart);
+		ALLOC_BUFFER(d_zPCount, CL_MEM_READ_ONLY, sizeof(uint32_t) * NSinos);        CHECK(status, "SSS: ring pair count buffer allocation failed\n", -1); SSS_REG(d_zPCount);
+		ALLOC_BUFFER(d_spDetS, CL_MEM_READ_ONLY, sizeof(float) * 3 * chunk);          CHECK(status, "SSS: scatter point buffer allocation failed\n", -1); SSS_REG(d_spDetS);
+		ALLOC_BUFFER(d_spMuS, CL_MEM_READ_ONLY, sizeof(float) * chunk);               CHECK(status, "SSS: scatter mu buffer allocation failed\n", -1); SSS_REG(d_spMuS);
+		ALLOC_BUFFER(d_attTab, CL_MEM_READ_WRITE, sizeof(float) * nDet * chunk);      CHECK(status, "SSS: attenuation table allocation failed\n", -1); SSS_REG(d_attTab);
+		ALLOC_BUFFER(d_emisTab, CL_MEM_READ_WRITE, sizeof(float) * nDet * chunk * emisPer);     CHECK(status, "SSS: emission table allocation failed\n", -1); SSS_REG(d_emisTab);
+		// Near field buffers: real sizes with DSS, 1-element dummies otherwise (SSSCombine takes them in every case but never reads them then)
+		ALLOC_BUFFER(d_spLamS, CL_MEM_READ_ONLY, sizeof(float) * (useDSS ? chunk : 1ULL));            CHECK(status, "SSS: scatter point activity buffer allocation failed\n", -1); SSS_REG(d_spLamS);
+		ALLOC_BUFFER(d_nearTab, CL_MEM_READ_WRITE, sizeof(float) * (useDSS ? (sssNearN11 + sssNearN12) : 1ULL));   CHECK(status, "DSS: near-field table allocation failed\n", -1); SSS_REG(d_nearTab);
+		if (useDSS) {
+			// The global tables below do not depend on the chunking, so they are allocated whole (see the comment block above computeSSS)
+			SSS_ALLOC_DSS(d_spDetG, CL_MEM_READ_ONLY, sizeof(float) * 3 * sssN, "global scatter point buffer");
+			SSS_ALLOC_DSS(d_spMuG, CL_MEM_READ_ONLY, sizeof(float) * sssN, "global scatter mu buffer");
+			SSS_ALLOC_DSS(d_attG, CL_MEM_READ_WRITE, sizeof(float) * sssN * nDet, "global attenuation table d_attG");
+			SSS_ALLOC_DSS(d_pairAtt, CL_MEM_READ_WRITE, sizeof(float) * sssN * sssM, "pair attenuation table");
+			if (useTOF) {
+				SSS_ALLOC_DSS(d_pairEmisTOF, CL_MEM_READ_WRITE, sizeof(float) * sssN * sssM * (size_t)nUbinsPairEff, "TOF pair emission profile table");
+			}
+			else {
+				SSS_ALLOC_DSS(d_pairEmis, CL_MEM_READ_WRITE, sizeof(float) * sssN * sssM, "pair emission table");
+			}
+			SSS_ALLOC_DSS(d_pairListB, CL_MEM_READ_ONLY, sizeof(uint32_t) * (nPairsTot > 0 ? nPairsTot : 1ULL), "pair list buffer");
+		}
+		ALLOC_BUFFER(d_scatterS, CL_MEM_READ_WRITE, sizeof(float) * nCoarse * nTOFout);         CHECK(status, "SSS: coarse scatter buffer allocation failed\n", -1); SSS_REG(d_scatterS);
+		ALLOC_BUFFER(d_attLORS, CL_MEM_READ_WRITE, sizeof(float) * nCoarse);          CHECK(status, "SSS: coarse attenuation buffer allocation failed\n", -1); SSS_REG(d_attLORS);
+		ALLOC_BUFFER(d_angRF, CL_MEM_READ_ONLY, sizeof(uint32_t) * idAngR.size());    CHECK(status, "SSS: identity angle map allocation failed\n", -1); SSS_REG(d_angRF);
+		ALLOC_BUFFER(d_planeRF, CL_MEM_READ_ONLY, sizeof(uint32_t) * idPlaneR.size());  CHECK(status, "SSS: identity plane map allocation failed\n", -1); SSS_REG(d_planeRF);
+		ALLOC_BUFFER(d_angRT, CL_MEM_READ_ONLY, sizeof(uint32_t) * dssAngR.size());   CHECK(status, "DSS: thinned angle list allocation failed\n", -1); SSS_REG(d_angRT);
+		ALLOC_BUFFER(d_planeRT, CL_MEM_READ_ONLY, sizeof(uint32_t) * dssPlaneR.size());  CHECK(status, "DSS: thinned plane list allocation failed\n", -1); SSS_REG(d_planeRT);
+		ALLOC_BUFFER(d_ia0S, CL_MEM_READ_ONLY, sizeof(uint32_t) * dssIa0.size());     CHECK(status, "DSS: expansion map allocation failed\n", -1); SSS_REG(d_ia0S);
+		ALLOC_BUFFER(d_ia1S, CL_MEM_READ_ONLY, sizeof(uint32_t) * dssIa1.size());     CHECK(status, "DSS: expansion map allocation failed\n", -1); SSS_REG(d_ia1S);
+		ALLOC_BUFFER(d_wAS, CL_MEM_READ_ONLY, sizeof(float) * dssWA.size());          CHECK(status, "DSS: expansion map allocation failed\n", -1); SSS_REG(d_wAS);
+		ALLOC_BUFFER(d_ip0S, CL_MEM_READ_ONLY, sizeof(uint32_t) * dssIp0.size());     CHECK(status, "DSS: expansion map allocation failed\n", -1); SSS_REG(d_ip0S);
+		ALLOC_BUFFER(d_ip1S, CL_MEM_READ_ONLY, sizeof(uint32_t) * dssIp1.size());     CHECK(status, "DSS: expansion map allocation failed\n", -1); SSS_REG(d_ip1S);
+		ALLOC_BUFFER(d_wPS, CL_MEM_READ_ONLY, sizeof(float) * dssWP.size());          CHECK(status, "DSS: expansion map allocation failed\n", -1); SSS_REG(d_wPS);
+		ALLOC_BUFFER(d_dssS, CL_MEM_READ_WRITE, sizeof(float) * (useThin ? nRowsThin * nTOFout : 1ULL));   CHECK(status, "DSS: thinned accumulator allocation failed\n", -1); SSS_REG(d_dssS);
+		WRITE_BUFFER(d_attenS, sizeof(float) * imDim, atten);                         CHECK(status, "SSS: attenuation upload failed\n", -1);
+		if (maskAtten) { WRITE_BUFFER(d_attMaskS, sizeof(float) * imDim, maskAtten);     CHECK(status, "SSS: mask attenuation upload failed\n", -1); }
+		WRITE_BUFFER(d_emisS, sizeof(float) * imDim, emis);                           CHECK(status, "SSS: emission upload failed\n", -1);
+		WRITE_BUFFER(d_TS, sizeof(float) * 2 * nT, T);                                CHECK(status, "SSS: transaxial detector upload failed\n", -1);
+		WRITE_BUFFER(d_ZcS, sizeof(float) * nZ, Zc);                                  CHECK(status, "SSS: axial detector upload failed\n", -1);
+		if (useTOF) { WRITE_BUFFER(d_TOFCenterS, sizeof(float) * nTOF, TOFCenter);  CHECK(status, "SSS: TOF center upload failed\n", -1); }
+		WRITE_BUFFER(d_idxTAS, sizeof(uint32_t) * nBins, idxTA);                      CHECK(status, "SSS: idxTA upload failed\n", -1);
+		WRITE_BUFFER(d_idxTBS, sizeof(uint32_t) * nBins, idxTB);                      CHECK(status, "SSS: idxTB upload failed\n", -1);
+		WRITE_BUFFER(d_idxZAS, sizeof(uint32_t) * nPairs, idxZA);                     CHECK(status, "SSS: idxZA upload failed\n", -1);
+		WRITE_BUFFER(d_idxZBS, sizeof(uint32_t) * nPairs, idxZB);                     CHECK(status, "SSS: idxZB upload failed\n", -1);
+		WRITE_BUFFER(d_zPStart, sizeof(uint32_t) * NSinos, zPairStart);               CHECK(status, "SSS: ring pair offset upload failed\n", -1);
+		WRITE_BUFFER(d_zPCount, sizeof(uint32_t) * NSinos, zPairCount);               CHECK(status, "SSS: ring pair count upload failed\n", -1);
+		WRITE_BUFFER(d_angRF, sizeof(uint32_t) * idAngR.size(), idAngR.data());       CHECK(status, "SSS: identity angle map upload failed\n", -1);
+		WRITE_BUFFER(d_planeRF, sizeof(uint32_t) * idPlaneR.size(), idPlaneR.data());   CHECK(status, "SSS: identity plane map upload failed\n", -1);
+		if (useThin) {
+			WRITE_BUFFER(d_angRT, sizeof(uint32_t) * dssAngR.size(), dssAngR.data());     CHECK(status, "DSS: thinned angle list upload failed\n", -1);
+			WRITE_BUFFER(d_planeRT, sizeof(uint32_t) * dssPlaneR.size(), dssPlaneR.data());  CHECK(status, "DSS: thinned plane list upload failed\n", -1);
+			WRITE_BUFFER(d_ia0S, sizeof(uint32_t) * dssIa0.size(), dssIa0.data());        CHECK(status, "DSS: expansion map upload failed\n", -1);
+			WRITE_BUFFER(d_ia1S, sizeof(uint32_t) * dssIa1.size(), dssIa1.data());        CHECK(status, "DSS: expansion map upload failed\n", -1);
+			WRITE_BUFFER(d_wAS, sizeof(float) * dssWA.size(), dssWA.data());              CHECK(status, "DSS: expansion map upload failed\n", -1);
+			WRITE_BUFFER(d_ip0S, sizeof(uint32_t) * dssIp0.size(), dssIp0.data());        CHECK(status, "DSS: expansion map upload failed\n", -1);
+			WRITE_BUFFER(d_ip1S, sizeof(uint32_t) * dssIp1.size(), dssIp1.data());        CHECK(status, "DSS: expansion map upload failed\n", -1);
+			WRITE_BUFFER(d_wPS, sizeof(float) * dssWP.size(), dssWP.data());              CHECK(status, "DSS: expansion map upload failed\n", -1);
+		}
+		// The coarse scatter accumulator must start at zero (SSSCombine accumulates over chunks). Filled on the device, on the same in-order
+		// queue as the kernels that accumulate into it, so neither a host buffer nor a sync is needed.
+#if defined(CUDA) || defined(HIP)
+		status = cuMemsetD32Async(d_scatterS, 0u, nCoarse * nTOFout, CLCommandQueue[0]);
+#else
+		status = CLCommandQueue[0].enqueueFillBuffer(d_scatterS, 0.f, 0, sizeof(float) * nCoarse * nTOFout);
+#endif
+		CHECK(status, "SSS: zeroing the scatter accumulator failed\n", -1);
+		if (useThin) {
+			// The thinned DSS accumulator also starts at zero (the near field and the sampled pairs accumulate over the chunks)
+#if defined(CUDA) || defined(HIP)
+			status = cuMemsetD32Async(d_dssS, 0u, nRowsThin * nTOFout, CLCommandQueue[0]);
+#else
+			status = CLCommandQueue[0].enqueueFillBuffer(d_dssS, 0.f, 0, sizeof(float) * nRowsThin * nTOFout);
+#endif
+			CHECK(status, "DSS: zeroing the thinned accumulator failed\n", -1);
+		}
+
+		// ---- Outputs via ArrayFire, so the tail scaling can run entirely on-device without an extra host round trip ----
+		af::array afFull(static_cast<dim_t>(nFull * nTOFout), af_dtype::f32);
+		af::array afMask(static_cast<dim_t>(nFull), af_dtype::u8);
+		afFull = af::constant(0.f, static_cast<dim_t>(nFull * nTOFout), af_dtype::f32);
+		afMask = af::constant(0, static_cast<dim_t>(nFull), af_dtype::u8);
+		af::sync();
+		// device<>() locks the two arrays (ArrayFire does not move or free a locked buffer). The guard unlocks them if an early return or an
+		// exception leaves the function before the explicit unlock after SSSInterpolate (which then sets locked to false).
+		struct SSSAfLockGuard {
+			af::array* a;
+			af::array* m;
+			bool locked;
+			SSSAfLockGuard(af::array* aa, af::array* mm) : a(aa), m(mm), locked(false) {}
+			~SSSAfLockGuard() {
+				if (locked) {
+					try { a->unlock(); m->unlock(); }
+					catch (...) {}
+				}
+			}
+		} sssAfLock(&afFull, &afMask);
+#if defined(CUDA) || defined(HIP)
+		DEVBUFF_t d_fullS = reinterpret_cast<CUdeviceptr>(afFull.device<float>());
+		DEVBUFF_t d_maskS = reinterpret_cast<CUdeviceptr>(afMask.device<unsigned char>());
+#else
+		DEVBUFF_t d_fullS(*afFull.device<cl_mem>(), true);
+		DEVBUFF_t d_maskS(*afMask.device<cl_mem>(), true);
+#endif
+		sssAfLock.locked = true;
+
+		// ---- Geometry scalars ----
+		// NOTE: these are intentionally NOT const: KARG takes their address on the CUDA/HIP backend (reinterpret_cast<void*>(&VAR)
+		// cannot drop constness), exactly like the non-const kernel-argument locals elsewhere in this file (e.g. ProxHelperQ's alpha).
+		float bx = b[0].x, by = b[0].y, bz = b[0].z;
+		float ddx = d[0].x, ddy = d[0].y, ddz = d[0].z;
+		float bmx = bmax[0].x, bmy = bmax[0].y, bmz = bmax[0].z;
+		uint32_t Nx = inputScalars.Nx[0], Ny = inputScalars.Ny[0], Nz = inputScalars.Nz[0];
+		uint32_t nRadialL = nRadial, NdistL = Ndist, NangL = Nang, NSinosL = NSinos, coarseL = coarse;
+		uint32_t nZL = nZ;
+		uint32_t nDetL = (uint32_t)nDet, nSPchunkL = (uint32_t)chunk;
+		uint32_t nTOFL = nTOF, nUbinsL = nUbinsEff;   // the kernels see the profile length / step, not the caller's bin-width-based nUbins
+		uint32_t nUbinsPL = nUbinsPairEff;            // length of the padded DSS pair profile (SSSPairSumsTOF, SSSCombineDoubleTOF)
+		float uStepL = uStep, tofBinWL = tofBinW, sigmaTOFL = sigmaTOF;
+		float E_LLDL = E_LLD, E_UHDL = E_UHD, Delta_EL = Delta_E, detDimL = detDim, spVolumeL = spVolume, sigmaKN511L = sigmaKN511;
+		// Double scatter: each valid pair of the GLOBAL pair set stands for N*(N-1)/2 / nValidPairs of the full double volume integral, and
+		// carries the product of the two scatter volumes. Close pairs (R12 < Rs) are counted in nValidPairs but contribute zero (their
+		// integral is the analytic near field), so the sampled sum estimates the integral over R12 >= Rs only.
+		float dssPairVolume = 0.f;
+		if (useDSS && nPairsTot > 0)
+			dssPairVolume = spVolume * spVolume * (float)((double)nScatter * ((double)nScatter - 1.0) * 0.5 / (double)nPairsTot);
+		uint32_t nScatterL = nScatter, multL = nDSSpairs, strideL = (uint32_t)strideG;
+		// Row map sizes of the thinned set (launches (ii) and (iii)); the full set is NangL x NSinosL (launch (i))
+		uint32_t nAngRL = (uint32_t)dssNAng, nPlaneRL = (uint32_t)dssNPlane;
+		uint32_t nTOFoutL = (uint32_t)nTOFout;
+		double tSSSsingle = 0., tSSSnear = 0., tSSSdouble = 0., tSSSexpand = 0.;   // wall time per stage (verbose >= 2)
+		float RsL = DSSRs, pairVolumeL = dssPairVolume;
+		float nearAmaxL = 1.f;   // upper end of the attenuation grid of the near-field tables, set from the maximum LOR attenuation below
+		float nearXmaxL = 1.f;   // upper end of the mu * Rs grid of the T11 near-field table, set from the maximum scatter point mu below
+
+		const size_t localS = 64;
+
+		// Geometry and input sanity dump. A degenerate FOV box (b == bmax, i.e. the image geometry never reached inputScalars) or an
+		// all-zero attenuation/emission image makes every ray sum come back as zero, which is otherwise silent.
+		// mexPrintBase takes at most three values, so the dump is split across several calls.
+		if (inputScalars.verbose >= 3) {
+			mexPrintBase("SSS: b    = (%g, %g, %g)\n", bx, by, bz);
+			mexPrintBase("SSS: bmax = (%g, %g, %g)\n", bmx, bmy, bmz);
+			mexPrintBase("SSS: d    = (%g, %g, %g)\n", ddx, ddy, ddz);
+			mexPrintBase("SSS: N    = (%u, %u, %u)\n", Nx, Ny, Nz);
+			// (the arguments are validated at the top of the function, so every table below has at least one element)
+			float aMin = atten[0], aMax = atten[0], eMin = emis[0], eMax = emis[0];
+			double aSum = 0., eSum = 0.;
+			for (size_t ii = 0; ii < imDim; ii++) {
+				aMin = std::min(aMin, atten[ii]); aMax = std::max(aMax, atten[ii]); aSum += (double)atten[ii];
+				eMin = std::min(eMin, emis[ii]);  eMax = std::max(eMax, emis[ii]);  eSum += (double)emis[ii];
+			}
+			mexPrintBase("SSS: atten min/max/sum = %g / %g / %g\n", (double)aMin, (double)aMax, aSum);
+			mexPrintBase("SSS: emis  min/max/sum = %g / %g / %g\n", (double)eMin, (double)eMax, eSum);
+			float tMin = T[0], tMax = T[0];
+			for (size_t ii = 0; ii < (size_t)nT * 2; ii++) { tMin = std::min(tMin, T[ii]); tMax = std::max(tMax, T[ii]); }
+			float zMin = Zc[0], zMax = Zc[0];
+			for (size_t ii = 0; ii < (size_t)nZ; ii++) { zMin = std::min(zMin, Zc[ii]); zMax = std::max(zMax, Zc[ii]); }
+			mexPrintBase("SSS: T range [%g, %g]\n", (double)tMin, (double)tMax);
+			mexPrintBase("SSS: Zc range [%g, %g]\n", (double)zMin, (double)zMax);
+			uint32_t mTA = 0, mTB = 0, mZA = 0, mZB = 0;
+			for (size_t ii = 0; ii < nBins; ii++) { mTA = std::max(mTA, idxTA[ii]); mTB = std::max(mTB, idxTB[ii]); }
+			for (size_t ii = 0; ii < (size_t)nPairs; ii++) { mZA = std::max(mZA, idxZA[ii]); mZB = std::max(mZB, idxZB[ii]); }
+			mexPrintBase("SSS: max idxTA/idxTB = %u / %u (nT = %u)\n", mTA, mTB, nT);
+			mexPrintBase("SSS: max idxZA/idxZB = %u / %u (nZ = %u)\n", mZA, mZB, nZ);
+			float sMin = spMu[0], sMax = spMu[0];
+			for (size_t ii = 0; ii < (size_t)nScatter; ii++) { sMin = std::min(sMin, spMu[ii]); sMax = std::max(sMax, spMu[ii]); }
+			mexPrintBase("SSS: spMu range [%g, %g]\n", (double)sMin, (double)sMax);
+			mexPrintBase("SSS: E_LLD = %g, E_UHD = %g, Delta_E = %g\n", (double)E_LLD, (double)E_UHD, (double)Delta_E);
+			mexPrintBase("SSS: spVolume = %g, sigmaKN511 = %g, tailMargin = %d\n", (double)spVolume, (double)sigmaKN511, (int)tailMargin);
+			mexEval();
+		}
+
+		// ---- SSSAttLOR: full-LOR attenuation for the tail mask (once) ----
+		// Pass 0 traces the physics attenuation image (atten): its maximum attMax sets the near-field attenuation grid of the double scatter,
+		// and, without maskAtten, the tail threshold. With maskAtten a second pass traces the mask attenuation image into the same d_attLORS
+		// (overwriting it), and the tail threshold comes from ITS maximum attMaxMask. d_attLORS then holds the mask image's LOR attenuation,
+		// which is what SSSInterpolate builds the tail mask from.
+		std::vector<float> attCoarseHost(nCoarse);
+		float attMax = 0.f;
+		float attMaxMask = 0.f;
+		const int nAttPass = maskAtten ? 2 : 1;
+		for (int attPass = 0; attPass < nAttPass; attPass++) {
+		DEVBUFF_t& attIn = (attPass == 0) ? d_attenS : d_attMaskS;
+		{
+			std::vector<void*> aArgs;
+			unsigned int aInd = 0;
+			KARG(aArgs, kernelAtt, aInd, attIn);
+			KARG(aArgs, kernelAtt, aInd, d_TS);
+			KARG(aArgs, kernelAtt, aInd, d_ZcS);
+			KARG(aArgs, kernelAtt, aInd, d_idxTAS);
+			KARG(aArgs, kernelAtt, aInd, d_idxTBS);
+			KARG(aArgs, kernelAtt, aInd, d_idxZAS);
+			KARG(aArgs, kernelAtt, aInd, d_idxZBS);
+			KARG(aArgs, kernelAtt, aInd, d_zPStart);
+			KARG(aArgs, kernelAtt, aInd, d_zPCount);
+			KARG(aArgs, kernelAtt, aInd, bx);
+			KARG(aArgs, kernelAtt, aInd, by);
+			KARG(aArgs, kernelAtt, aInd, bz);
+			KARG(aArgs, kernelAtt, aInd, ddx);
+			KARG(aArgs, kernelAtt, aInd, ddy);
+			KARG(aArgs, kernelAtt, aInd, ddz);
+			KARG(aArgs, kernelAtt, aInd, bmx);
+			KARG(aArgs, kernelAtt, aInd, bmy);
+			KARG(aArgs, kernelAtt, aInd, bmz);
+			KARG(aArgs, kernelAtt, aInd, Nx);
+			KARG(aArgs, kernelAtt, aInd, Ny);
+			KARG(aArgs, kernelAtt, aInd, Nz);
+			KARG(aArgs, kernelAtt, aInd, nRadialL);
+			KARG(aArgs, kernelAtt, aInd, NangL);
+			KARG(aArgs, kernelAtt, aInd, NSinosL);
+			KARG(aArgs, kernelAtt, aInd, d_attLORS);
+			const size_t gAtt = ((nCoarse + localS - 1) / localS) * localS;
+#if defined(CUDA) || defined(HIP)
+			status = cuLaunchKernel(kernelAtt, (unsigned int)(gAtt / localS), 1, 1, (unsigned int)localS, 1, 1, 0, CLCommandQueue[0], aArgs.data(), NULL);
+#else
+			status = CLCommandQueue[0].enqueueNDRangeKernel(kernelAtt, cl::NDRange(), cl::NDRange(gAtt), cl::NDRange(localS), NULL);
+#endif
+			CHECK(status, "Failed to launch the SSS attenuation kernel\n", -1);
+			FINISH_QUEUE(status, "SSS attenuation kernel execution failed\n", -1);
+			// An all-zero d_attLOR means every LOR missed the FOV, which would also make the tail mask cover the whole sinogram.
+			if (attPass == 0 && inputScalars.verbose >= 3) {
+				std::vector<float> chk(nCoarse);
+#if defined(CUDA) || defined(HIP)
+				status = cuMemcpyDtoH(chk.data(), d_attLORS, sizeof(float) * nCoarse);
+#else
+				status = CLCommandQueue[0].enqueueReadBuffer(d_attLORS, CL_TRUE, 0, sizeof(float) * nCoarse, chk.data());
+#endif
+				CHECK(status, "SSS: reading the coarse attenuation for the diagnostic failed\n", -1);
+				float cMin = chk[0], cMax = chk[0];
+				size_t nnz = 0;
+				for (size_t ii = 0; ii < nCoarse; ii++) {
+					cMin = std::min(cMin, chk[ii]); cMax = std::max(cMax, chk[ii]);
+					if (chk[ii] != 0.f) 
+						nnz++;
+				}
+				mexPrintBase("SSS: attLOR min/max = %g / %g\n", (double)cMin, (double)cMax);
+				mexPrintBase("SSS: attLOR nonzero %zu / %zu\n", nnz, nCoarse);
+				mexEval();
+			}
+		}
+
+		// ---- Maximum LOR attenuation: tail threshold and upper end of the near-field attenuation grid ----
+		// Small read of the coarse attenuation (the full-size arrays stay on the device). d_attLORS is final here: SSSAttLOR ran above.
+#if defined(CUDA) || defined(HIP)
+		status = cuMemcpyDtoH(attCoarseHost.data(), d_attLORS, sizeof(float) * nCoarse);
+#else
+		status = CLCommandQueue[0].enqueueReadBuffer(d_attLORS, CL_TRUE, 0, sizeof(float) * nCoarse, attCoarseHost.data());
+#endif
+		CHECK(status, "SSS: reading the coarse attenuation failed\n", -1);
+		float& attMaxPass = (attPass == 0) ? attMax : attMaxMask;
+		for (size_t ii = 0; ii < nCoarse; ii++)
+			if (attCoarseHost[ii] > attMaxPass)
+				attMaxPass = attCoarseHost[ii];
+		}
+		if (!std::isfinite(attMax) || !(attMax > 0.f)) {
+			mexPrintBase("SSS: the maximum LOR attenuation of the attenuation image is %g: the image is empty or not finite, ", (double)attMax);
+			mexPrint("or no sampled LOR crosses the field of view");
+			return -1;
+		}
+		if (maskAtten && (!std::isfinite(attMaxMask) || !(attMaxMask > 0.f))) {
+			mexPrintBase("SSS: the maximum LOR attenuation of the mask attenuation image is %g, ", (double)attMaxMask);
+			mexPrint("so every LOR would be a tail LOR. Use the attenuation image for the tail mask instead");
+			return -1;
+		}
+		float attThr = 1e-3f * attMax;
+		if (maskAtten) {
+			// The tail mask comes from the mask attenuation image. attMax (physics) is kept for the near-field grid of the double scatter
+			attThr = 1e-3f * attMaxMask;
+			if (inputScalars.verbose >= 2) {
+				mexPrintBase("SSS: tail mask from the separate mask attenuation image, max LOR attenuation %g (physics %g)\n", (double)attMaxMask, (double)attMax);
+				mexEval();
+			}
+		}
+		int32_t tailMarginL = tailMargin;
+
+		// ---- Double scatter, global part (once, before the chunk loop) ----
+		std::vector<float> lamAll;                  // activity at every scatter point (near field)
+		std::vector<uint32_t> pairListHost;         // loop B list: valid pair indices sorted by the chunk of the second point
+		std::vector<uint64_t> listOffChunk(nChunks + 1, 0ULL);   // CSR offsets of that list per chunk
+		if (useDSS) {
+			// The near-field tables cover the attenuation range of the object with 5 % and an absolute margin
+			nearAmaxL = 1.05f * attMax + 1e-3f;
+			// The x = mu(S) Rs axis of T11 covers the largest scatter point mu with 5 % margin (the kernel clamps beyond it)
+			float spMuMax = 0.f;
+			for (size_t ii = 0; ii < sssN; ii++)
+				spMuMax = std::max(spMuMax, spMu[ii]);
+			nearXmaxL = 1.05f * spMuMax * RsL + 1e-6f;
+			if (inputScalars.verbose >= 2) {
+				mexPrintBase("DSS: near-field attenuation grid [0, %g], mu*Rs grid [0, %g]\n", (double)nearAmaxL, (double)nearXmaxL);
+				mexPrintBase("DSS: near-field tables %zu + %zu entries\n", sssNearN11, sssNearN12);
+				mexEval();
+			}
+
+			// -- Near-field tables T11 / T12 --
+			{
+				std::vector<void*> nArgs;
+				unsigned int nInd = 0;
+				KARG(nArgs, kernelNear, nInd, E_LLDL);
+				KARG(nArgs, kernelNear, nInd, E_UHDL);
+				KARG(nArgs, kernelNear, nInd, Delta_EL);
+				KARG(nArgs, kernelNear, nInd, sigmaKN511L);
+				KARG(nArgs, kernelNear, nInd, nearAmaxL);
+				KARG(nArgs, kernelNear, nInd, nearXmaxL);
+				KARG(nArgs, kernelNear, nInd, d_nearTab);
+				const size_t gNear = ((sssNearN11 + sssNearN12 + localS - 1) / localS) * localS;
+#if defined(CUDA) || defined(HIP)
+				status = cuLaunchKernel(kernelNear, (unsigned int)(gNear / localS), 1, 1, (unsigned int)localS, 1, 1, 0, CLCommandQueue[0], nArgs.data(), NULL);
+#else
+				status = CLCommandQueue[0].enqueueNDRangeKernel(kernelNear, cl::NDRange(), cl::NDRange(gNear), cl::NDRange(localS), NULL);
+#endif
+				CHECK(status, "Failed to launch the DSS near-field table kernel\n", -1);
+				FINISH_QUEUE(status, "DSS near-field table kernel execution failed\n", -1);
+			}
+
+			// -- Activity at every scatter point: the emission image value of the voxel that contains it (0 outside the image) --
+			lamAll.assign(sssN, 0.f);
+			for (size_t ii = 0; ii < sssN; ii++) {
+				const double fx = std::floor(((double)spDet[3 * ii] - (double)bx) / (double)ddx);
+				const double fy = std::floor(((double)spDet[3 * ii + 1] - (double)by) / (double)ddy);
+				const double fz = std::floor(((double)spDet[3 * ii + 2] - (double)bz) / (double)ddz);
+				if (fx >= 0.0 && fx < (double)Nx && fy >= 0.0 && fy < (double)Ny && fz >= 0.0 && fz < (double)Nz)
+					lamAll[ii] = emis[(size_t)fx + (size_t)Nx * ((size_t)fy + (size_t)Ny * (size_t)fz)];
+			}
+
+			// -- Global scatter point arrays --
+			WRITE_BUFFER(d_spDetG, sizeof(float) * 3 * sssN, spDet);
+			CHECK(status, "DSS: global scatter point upload failed\n", -1);
+			WRITE_BUFFER(d_spMuG, sizeof(float) * sssN, spMu);
+			CHECK(status, "DSS: global scatter mu upload failed\n", -1);
+
+			// -- Global attenuation table d_attG, one work item per (point, detector). Launched in batches of about 2^25 work items (the size
+			//    of one chunk's ray-sum launch) so that a single launch stays short on a display GPU --
+			{
+				const size_t attBatch = std::max<size_t>(1ULL, (1ULL << 25) / nDet);
+				for (size_t p0 = 0; p0 < sssN; p0 += attBatch) {
+					const size_t nb = std::min(attBatch, sssN - p0);
+					uint32_t spOffL = (uint32_t)p0, nbL = (uint32_t)nb;
+					std::vector<void*> gArgs;
+					unsigned int gInd = 0;
+					KARG(gArgs, kernelAttG, gInd, d_attenS);
+					KARG(gArgs, kernelAttG, gInd, d_spDetG);
+					KARG(gArgs, kernelAttG, gInd, d_TS);
+					KARG(gArgs, kernelAttG, gInd, d_ZcS);
+					KARG(gArgs, kernelAttG, gInd, bx);
+					KARG(gArgs, kernelAttG, gInd, by);
+					KARG(gArgs, kernelAttG, gInd, bz);
+					KARG(gArgs, kernelAttG, gInd, ddx);
+					KARG(gArgs, kernelAttG, gInd, ddy);
+					KARG(gArgs, kernelAttG, gInd, ddz);
+					KARG(gArgs, kernelAttG, gInd, bmx);
+					KARG(gArgs, kernelAttG, gInd, bmy);
+					KARG(gArgs, kernelAttG, gInd, bmz);
+					KARG(gArgs, kernelAttG, gInd, Nx);
+					KARG(gArgs, kernelAttG, gInd, Ny);
+					KARG(gArgs, kernelAttG, gInd, Nz);
+					KARG(gArgs, kernelAttG, gInd, spOffL);
+					KARG(gArgs, kernelAttG, gInd, nbL);
+					KARG(gArgs, kernelAttG, gInd, nDetL);
+					KARG(gArgs, kernelAttG, gInd, nZL);
+					KARG(gArgs, kernelAttG, gInd, d_attG);
+					const size_t gAttG = ((nb * nDet + localS - 1) / localS) * localS;
+#if defined(CUDA) || defined(HIP)
+					status = cuLaunchKernel(kernelAttG, (unsigned int)(gAttG / localS), 1, 1, (unsigned int)localS, 1, 1, 0, CLCommandQueue[0], gArgs.data(), NULL);
+#else
+					status = CLCommandQueue[0].enqueueNDRangeKernel(kernelAttG, cl::NDRange(), cl::NDRange(gAttG), cl::NDRange(localS), NULL);
+#endif
+					CHECK(status, "Failed to launch the DSS global attenuation kernel\n", -1);
+					FINISH_QUEUE(status, "DSS global attenuation kernel execution failed\n", -1);
+				}
+			}
+
+			// -- Global pair tables, one work item per pair index in [0, N * M) --
+			{
+				KERNELHANDLE_t kernelPairUse = useTOF ? kernelPairT : kernelPair;
+				std::vector<void*> pArgs;
+				unsigned int pInd = 0;
+				KARG(pArgs, kernelPairUse, pInd, d_attenS);
+				KARG(pArgs, kernelPairUse, pInd, d_emisS);
+				KARG(pArgs, kernelPairUse, pInd, d_spDetG);
+				KARG(pArgs, kernelPairUse, pInd, bx);
+				KARG(pArgs, kernelPairUse, pInd, by);
+				KARG(pArgs, kernelPairUse, pInd, bz);
+				KARG(pArgs, kernelPairUse, pInd, ddx);
+				KARG(pArgs, kernelPairUse, pInd, ddy);
+				KARG(pArgs, kernelPairUse, pInd, ddz);
+				KARG(pArgs, kernelPairUse, pInd, bmx);
+				KARG(pArgs, kernelPairUse, pInd, bmy);
+				KARG(pArgs, kernelPairUse, pInd, bmz);
+				KARG(pArgs, kernelPairUse, pInd, Nx);
+				KARG(pArgs, kernelPairUse, pInd, Ny);
+				KARG(pArgs, kernelPairUse, pInd, Nz);
+				KARG(pArgs, kernelPairUse, pInd, nScatterL);
+				KARG(pArgs, kernelPairUse, pInd, multL);
+				KARG(pArgs, kernelPairUse, pInd, strideL);
+				if (useTOF) {
+					KARG(pArgs, kernelPairUse, pInd, nUbinsPL);
+					KARG(pArgs, kernelPairUse, pInd, uStepL);
+					KARG(pArgs, kernelPairUse, pInd, tofBinWL);
+					KARG(pArgs, kernelPairUse, pInd, sigmaTOFL);
+				}
+				KARG(pArgs, kernelPairUse, pInd, d_pairAtt);
+				if (useTOF) {
+					KARG(pArgs, kernelPairUse, pInd, d_pairEmisTOF);
+				}
+				else {
+					KARG(pArgs, kernelPairUse, pInd, d_pairEmis);
+				}
+				const size_t nPairIdx = sssN * sssM;
+				const size_t gPair = ((nPairIdx + localS - 1) / localS) * localS;
+#if defined(CUDA) || defined(HIP)
+				status = cuLaunchKernel(kernelPairUse, (unsigned int)(gPair / localS), 1, 1, (unsigned int)localS, 1, 1, 0, CLCommandQueue[0], pArgs.data(), NULL);
+#else
+				status = CLCommandQueue[0].enqueueNDRangeKernel(kernelPairUse, cl::NDRange(), cl::NDRange(gPair), cl::NDRange(localS), NULL);
+#endif
+				CHECK(status, "Failed to launch the DSS pair ray-sum kernel\n", -1);
+				FINISH_QUEUE(status, "DSS pair ray-sum kernel execution failed\n", -1);
+			}
+
+			// -- Loop B list (CSR): every valid pair index, sorted by the chunk that holds the SECOND point j = i + k * strideG --
+			{
+				std::vector<uint64_t> cntChunk(nChunks, 0ULL);
+				for (size_t ii = 0; ii < sssN; ii++)
+					for (size_t kk = 1; kk <= sssM; kk++) {
+						const size_t jj = ii + kk * strideG;
+						if (jj >= sssN)
+							break;
+						cntChunk[jj / chunk]++;
+					}
+				for (size_t cc = 0; cc < nChunks; cc++)
+					listOffChunk[cc + 1] = listOffChunk[cc] + cntChunk[cc];
+				if (listOffChunk[nChunks] != (uint64_t)nPairsTot) {
+					mexPrint("DSS: internal error, the pair list size does not match the number of valid pairs\n");
+					return -1;
+				}
+				pairListHost.resize(nPairsTot > 0 ? nPairsTot : 1ULL);
+				std::vector<uint64_t> fillPos(listOffChunk.begin(), listOffChunk.end() - 1);
+				for (size_t ii = 0; ii < sssN; ii++)
+					for (size_t kk = 1; kk <= sssM; kk++) {
+						const size_t jj = ii + kk * strideG;
+						if (jj >= sssN)
+							break;
+						pairListHost[fillPos[jj / chunk]++] = (uint32_t)((uint64_t)ii * (uint64_t)sssM + (uint64_t)(kk - 1));
+					}
+				WRITE_BUFFER(d_pairListB, sizeof(uint32_t) * pairListHost.size(), pairListHost.data());
+				CHECK(status, "DSS: pair list upload failed\n", -1);
+			}
+		}
+
+		// ---- Chunked loop: ray-sum tables, then combine ----
+		for (size_t c = 0; c < nChunks; c++) {
+			const size_t spOff = c * chunk;
+			const size_t nThis = ((spOff + chunk) <= (size_t)nScatter) ? chunk : ((size_t)nScatter - spOff);
+			nSPchunkL = (uint32_t)nThis;
+			WRITE_BUFFER(d_spDetS, sizeof(float) * 3 * nThis, spDet + spOff * 3);
+			CHECK(status, "SSS: scatter point upload failed\n", -1);
+			WRITE_BUFFER(d_spMuS, sizeof(float) * nThis, spMu + spOff);
+			CHECK(status, "SSS: scatter mu upload failed\n", -1);
+			if (useDSS) {
+				// activity at this chunk's scatter points for the near field (lamAll lives until the end of the function)
+				WRITE_BUFFER(d_spLamS, sizeof(float) * nThis, lamAll.data() + spOff);
+				CHECK(status, "SSS: scatter point activity upload failed\n", -1);
+			}
+
+			// Stage 1: ray-sum lookup tables for this chunk
+			std::vector<void*> rArgs;
+			unsigned int rInd = 0;
+			KERNELHANDLE_t kernelRayUse = useTOF ? kernelRayT : kernelRay;
+			KARG(rArgs, kernelRayUse, rInd, d_attenS);
+			KARG(rArgs, kernelRayUse, rInd, d_emisS);
+			KARG(rArgs, kernelRayUse, rInd, d_spDetS);
+			KARG(rArgs, kernelRayUse, rInd, d_TS);
+			KARG(rArgs, kernelRayUse, rInd, d_ZcS);
+			KARG(rArgs, kernelRayUse, rInd, bx);
+			KARG(rArgs, kernelRayUse, rInd, by);
+			KARG(rArgs, kernelRayUse, rInd, bz);
+			KARG(rArgs, kernelRayUse, rInd, ddx);
+			KARG(rArgs, kernelRayUse, rInd, ddy);
+			KARG(rArgs, kernelRayUse, rInd, ddz);
+			KARG(rArgs, kernelRayUse, rInd, bmx);
+			KARG(rArgs, kernelRayUse, rInd, bmy);
+			KARG(rArgs, kernelRayUse, rInd, bmz);
+			KARG(rArgs, kernelRayUse, rInd, Nx);
+			KARG(rArgs, kernelRayUse, rInd, Ny);
+			KARG(rArgs, kernelRayUse, rInd, Nz);
+			KARG(rArgs, kernelRayUse, rInd, nSPchunkL);
+			KARG(rArgs, kernelRayUse, rInd, nDetL);
+			KARG(rArgs, kernelRayUse, rInd, nZL);
+			if (useTOF) {
+				KARG(rArgs, kernelRayUse, rInd, nUbinsL);
+				KARG(rArgs, kernelRayUse, rInd, uStepL);
+				KARG(rArgs, kernelRayUse, rInd, tofBinWL);
+				KARG(rArgs, kernelRayUse, rInd, sigmaTOFL);
+			}
+			KARG(rArgs, kernelRayUse, rInd, d_attTab);
+			KARG(rArgs, kernelRayUse, rInd, d_emisTab);
+			const size_t nRay = nThis * nDet;
+			const size_t gRay = ((nRay + localS - 1) / localS) * localS;
+#if defined(CUDA) || defined(HIP)
+			status = cuLaunchKernel(kernelRayUse, (unsigned int)(gRay / localS), 1, 1, (unsigned int)localS, 1, 1, 0, CLCommandQueue[0], rArgs.data(), NULL);
+#else
+			status = CLCommandQueue[0].enqueueNDRangeKernel(kernelRayUse, cl::NDRange(), cl::NDRange(gRay), cl::NDRange(localS), NULL);
+#endif
+			CHECK(status, "Failed to launch the SSS ray-sum kernel\n", -1);
+			FINISH_QUEUE(status, "SSS ray-sum kernel execution failed\n", -1);
+
+			// Stage 2: combine (table lookups only). Pass 0 (always): the single scatter (useNear = 0) on the FULL row set (identity map),
+			// accumulated into d_scatterS, exactly the SSS-only path. Pass 1 (thinned DSS only): the analytic near field of the double scatter
+			// (useNear = 2, without the single scatter) on the THINNED row set, accumulated into d_dssS together with the sampled pairs of stage 3.
+			// With DSS on the full row set (dssFull) there is only pass 0, with useNear = 1 (single scatter + near field, one pass over the rows).
+			const int nCombPass = useThin ? 2 : 1;
+			for (int cp = 0; cp < nCombPass; cp++) {
+				uint32_t useNearPass = (cp == 0) ? (dssFull ? 1u : 0u) : 2u;
+				uint32_t nAngRPass = (cp == 0) ? NangL : nAngRL;
+				uint32_t nPlaneRPass = (cp == 0) ? NSinosL : nPlaneRL;
+				DEVBUFF_t& angPass = (cp == 0) ? d_angRF : d_angRT;
+				DEVBUFF_t& planePass = (cp == 0) ? d_planeRF : d_planeRT;
+				DEVBUFF_t& outPass = (cp == 0) ? d_scatterS : d_dssS;
+				const size_t nRowsPass = (cp == 0) ? nCoarse : nRowsThin;
+				std::vector<void*> cArgs;
+				unsigned int cInd = 0;
+				KERNELHANDLE_t kernelCombUse = useTOF ? kernelCombT : kernelComb;
+				KARG(cArgs, kernelCombUse, cInd, d_spDetS);
+				KARG(cArgs, kernelCombUse, cInd, d_spMuS);
+				KARG(cArgs, kernelCombUse, cInd, d_spLamS);
+				KARG(cArgs, kernelCombUse, cInd, d_attTab);
+				KARG(cArgs, kernelCombUse, cInd, d_emisTab);
+				KARG(cArgs, kernelCombUse, cInd, d_nearTab);
+				KARG(cArgs, kernelCombUse, cInd, d_TS);
+				KARG(cArgs, kernelCombUse, cInd, d_ZcS);
+				KARG(cArgs, kernelCombUse, cInd, d_idxTAS);
+				KARG(cArgs, kernelCombUse, cInd, d_idxTBS);
+				KARG(cArgs, kernelCombUse, cInd, d_idxZAS);
+				KARG(cArgs, kernelCombUse, cInd, d_idxZBS);
+				KARG(cArgs, kernelCombUse, cInd, d_zPStart);
+				KARG(cArgs, kernelCombUse, cInd, d_zPCount);
+				if (useTOF)
+					KARG(cArgs, kernelCombUse, cInd, d_TOFCenterS);
+				KARG(cArgs, kernelCombUse, cInd, nRadialL);
+				KARG(cArgs, kernelCombUse, cInd, NangL);
+				KARG(cArgs, kernelCombUse, cInd, NSinosL);
+				KARG(cArgs, kernelCombUse, cInd, nZL);
+				KARG(cArgs, kernelCombUse, cInd, nDetL);
+				KARG(cArgs, kernelCombUse, cInd, nAngRPass);
+				KARG(cArgs, kernelCombUse, cInd, nPlaneRPass);
+				KARG(cArgs, kernelCombUse, cInd, angPass);
+				KARG(cArgs, kernelCombUse, cInd, planePass);
+				KARG(cArgs, kernelCombUse, cInd, nSPchunkL);
+				if (useTOF) {
+					KARG(cArgs, kernelCombUse, cInd, nTOFL);
+					KARG(cArgs, kernelCombUse, cInd, nUbinsL);
+					KARG(cArgs, kernelCombUse, cInd, uStepL);
+				}
+				KARG(cArgs, kernelCombUse, cInd, E_LLDL);
+				KARG(cArgs, kernelCombUse, cInd, E_UHDL);
+				KARG(cArgs, kernelCombUse, cInd, Delta_EL);
+				KARG(cArgs, kernelCombUse, cInd, detDimL);
+				KARG(cArgs, kernelCombUse, cInd, spVolumeL);
+				KARG(cArgs, kernelCombUse, cInd, sigmaKN511L);
+				KARG(cArgs, kernelCombUse, cInd, useNearPass);
+				KARG(cArgs, kernelCombUse, cInd, RsL);
+				KARG(cArgs, kernelCombUse, cInd, nearAmaxL);
+				KARG(cArgs, kernelCombUse, cInd, nearXmaxL);
+				if (useTOF) {
+					KARG(cArgs, kernelCombUse, cInd, tofBinWL);
+					KARG(cArgs, kernelCombUse, cInd, sigmaTOFL);
+				}
+				KARG(cArgs, kernelCombUse, cInd, outPass);
+				const size_t gComb = ((nRowsPass + localS - 1) / localS) * localS;
+				const auto tPass0 = std::chrono::steady_clock::now();
+#if defined(CUDA) || defined(HIP)
+				status = cuLaunchKernel(kernelCombUse, (unsigned int)(gComb / localS), 1, 1, (unsigned int)localS, 1, 1, 0, CLCommandQueue[0], cArgs.data(), NULL);
+#else
+				status = CLCommandQueue[0].enqueueNDRangeKernel(kernelCombUse, cl::NDRange(), cl::NDRange(gComb), cl::NDRange(localS), NULL);
+#endif
+				CHECK(status, "Failed to launch the SSS combine kernel\n", -1);
+				FINISH_QUEUE(status, "SSS combine kernel execution failed\n", -1);
+				((cp == 0) ? tSSSsingle : tSSSnear) += std::chrono::duration<double>(std::chrono::steady_clock::now() - tPass0).count();
+			}
+
+			// ---- Optional double scatter (Watson et al. 2020) ----
+			// Stage 3: the sampled double scatter terms of this chunk c = [c0, c1), on the THINNED row set. The pair set and its ray sums are
+			// GLOBAL (computed once before the chunk loop), so only the combine runs here, and it accumulates into d_dssS together with the
+			// near field of stage 2 (SSSExpandDSS adds d_dssS to the single scatter after the chunk loop). Loop A (pairs whose first point is in
+			// the chunk) adds R11 and R12, loop B (the CSR list of pairs whose second point is in the chunk) adds R22. With dssFull the row set is
+			// the identity map (d_angRF/d_planeRF) and the output is d_scatterS itself.
+			if (useDSS) {
+				DEVBUFF_t& angDss = useThin ? d_angRT : d_angRF;
+				DEVBUFF_t& planeDss = useThin ? d_planeRT : d_planeRF;
+				DEVBUFF_t& outDss = useThin ? d_dssS : d_scatterS;
+				uint32_t c0L = (uint32_t)spOff;
+				uint32_t c1L = (uint32_t)(spOff + nThis);
+				uint64_t listOffL = listOffChunk[c];
+				uint64_t listCntL = listOffChunk[c + 1] - listOffChunk[c];
+				KERNELHANDLE_t kernelCombDUse = useTOF ? kernelCombDT : kernelCombD;
+				std::vector<void*> dArgs;
+				unsigned int dInd = 0;
+				KARG(dArgs, kernelCombDUse, dInd, d_spDetG);
+				KARG(dArgs, kernelCombDUse, dInd, d_spMuG);
+				KARG(dArgs, kernelCombDUse, dInd, d_attG);
+				KARG(dArgs, kernelCombDUse, dInd, d_attTab);
+				KARG(dArgs, kernelCombDUse, dInd, d_emisTab);
+				KARG(dArgs, kernelCombDUse, dInd, d_pairAtt);
+				if (useTOF) {
+					KARG(dArgs, kernelCombDUse, dInd, d_pairEmisTOF);
+				} else {
+					KARG(dArgs, kernelCombDUse, dInd, d_pairEmis);
+				}
+				KARG(dArgs, kernelCombDUse, dInd, d_pairListB);
+				KARG(dArgs, kernelCombDUse, dInd, d_TS);
+				KARG(dArgs, kernelCombDUse, dInd, d_ZcS);
+				KARG(dArgs, kernelCombDUse, dInd, d_idxTAS);
+				KARG(dArgs, kernelCombDUse, dInd, d_idxTBS);
+				KARG(dArgs, kernelCombDUse, dInd, d_idxZAS);
+				KARG(dArgs, kernelCombDUse, dInd, d_idxZBS);
+				KARG(dArgs, kernelCombDUse, dInd, d_zPStart);
+				KARG(dArgs, kernelCombDUse, dInd, d_zPCount);
+				if (useTOF)
+					KARG(dArgs, kernelCombDUse, dInd, d_TOFCenterS);
+				KARG(dArgs, kernelCombDUse, dInd, nRadialL);
+				KARG(dArgs, kernelCombDUse, dInd, NangL);
+				KARG(dArgs, kernelCombDUse, dInd, NSinosL);
+				KARG(dArgs, kernelCombDUse, dInd, nZL);
+				KARG(dArgs, kernelCombDUse, dInd, nDetL);
+				KARG(dArgs, kernelCombDUse, dInd, nAngRL);
+				KARG(dArgs, kernelCombDUse, dInd, nPlaneRL);
+				KARG(dArgs, kernelCombDUse, dInd, angDss);
+				KARG(dArgs, kernelCombDUse, dInd, planeDss);
+				KARG(dArgs, kernelCombDUse, dInd, nScatterL);
+				KARG(dArgs, kernelCombDUse, dInd, multL);
+				KARG(dArgs, kernelCombDUse, dInd, strideL);
+				KARG(dArgs, kernelCombDUse, dInd, c0L);
+				KARG(dArgs, kernelCombDUse, dInd, c1L);
+				KARG(dArgs, kernelCombDUse, dInd, listOffL);
+				KARG(dArgs, kernelCombDUse, dInd, listCntL);
+				if (useTOF) {
+					KARG(dArgs, kernelCombDUse, dInd, nTOFL);
+					KARG(dArgs, kernelCombDUse, dInd, nUbinsL);
+					KARG(dArgs, kernelCombDUse, dInd, nUbinsPL);
+					KARG(dArgs, kernelCombDUse, dInd, uStepL);
+				}
+				KARG(dArgs, kernelCombDUse, dInd, E_LLDL);
+				KARG(dArgs, kernelCombDUse, dInd, E_UHDL);
+				KARG(dArgs, kernelCombDUse, dInd, Delta_EL);
+				KARG(dArgs, kernelCombDUse, dInd, detDimL);
+				KARG(dArgs, kernelCombDUse, dInd, pairVolumeL);
+				KARG(dArgs, kernelCombDUse, dInd, sigmaKN511L);
+				KARG(dArgs, kernelCombDUse, dInd, RsL);
+				KARG(dArgs, kernelCombDUse, dInd, outDss);
+				const size_t gCombD = ((nRowsThin + localS - 1) / localS) * localS;
+				const auto tDbl0 = std::chrono::steady_clock::now();
+#if defined(CUDA) || defined(HIP)
+				status = cuLaunchKernel(kernelCombDUse, (unsigned int)(gCombD / localS), 1, 1, (unsigned int)localS, 1, 1, 0, CLCommandQueue[0], dArgs.data(), NULL);
+#else
+				status = CLCommandQueue[0].enqueueNDRangeKernel(kernelCombDUse, cl::NDRange(), cl::NDRange(gCombD), cl::NDRange(localS), NULL);
+#endif
+				CHECK(status, "Failed to launch the DSS combine kernel\n", -1);
+				FINISH_QUEUE(status, "DSS combine kernel execution failed\n", -1);
+				tSSSdouble += std::chrono::duration<double>(std::chrono::steady_clock::now() - tDbl0).count();
+			}
+			if (inputScalars.verbose >= 3) {
+				mexPrintBase("SSS: chunk %zu/%zu done\n", c + 1, nChunks);
+				mexEval();
+			}
+		}
+
+		// ---- Release the device tables that nothing below reads (peak memory of the tail fit) ----
+		// The chunk loop is the last user of the images, the detector tables, the ray-sum tables, the global and pair tables of the double scatter
+		// and the row maps of the single scatter. What the stages below still read stays: SSSExpandDSS reads d_dssS, the expansion maps,
+		// d_planeRT and d_zPCount, and writes d_scatterS; SSSInterpolate reads d_scatterS and d_attLORS.
+		SSS_REL(d_attenS); SSS_REL(d_attMaskS); SSS_REL(d_emisS); SSS_REL(d_TS); SSS_REL(d_ZcS); SSS_REL(d_TOFCenterS);
+		SSS_REL(d_idxTAS); SSS_REL(d_idxTBS); SSS_REL(d_idxZAS); SSS_REL(d_idxZBS); SSS_REL(d_zPStart);
+		SSS_REL(d_spDetS); SSS_REL(d_spMuS); SSS_REL(d_attTab); SSS_REL(d_emisTab); SSS_REL(d_spLamS); SSS_REL(d_nearTab);
+		SSS_REL(d_spDetG); SSS_REL(d_spMuG); SSS_REL(d_attG); SSS_REL(d_pairAtt); SSS_REL(d_pairEmis); SSS_REL(d_pairEmisTOF); SSS_REL(d_pairListB);
+		SSS_REL(d_angRF); SSS_REL(d_planeRF); SSS_REL(d_angRT);
+
+		// ---- SSSExpandDSS: add the thinned double scatter (near field + sampled pairs) to the single scatter, bilinear in (angle, plane) ----
+		// Before SSSInterpolate (the radial interpolation) and before anything else reads d_scatterS. Not needed with dssFull, where the double
+		// scatter was accumulated into d_scatterS directly.
+		if (useThin) {
+			std::vector<void*> eArgs;
+			unsigned int eInd = 0;
+			KARG(eArgs, kernelExp, eInd, d_dssS);
+			KARG(eArgs, kernelExp, eInd, d_ia0S);
+			KARG(eArgs, kernelExp, eInd, d_ia1S);
+			KARG(eArgs, kernelExp, eInd, d_wAS);
+			KARG(eArgs, kernelExp, eInd, d_ip0S);
+			KARG(eArgs, kernelExp, eInd, d_ip1S);
+			KARG(eArgs, kernelExp, eInd, d_wPS);
+			KARG(eArgs, kernelExp, eInd, d_planeRT);
+			KARG(eArgs, kernelExp, eInd, d_zPCount);
+			KARG(eArgs, kernelExp, eInd, nRadialL);
+			KARG(eArgs, kernelExp, eInd, NangL);
+			KARG(eArgs, kernelExp, eInd, NSinosL);
+			KARG(eArgs, kernelExp, eInd, nAngRL);
+			KARG(eArgs, kernelExp, eInd, nPlaneRL);
+			KARG(eArgs, kernelExp, eInd, nTOFoutL);
+			KARG(eArgs, kernelExp, eInd, d_scatterS);
+			const size_t gExp = ((nCoarse + localS - 1) / localS) * localS;
+			const auto tExp0 = std::chrono::steady_clock::now();
+#if defined(CUDA) || defined(HIP)
+			status = cuLaunchKernel(kernelExp, (unsigned int)(gExp / localS), 1, 1, (unsigned int)localS, 1, 1, 0, CLCommandQueue[0], eArgs.data(), NULL);
+#else
+			status = CLCommandQueue[0].enqueueNDRangeKernel(kernelExp, cl::NDRange(), cl::NDRange(gExp), cl::NDRange(localS), NULL);
+#endif
+			CHECK(status, "Failed to launch the DSS expansion kernel\n", -1);
+			FINISH_QUEUE(status, "DSS expansion kernel execution failed\n", -1);
+			tSSSexpand += std::chrono::duration<double>(std::chrono::steady_clock::now() - tExp0).count();
+		}
+		SSS_REL(d_dssS); SSS_REL(d_ia0S); SSS_REL(d_ia1S); SSS_REL(d_wAS); SSS_REL(d_ip0S); SSS_REL(d_ip1S); SSS_REL(d_wPS);
+		SSS_REL(d_planeRT); SSS_REL(d_zPCount);
+		if (inputScalars.verbose >= 2) {
+			if (dssFull)
+				mexPrintBase("SSS timing: single scatter + DSS near field combine %.3f s (one pass), DSS sampled pairs %.3f s\n", tSSSsingle, tSSSdouble);
+			else
+				mexPrintBase("SSS timing: single scatter combine %.3f s, DSS near field %.3f s, DSS sampled pairs %.3f s\n", tSSSsingle, tSSSnear, tSSSdouble);
+			mexPrintBase("SSS timing: DSS expansion %.3f s\n", tSSSexpand);
+			mexEval();
+		}
+
+		// ---- SSSInterpolate: expand to the full sinogram and build the tail mask (writes the AF-owned buffers) ----
+		std::vector<void*> siArgs;
+		unsigned int siInd = 0;
+		KERNELHANDLE_t kernelIntUse = useTOF ? kernelIntT : kernelInt;
+		KARG(siArgs, kernelIntUse, siInd, d_scatterS);
+		KARG(siArgs, kernelIntUse, siInd, d_attLORS);
+		KARG(siArgs, kernelIntUse, siInd, nRadialL);
+		KARG(siArgs, kernelIntUse, siInd, NdistL);
+		KARG(siArgs, kernelIntUse, siInd, NangL);
+		KARG(siArgs, kernelIntUse, siInd, NSinosL);
+		KARG(siArgs, kernelIntUse, siInd, coarseL);
+		KARG(siArgs, kernelIntUse, siInd, attThr);
+		KARG(siArgs, kernelIntUse, siInd, tailMarginL);
+		if (useTOF)
+			KARG(siArgs, kernelIntUse, siInd, nTOFL);
+		KARG(siArgs, kernelIntUse, siInd, d_fullS);
+		KARG(siArgs, kernelIntUse, siInd, d_maskS);
+		const size_t globalInt = ((nFull + localS - 1) / localS) * localS;
+#if defined(CUDA) || defined(HIP)
+		status = cuLaunchKernel(kernelIntUse, (unsigned int)(globalInt / localS), 1, 1, (unsigned int)localS, 1, 1, 0, CLCommandQueue[0], siArgs.data(), NULL);
+#else
+		status = CLCommandQueue[0].enqueueNDRangeKernel(kernelIntUse, cl::NDRange(), cl::NDRange(globalInt), cl::NDRange(localS), NULL);
+#endif
+		CHECK(status, "Failed to launch the SSS interpolation kernel\n", -1);
+		FINISH_QUEUE(status, "SSS interpolation kernel execution failed\n", -1);
+		// The coarse estimate and the coarse attenuation are expanded into the full-size arrays: nothing of the simulation is needed any more
+		SSS_REL(d_scatterS); SSS_REL(d_attLORS);
+#if !(defined(CUDA) || defined(HIP))
+		// OpenCL: the kernel objects may keep their buffer arguments alive so drop them as well (the program is no longer used)
+		kernelRay = KERNELHANDLE_t(); kernelAtt = KERNELHANDLE_t(); kernelComb = KERNELHANDLE_t(); kernelInt = KERNELHANDLE_t();
+		kernelPair = KERNELHANDLE_t(); kernelCombD = KERNELHANDLE_t(); kernelRayT = KERNELHANDLE_t(); kernelCombT = KERNELHANDLE_t();
+		kernelIntT = KERNELHANDLE_t(); kernelPairT = KERNELHANDLE_t(); kernelCombDT = KERNELHANDLE_t(); kernelAttG = KERNELHANDLE_t();
+		kernelNear = KERNELHANDLE_t(); kernelExp = KERNELHANDLE_t(); kernelIntUse = KERNELHANDLE_t();
+#endif
+
+		// The interpolation kernel is done writing the AF-owned buffers: hand them back to ArrayFire before touching them with any AF op
+		afFull.unlock();
+		afMask.unlock();
+		sssAfLock.locked = false;
+		af::sync();
+
+		// ---- Tail scaling on the device (replaces scaleScatterEstimate.m's heavy host-side work) ----
+		af::array afPrompts(static_cast<dim_t>(nFull * nTOFout), prompts);
+		af::array afRandoms = randoms ? af::array(static_cast<dim_t>(nFull * nTOFout), randoms)
+		: af::constant(0.f, static_cast<dim_t>(nFull * nTOFout), af_dtype::f32);
+		// The estimate is fitted and returned in measured units: with the detector efficiency e (per LOR, tiled over the TOF bins like the
+		// mask) the fit is done on e .* s, so the returned scatter is lambda * e .* s. scatterRaw below stays the plain afFull.
+		af::array afEff;
+		if (eff) {
+			afEff = af::array(static_cast<dim_t>(nFull), eff);
+			if (nTOFout > 1ULL)
+				afEff = af::tile(afEff, static_cast<dim_t>(nTOFout));
+		}
+		af::array afScaled = scaleSSSTails(eff ? af::array(afFull * afEff) : afFull, afPrompts, afRandoms, afMask, scatterScale, inputScalars.verbose, Ndist, Nang, NSinos, nTOF,
+			Zc, nZ, idxZA, idxZB, zPairStart, zPairCount);
+
+		// ---- Copy the results out ----
+		afScaled.host(scatterScaled);
+		if (scatterRaw)
+			afFull.host(scatterRaw);
+		if (tailMask)
+			afMask.host(tailMask);
+
+		// ---- Device buffers and the module: freed by the scope guard (sssDev) when the function returns, the rest were released above ----
+#undef SSS_ALLOC_DSS
+#undef SSS_REG
+#undef SSS_REL
+		if (inputScalars.verbose >= 2)
+			mexPrint("SSS scatter estimate computed\n");
+		return 0;
+#endif // END METAL
+	}
+
+private:
+	/// <summary>
+	/// Groups the sinogram planes by the axial midpoint of their ring pairs, so that every plane that sees the same axial slab of the object
+	/// shares one tail-scaling factor (a DIRECT plane in the sense of 2D PET). zmid[p] is the mean over the plane's ring pairs q of
+	/// (Zc[idxZA[q]] + Zc[idxZB[q]]) / 2. The planes are sorted by zmid and a new group starts whenever the gap to the previous value exceeds
+	/// 0.25 * the ring pitch (the smallest positive spacing of the sorted Zc values). Span 1 with R uniform rings gives 2R - 1 groups. With
+	/// ring gaps the midpoints of the planes of one group differ by up to gap / 2, which is below the tolerance, so they still merge.
+	/// Returns the number of groups: planeGroup[p] is the group of plane p, numbered in z order.
+	/// </summary>
+	static uint32_t sssGroupPlanes(const float* Zc, const uint32_t nZ, const uint32_t* idxZA, const uint32_t* idxZB,
+		const uint32_t* zPairStart, const uint32_t* zPairCount, const uint32_t NSinos, std::vector<uint32_t>& planeGroup) {
+		std::vector<double> zmid(NSinos, 0.0);
+		for (uint32_t pl = 0u; pl < NSinos; pl++) {
+			double acc = 0.0;
+			for (uint32_t q = 0u; q < zPairCount[pl]; q++)
+				acc += 0.5 * ((double)Zc[idxZA[zPairStart[pl] + q]] + (double)Zc[idxZB[zPairStart[pl] + q]]);
+			if (zPairCount[pl] > 0u)
+				zmid[pl] = acc / (double)zPairCount[pl];
+		}
+		// Ring pitch: the smallest positive spacing between consecutive sorted detector z positions. Spacing below 1 micrometer are float
+		// noise of equal positions, not distinct rings.
+		std::vector<double> zs(nZ);
+		for (uint32_t i = 0u; i < nZ; i++)
+			zs[i] = (double)Zc[i];
+		std::sort(zs.begin(), zs.end());
+		double pitch = 0.0;
+		for (uint32_t i = 1u; i < nZ; i++) {
+			const double dz = zs[i] - zs[i - 1u];
+			if (dz > 1e-3 && (pitch <= 0.0 || dz < pitch))
+				pitch = dz;
+		}
+		const double tol = (pitch > 0.0) ? 0.25 * pitch : 1e-3;
+		std::vector<uint32_t> order(NSinos);
+		std::iota(order.begin(), order.end(), 0u);
+		std::stable_sort(order.begin(), order.end(), [&zmid](const uint32_t i, const uint32_t j) { return zmid[i] < zmid[j]; });
+		planeGroup.assign(NSinos, 0u);
+		uint32_t g = 0u;
+		for (uint32_t k = 0u; k < NSinos; k++) {
+			if (k > 0u && zmid[order[k]] - zmid[order[k - 1u]] > tol)
+				g++;
+			planeGroup[order[k]] = g;
+		}
+		return g + 1u;
+	}
+
+	/// <summary>
+	/// Thinned row set of the double scatter (see the DSS notes above computeSSS): the sinogram angles {0, angStep, 2 angStep, ...} plus the last,
+	/// and, inside every segment, the planes {0, planeStep, ...} plus the segment's last plane (indices local to the segment). A segment is a block
+	/// of consecutive planes whose mean axial midpoint zmid (mean over the plane's ring pairs of (Zc[idxZA] + Zc[idxZB]) / 2) increases by more than
+	/// a quarter of the ring pitch from plane to plane: the plane order restarts (zmid drops, or stays equal for the single plane segments +-k) at
+	/// the start of the next segment. With span 1 (ring pair order ring1 fastest) a block is one ring2 column.
+	/// Outputs: angR/planeR = the sorted sampled angle / (global) plane lists (angR.size() x planeR.size() thinned rows per radial bin).
+	/// For every sinogram angle ang the bracketing angle-list indices ia0[ang] <= ia1[ang] and the weight wA[ang] of the upper one (exact hit:
+	/// ia0 == ia1, weight 0). For every plane the same, ip0/ip1/wP, with both indices in the plane list inside the plane's own segment.
+	/// Returns the number of segment blocks.
+	/// </summary>
+	static uint32_t sssThinMaps(const float* Zc, const uint32_t nZ, const uint32_t* idxZA, const uint32_t* idxZB,
+		const uint32_t* zPairStart, const uint32_t* zPairCount, const uint32_t Nang, const uint32_t NSinos,
+		const uint32_t angStep, const uint32_t planeStep,
+		std::vector<uint32_t>& angR, std::vector<uint32_t>& planeR,
+		std::vector<uint32_t>& ia0, std::vector<uint32_t>& ia1, std::vector<float>& wA,
+		std::vector<uint32_t>& ip0, std::vector<uint32_t>& ip1, std::vector<float>& wP) {
+		// {0, step, 2 step, ...} plus n - 1, offset by `offset`
+		auto sampled = [](const uint32_t n, const uint32_t step, const uint32_t offset, std::vector<uint32_t>& list) {
+			for (uint32_t k = 0u; k < n; k += step)
+				list.push_back(offset + k);
+			if (n > 0u && (n - 1u) % step != 0u)
+				list.push_back(offset + n - 1u);
+		};
+		// Bracketing entries of list[lb, le) (sorted) around the value t
+		auto bracket = [](const std::vector<uint32_t>& list, const size_t lb, const size_t le, const uint32_t t,
+			uint32_t& i0, uint32_t& i1, float& w) {
+			size_t k = lb;
+			while (k + 1u < le && list[k + 1u] <= t)
+				k++;
+			i0 = (uint32_t)k;
+			if (list[k] == t || k + 1u >= le) {
+				i1 = (uint32_t)k;
+				w = 0.f;
+			}
+			else {
+				i1 = (uint32_t)(k + 1u);
+				w = (float)(t - list[k]) / (float)(list[k + 1u] - list[k]);
+			}
+		};
+		angR.clear();
+		planeR.clear();
+		ia0.assign(Nang, 0u); ia1.assign(Nang, 0u); wA.assign(Nang, 0.f);
+		ip0.assign(NSinos, 0u); ip1.assign(NSinos, 0u); wP.assign(NSinos, 0.f);
+		sampled(Nang, angStep, 0u, angR);
+		for (uint32_t a = 0u; a < Nang; a++)
+			bracket(angR, 0u, angR.size(), a, ia0[a], ia1[a], wA[a]);
+		// Segment blocks from the mean axial midpoint of the planes (same ring pitch / tolerance as sssGroupPlanes)
+		std::vector<double> zmid(NSinos, 0.0);
+		for (uint32_t pl = 0u; pl < NSinos; pl++) {
+			double acc = 0.0;
+			for (uint32_t q = 0u; q < zPairCount[pl]; q++)
+				acc += 0.5 * ((double)Zc[idxZA[zPairStart[pl] + q]] + (double)Zc[idxZB[zPairStart[pl] + q]]);
+			if (zPairCount[pl] > 0u)
+				zmid[pl] = acc / (double)zPairCount[pl];
+		}
+		std::vector<double> zs(nZ);
+		for (uint32_t i = 0u; i < nZ; i++)
+			zs[i] = (double)Zc[i];
+		std::sort(zs.begin(), zs.end());
+		double pitch = 0.0;
+		for (uint32_t i = 1u; i < nZ; i++) {
+			const double dz = zs[i] - zs[i - 1u];
+			if (dz > 1e-3 && (pitch <= 0.0 || dz < pitch))
+				pitch = dz;
+		}
+		const double tol = (pitch > 0.0) ? 0.25 * pitch : 1e-3;
+		uint32_t nBlocks = 0u;
+		uint32_t b0 = 0u;
+		while (b0 < NSinos) {
+			uint32_t b1 = b0 + 1u;
+			while (b1 < NSinos && zmid[b1] - zmid[b1 - 1u] > tol)
+				b1++;
+			const size_t lb = planeR.size();
+			sampled(b1 - b0, planeStep, b0, planeR);
+			for (uint32_t pl = b0; pl < b1; pl++)
+				bracket(planeR, lb, planeR.size(), pl, ip0[pl], ip1[pl], wP[pl]);
+			nBlocks++;
+			b0 = b1;
+		}
+		return nBlocks;
+	}
+
+	/// <summary>
+	/// Scales a raw SSS scatter estimate to the measured data in the scatter-only tail(s) of the sinogram, entirely on the device.
+	/// This is the ArrayFire mirror of scaleScatterEstimate.m (kept as a host-side/offline fallback), see that file for the physics
+	/// and statistics background.
+	/// The input s is whatever estimate is to be fitted: computeSSS passes the raw estimate multiplied by the per-LOR detector efficiency
+	/// e (when given), so the fit and the returned lambda * s are both in MEASURED units (efficiency included), matching the
+	/// reconstruction model ybar = e .* (A x) + scatter + randoms. Without e, s is the plain raw estimate.
+	/// The tail is mask & !isnan(s) & s > 0 (tiled over the TOF bins) and the data are d = p - r, NOT clamped at zero: clamping max(p - r, 0)
+	/// per bin keeps the positive noise and drops the negative, which with a smooth randoms estimate doubles the scatter (sum(max(p - r, 0))
+	/// was 4x sum(p - r) in the validation), whereas the unclamped least-squares fit is unbiased for any randoms estimate that is itself
+	/// unbiased. The earlier robust IRLS ('fair' weights, Werling et al. 2002) always collapsed to plain least squares because about 98 % of
+	/// the tail bins hold zero counts, so it is gone.
+	/// scatterScale == 0: ONE global tail least-squares factor, lambda = sum(s*d) / sum(s^2). If lambda is not positive the tail holds no
+	///                    positive scatter evidence and the scatter is set to zero (with a warning).
+	/// scatterScale == 1: a factor per axial (direct) plane: the planes are grouped by the axial midpoint of their ring pairs
+	///                    (sssGroupPlanes), the per-group least-squares factor Gsd / Gss is used where the group's tail holds at least 20
+	///                    prompts and the global factor elsewhere, every group factor is limited to [0.25, 4] x the global one, and the
+	///                    factors are smoothed with a 5-tap moving average over the groups in z order (edges replicated).
+	/// Zc, idxZA/ZB, zPairStart/Count : the ring-pair description of the planes, used only for the per-plane grouping.
+	/// </summary>
+	af::array scaleSSSTails(const af::array& s, const af::array& p, const af::array& r, const af::array& maskIn,
+		const uint32_t scatterScale, const int verbose, const uint32_t Ndist, const uint32_t Nang, const uint32_t NSinos,
+		const uint32_t nTOF, const float* Zc, const uint32_t nZ, const uint32_t* idxZA, const uint32_t* idxZB,
+		const uint32_t* zPairStart, const uint32_t* zPairCount) {
+		// The scatter-tail mask is derived from the attenuation and so is the same in every TOF bin,
+		// tile it to match the estimate, and fit ONE scale over all bins together.
+		const dim_t nT = (nTOF > 1u) ? static_cast<dim_t>(nTOF) : 1;
+		const af::array mask = (nT > 1) ? af::tile(maskIn, nT) : maskIn;
+		const af::array res = p - r;   // not clamped, see above
+		// The tail is mask & !isnan(s) & s > 0 as before, and additionally s and p - r have to be finite: a single NaN or Inf in the data inside the
+		// tail would make the sums, and so lambda, non-finite and the whole estimate would be set to zero.
+		const af::array tail0 = mask.as(af_dtype::b8) & (af::isNaN(s) == false) & (s > 0.f);
+		const af::array tail = tail0 & (af::isInf(s) == false) & (af::isNaN(res) == false) & (af::isInf(res) == false);
+		if (verbose >= 1) {
+			const int nExcluded = af::count<int>(tail0) - af::count<int>(tail);
+			if (nExcluded != 0)
+				mexPrintBase("SSS: %d non-finite tail bins (NaN/Inf in the estimate or in prompts - randoms) excluded from the tail fit\n", nExcluded);
+		}
+		if (scatterScale == 1) {
+			// --- Per direct plane tail scaling (Watson 2000), planes grouped by their axial midpoint ---
+			const dim_t NdistD = static_cast<dim_t>(Ndist), NangD = static_cast<dim_t>(Nang), NSinosD = static_cast<dim_t>(NSinos);
+			af::array sR = af::moddims(s, NdistD, NangD, NSinosD, nT);
+			af::array dR = af::moddims(res, NdistD, NangD, NSinosD, nT);
+			af::array pR = af::moddims(p, NdistD, NangD, NSinosD, nT);
+			af::array tR = af::moddims(tail, NdistD, NangD, NSinosD, nT);
+			// Per-plane sums over radial, angle and TOF, inside the tail only (select, not a multiplication: s may hold NaN outside the tail).
+			// A plane's scale is common to its TOF bins, so the bins are summed away as well.
+			std::vector<double> Ssd(NSinos), Sss(NSinos), Sp(NSinos);
+			std::vector<float> hv(NSinos);
+			af::array tmp = af::sum(af::sum(af::sum(af::select(tR, sR * dR, 0.f), 3), 0), 1);
+			af::moddims(tmp, NSinosD).host(hv.data());
+			for (uint32_t k = 0u; k < NSinos; k++) Ssd[k] = (double)hv[k];
+			tmp = af::sum(af::sum(af::sum(af::select(tR, sR * sR, 0.f), 3), 0), 1);
+			af::moddims(tmp, NSinosD).host(hv.data());
+			for (uint32_t k = 0u; k < NSinos; k++) Sss[k] = (double)hv[k];
+			tmp = af::sum(af::sum(af::sum(af::select(tR, pR, 0.f), 3), 0), 1);
+			af::moddims(tmp, NSinosD).host(hv.data());
+			for (uint32_t k = 0u; k < NSinos; k++) Sp[k] = (double)hv[k];
+			std::vector<uint32_t> planeGroup;
+			const uint32_t nG = sssGroupPlanes(Zc, nZ, idxZA, idxZB, zPairStart, zPairCount, NSinos, planeGroup);
+			std::vector<double> Gsd(nG, 0.0), Gss(nG, 0.0), Gp(nG, 0.0);
+			double sumSd = 0.0, sumSs = 0.0;
+			for (uint32_t k = 0u; k < NSinos; k++) {
+				Gsd[planeGroup[k]] += Ssd[k];
+				Gss[planeGroup[k]] += Sss[k];
+				Gp[planeGroup[k]] += Sp[k];
+				sumSd += Ssd[k];
+				sumSs += Sss[k];
+			}
+			if (!(sumSs > 0.0)) {
+				mexPrint("scaleScatterEstimate: empty or all-zero scatter tail. Returning unscaled estimate.");
+				return s;
+			}
+			const double lam0 = sumSd / sumSs;
+			std::vector<double> lam(nG, lam0);
+			if (!std::isfinite(lam0) || lam0 <= 0.0) {
+				mexPrint("SSS: tail data contain no positive scatter evidence. Scatter set to zero");
+				std::fill(lam.begin(), lam.end(), 0.0);
+			}
+			else {
+				// A group's own fit needs enough prompts in its tail (20, as before), otherwise it takes the global value. The limits keep a
+				// noisy group from straying far from the global scale, and the smoothing averages the remaining statistical scatter.
+				for (uint32_t g = 0u; g < nG; g++) {
+					if (Gp[g] >= 20.0 && Gss[g] > 0.0)
+						lam[g] = Gsd[g] / Gss[g];
+					lam[g] = std::min(std::max(lam[g], 0.25 * lam0), 4.0 * lam0);
+				}
+				if (nG >= 5u) {
+					// 5-tap moving average over the groups in z order, edges replicated
+					std::vector<double> sm(nG);
+					for (int g = 0; g < (int)nG; g++) {
+						double acc = 0.0;
+						for (int k = -2; k <= 2; k++)
+							acc += lam[(size_t)std::min(std::max(g + k, 0), (int)nG - 1)];
+						sm[(size_t)g] = acc / 5.0;
+					}
+					lam = sm;
+				}
+			}
+			if (verbose > 0) {
+				std::vector<double> sorted(lam);
+				std::sort(sorted.begin(), sorted.end());
+				mexPrintBase("Per-plane scatter tail scaling (tail least squares): global lambda = %.6g, %u axial groups\n", lam0, nG);
+				mexPrintBase("Per-plane scatter tail scaling: group factors min / median / max = %.4g / %.4g / %.4g\n",
+					sorted.front(), sorted[sorted.size() / 2], sorted.back());
+				mexEval();
+			}
+			if (verbose >= 3) {
+				mexPrintBase("SSS: sum(s*d) = %g, sum(s*s) = %g\n", sumSd, sumSs);
+				mexEval();
+			}
+			std::vector<float> planeLam(NSinos);
+			for (uint32_t k = 0u; k < NSinos; k++)
+				planeLam[k] = (float)lam[planeGroup[k]];
+			af::array scalePlane(1, 1, NSinosD, planeLam.data());
+			return af::moddims(sR * af::tile(scalePlane, NdistD, NangD, 1, nT), s.dims(0));
+		}
+		else {
+			// --- One global tail least-squares factor ---
+			const float Sss = af::sum<float>(af::select(tail, s * s, 0.f));
+			const float Ssd = af::sum<float>(af::select(tail, s * res, 0.f));
+			if (!(Sss > 0.f)) {
+				mexPrint("scaleScatterEstimate: empty or all-zero scatter tail; returning unscaled estimate.");
+				return s;
+			}
+			if (verbose >= 3) {
+				mexPrintBase("SSS: tail elems = %zu\n", (size_t)af::count<int>(tail));
+				mexPrintBase("SSS: sum(s*d) = %g, sum(s*s) = %g\n", (double)Ssd, (double)Sss);
+				mexEval();
+			}
+			float lambda = Ssd / Sss;
+			if (!std::isfinite(lambda) || lambda <= 0.f) {
+				mexPrint("SSS: tail data contain no positive scatter evidence; scatter set to zero");
+				lambda = 0.f;
+			}
+			if (verbose > 0)
+				mexPrintBase("Global scatter scale (tail least squares): lambda = %.6g\n", (double)lambda);
+			return s * lambda;
+		}
+	}
+#endif // defined(AF): SSS
+
 public:
 	ProjectorClass()
 #if defined(METAL)

@@ -288,6 +288,9 @@ elseif (options.PKMA || options.MRAMLA || options.MBSREM) && ~any(options.precon
     % Only the momentum-like, gradient-based and/or filtering-based preconditioners (indices 4-6) are selected
     warning('Only the momentum-like, gradient-based or filtering-based image preconditioner selected with PKMA/MRAMLA/MBSREM. These do not normalize the step size. Using them together with the EM preconditioner is highly recommended!')
 end
+% Single scatter simulation (SSS) based PET scatter correction checks
+% The checks are in sssCheckOptions, which reconstructions_main also runs (always) before the estimation
+sssCheckOptions(options);
 if options.APLS && MAP && (ischar(options.APLS_reference_image) || isstring(options.APLS_reference_image)) && ...
         ~isempty(char(options.APLS_reference_image)) && exist(char(options.APLS_reference_image),'file') ~= 2
     error('APLS selected, but the anatomical reference image was not found on path!')

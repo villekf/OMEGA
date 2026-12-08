@@ -106,6 +106,10 @@ def CommandLine(args=None):
         homedir = os.path.expanduser('~')
         if len(openclpath) > 0:
             opencllib = os.path.join(openclpath, 'lib', 'x64')
+            for libsub in (['lib', 'x64'], ['lib', 'x86_64'], ['lib']):
+                if os.path.exists(os.path.join(openclpath, *libsub)):
+                    opencllib = os.path.join(openclpath, *libsub)
+                    break
             openclpath = os.path.join(openclpath, 'include')
         elif 'CUDA_PATH' in os.environ:
             openclpath = os.path.join(os.environ['CUDA_PATH'], 'include')
@@ -376,12 +380,26 @@ def CommandLine(args=None):
             afpath = '/opt/arrayfire/include'
             aflib = '/opt/arrayfire/lib'
 
+        sdir = os.path.abspath(os.path.join(os.path.dirname( __file__ ), '..', 'cpp'))
+        files = '' + sdir + '/omega_maincpp.cpp'
+
+        if len(aflib) == 0 or not os.path.exists(os.path.join(aflib, 'libafmetal.dylib')):
+            print('ArrayFire with the Metal backend (libafmetal.dylib) was not found in ' + aflib + '. Build ArrayFire from the experimental/metal branch and give its location with -A /path/to/arrayfire or AF_PATH.')
+            return
+
         metalpath = ''
         if 'METALCPP_INCLUDE_PATH' in os.environ:
             metalpath = os.environ['METALCPP_INCLUDE_PATH']
-
-        sdir = os.path.abspath(os.path.join(os.path.dirname( __file__ ), '..', 'cpp'))
-        files = '' + sdir + '/omega_maincpp.cpp'
+            if os.path.isfile(metalpath) and os.path.basename(metalpath) == 'Metal.hpp':
+                metalpath = os.path.dirname(metalpath)
+        if not os.path.exists(os.path.join(metalpath, 'Metal.hpp')):
+            if os.path.exists(os.path.join(sdir, 'Metal.hpp')):
+                metalpath = sdir
+            elif os.path.exists(os.path.join(os.path.expanduser('~/Documents/metal-cpp/include'), 'Metal.hpp')):
+                metalpath = os.path.expanduser('~/Documents/metal-cpp/include')
+            else:
+                print('The metal-cpp single-header Metal.hpp was not found. Set METALCPP_INCLUDE_PATH to the folder containing Metal.hpp.')
+                return
 
         try:
             result = subprocess.run([
@@ -399,7 +417,7 @@ def CommandLine(args=None):
                 files,
                 '-L' + aflib,
                 '-Wl,-rpath,' + aflib,
-                '-laf',
+                '-lafmetal',
                 '-framework', 'Foundation',
                 '-framework', 'QuartzCore',
                 '-framework', 'Metal',
@@ -426,7 +444,7 @@ def CommandLine(args=None):
                 files,
                 '-L' + aflib,
                 '-Wl,-rpath,' + aflib,
-                '-laf',
+                '-lafmetal',
                 '-framework', 'Foundation',
                 '-framework', 'QuartzCore',
                 '-framework', 'Metal',
@@ -452,7 +470,7 @@ def CommandLine(args=None):
                 files,
                 '-L' + aflib,
                 '-Wl,-rpath,' + aflib,
-                '-laf',
+                '-lafmetal',
                 '-framework', 'Foundation',
                 '-framework', 'QuartzCore',
                 '-framework', 'Metal',
@@ -468,6 +486,10 @@ def CommandLine(args=None):
         opencllib = ''
         if len(openclpath) > 0:
             opencllib = os.path.join(openclpath, 'lib')
+            for libsub in (['lib'], ['lib64'], ['lib', 'x86_64']):
+                if os.path.exists(os.path.join(openclpath, *libsub)):
+                    opencllib = os.path.join(openclpath, *libsub)
+                    break
             openclpath = os.path.join(openclpath, 'include')
         elif os.path.exists('/opt/intel/opencl/'):
             openclpath = '/opt/intel/opencl/include'
@@ -646,11 +668,17 @@ def CommandLine(args=None):
             print("ROOT support build failed")
 
 def compileOMEGA(args=None):
-    import sys
+    """Build the OMEGA libraries. args: optional command line arguments, either a list such as
+    ['-A', '/path/to/arrayfire', '-R', '/path/to/ROOT'] or a single string such as '-A /path/to/arrayfire'.
+    Without args no paths are given (the command line of the Python process is not read, so this
+    works in IPython, Jupyter and Spyder too)."""
     if args is None:
-        args = sys.argv[1:]
-    CommandLine(args)
+        args = []
+    elif isinstance(args, str):
+        import shlex
+        args = [a.strip('"\'') for a in shlex.split(args, posix=False)]
+    CommandLine(list(args))
 
 
 if __name__ == '__main__':
-    compileOMEGA()
+    CommandLine(sys.argv[1:])

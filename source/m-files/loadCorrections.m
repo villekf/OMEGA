@@ -109,65 +109,10 @@ end
 %%%%%%%%%%%%%%%%%%%%%%%%% Attenuation correction %%%%%%%%%%%%%%%%%%%%%%%%%%
 attenuationInmm = false; % True if the attenuation map was generated here (CT DICOM) and is already in 1/mm
 if options.attenuation_correction && ~options.SPECT % PET attenuation
-    if ~isfield(options,'vaimennus') || isempty(options.vaimennus)
-        if ~isempty(options.attenuation_datafile) && strcmp(options.attenuation_datafile(end-2:end), 'mhd')
-            [options.vaimennus, apuStruct] = loadMetaImage(options.attenuation_datafile);
-            if options.CT_attenuation
-                if round(apuStruct.EleSpacing(1)*100)/100 > round(options.FOVa_x(1) / double(options.Nx(1))*100)/100 ||  round(apuStruct.EleSpacing(1)*100)/100 < round(options.FOVa_x(1) / double(options.Nx(1))*100)/100
-                    options.vaimennus = options.vaimennus .* (apuStruct.EleSpacing(1) / (options.FOVa_x(1) / double(options.Nx(1))));
-                end
-            end
-        elseif ~isempty(options.attenuation_datafile)
-            data = load(options.attenuation_datafile);
-            variables = fieldnames(data);
-            options.vaimennus = double(data.(variables{1}));
-            clear data
-        else
-            [options.file, options.fpath] = uigetfile('*.*','Select attenuation file');
-            if isequal(options.file, 0)
-                error('No file was selected')
-            end
-            nimi = [options.fpath options.file];
-            if strcmp(nimi(end-2:end), 'mhd')
-                [options.vaimennus, ~] = loadMetaImage(nimi);
-            elseif strcmp(nimi(end-2:end), 'h33')
-                [options.vaimennus] = loadInterfile(nimi);
-            else
-                data = load(nimi);
-                variables = fieldnames(data);
-                options.vaimennus = double(data.(variables{1}));
-                clear data
-            end
-        end
-    end
-    if options.CT_attenuation
-        if size(options.vaimennus,1) ~= options.Nx(1) || size(options.vaimennus,2) ~= options.Ny(1) || size(options.vaimennus,3) ~= options.Nz(1)
-            if size(options.vaimennus,1) ~= options.N(1)
-                warning('Error: Attenuation data is of different size than the reconstructed image. Attempting resize.')
-                try
-                    options.vaimennus = resizeVolume3D(options.vaimennus, [options.Nx(1), options.Ny(1), options.Nz(1)]);
-                catch ME
-                    error('Resize failed!')
-                end
-            end
-        end
-        options.vaimennus = options.vaimennus(:);
-        if isfield(options,'rotateAttImage') && options.rotateAttImage ~= 0
-            atn = reshape(options.vaimennus, options.Nx(1), options.Ny(1), options.Nz(1));
-            atn = rot90(atn,options.rotateAttImage);
-            options.vaimennus = atn(:);
-        end
-        if isfield(options,'flipAttImageXY') && options.flipAttImageXY
-            atn = reshape(options.vaimennus, options.Nx(1), options.Ny(1), options.Nz(1));
-            atn = fliplr(atn);
-            options.vaimennus = atn(:);
-        end
-        if isfield(options,'flipAttImageZ') && options.flipAttImageZ
-            atn = reshape(options.vaimennus, options.Nx(1), options.Ny(1), options.Nz(1));
-            atn = flip(atn,3);
-            options.vaimennus = atn(:);
-        end
-    end
+    % The load and orientation steps are shared with the SSS scatter
+    % estimation (which needs the attenuation image before this function
+    % runs), so they live in the idempotent loadAttenuationImage helper.
+    options = loadAttenuationImage(options);
 elseif options.attenuation_correction && options.SPECT % SPECT attenuation
     if ~isfield(options, 'vaimennus') || (isempty(options.vaimennus) && ~iscell(options.vaimennus))
         if isempty(options.fpathCT) % Get folder if necessary

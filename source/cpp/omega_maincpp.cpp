@@ -208,3 +208,82 @@ int omegaMain(inputStruct options, const char* header_directory, const float* Si
 
 	return status;
 }
+
+// ============================ SSS PET SCATTER ESTIMATION ============================
+// Library entry for the single scatter simulation, mirroring SSS_matrixfree.cpp so that the Python
+// and MATLAB paths run exactly the same host code. The only difference is where the geometry comes
+// from: copyStruct fills inputScalars from the inputStruct here, whereas the MEX has to read the
+// image geometry out of the MATLAB options struct itself (loadInput does not provide it).
+int omegaSSS(inputStruct options, const char* header_directory,
+    const float* image, const float* mu, const float* prompts, const float* randoms,
+    const float* spWorld, const float* spMu, const float* T, const float* Zc,
+    const uint32_t* idxTA, const uint32_t* idxTB, const uint32_t* idxZA, const uint32_t* idxZB,
+    const uint32_t* zPairStart, const uint32_t* zPairCount, const uint32_t nPairs,
+    const uint32_t nScatter, const uint32_t nT, const uint32_t nZ,
+    const uint32_t Ndist, const uint32_t Nang, const uint32_t NSinos, const uint32_t coarse,
+    const float E_LLD, const float E_UHD, const float Delta_E, const float detDim, const float spVolume, const float sigmaKN511,
+    const int32_t tailMargin, const uint32_t scatterScale,
+    const uint32_t useDSS, const uint32_t nDSSpairs, const float DSSRs,
+    const uint32_t nTOF, const uint32_t nUbins, const float uBinW, const float sigmaTOF, const float* TOFCenter,
+    const uint32_t device, const uint32_t verbose,
+    float* scatterScaled, float* scatterRaw, uint8_t* tailMask, const float* eff, const float* maskAtten, const float detEffExp,
+    const uint32_t dssAngleStep, const uint32_t dssPlaneStep) {
+#if !defined(AF) || defined(CPU)
+    // ProjectorClass::computeSSS (tail scaling, output buffers) is built only with ArrayFire and a GPU backend, like omegaMain above.
+    mexPrint("SSS scatter estimation requires an ArrayFire build with a GPU backend (-DAF, not -DCPU)!");
+    return -1;
+#else
+    int status = -1;
+    // No exception may leave this function: it is an extern "C" entry called from Python/MATLAB, so every failure is reported and returned
+    // as a non-zero status, as in omegaMain above.
+    try {
+        scalarStruct inputScalars;
+        RecMethods MethodList;
+        Weighting w_vec;
+
+        af::setDevice(device);
+        copyStruct(options, inputScalars, w_vec, MethodList);
+        inputScalars.subsetsUsed = inputScalars.subsets;
+        // Respect the caller's verbosity rather than whatever the reconstruction options carried.
+        inputScalars.verbose = verbose;
+
+        ProjectorClass proj;
+        if (proj.addProjector(inputScalars, w_vec, MethodList, header_directory) != 0) {
+            mexPrint("SSS: failed to initialize the projector!");
+            status = -1;
+        }
+        else {
+            status = proj.computeSSS(header_directory, inputScalars, mu, image, prompts, randoms, eff,
+                spWorld, spMu, T, Zc, idxTA, idxTB, idxZA, idxZB, zPairStart, zPairCount, nPairs,
+                nScatter, nT, nZ, Ndist, Nang, NSinos, coarse, E_LLD, E_UHD, Delta_E, detDim, spVolume, sigmaKN511,
+                tailMargin, scatterScale, useDSS, nDSSpairs, DSSRs,
+                nTOF, nUbins, uBinW, sigmaTOF, TOFCenter, scatterScaled, scatterRaw, tailMask, maskAtten, detEffExp, dssAngleStep, dssPlaneStep);
+        }
+    }
+    catch (const af::exception& e) {
+        mexPrintBase("SSS: ArrayFire exception: %s\n", e.what());
+        status = -1;
+    }
+    catch (const std::exception& e) {
+        mexPrintBase("SSS: exception: %s\n", e.what());
+        status = -1;
+    }
+    catch (...) {
+        mexPrint("SSS: unknown exception during the scatter estimation");
+        status = -1;
+    }
+
+    // Release the ArrayFire memory pool (also after a failure, so that the next reconstruction finds the device memory free). The projector
+    // and every af::array of computeSSS are out of scope here; the cleanup itself must not throw out of the library.
+    try {
+        af::deviceGC();
+    }
+    catch (...) {
+        mexPrint("SSS: ArrayFire cleanup failed");
+    }
+    if (status != 0)
+        mexPrint("SSS scatter estimation failed!");
+    fflush(stdout);
+    return status;
+#endif // defined(AF)
+}

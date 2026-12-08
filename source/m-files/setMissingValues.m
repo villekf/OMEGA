@@ -696,6 +696,109 @@ end
 if ~isfield(options, 'ScatterC')
     options.ScatterC = [];
 end
+% Single scatter simulation (SSS) based PET scatter correction
+% Master switch: compute the scatter estimate with the built-in SSS algorithm
+if ~isfield(options, 'computePETScatter')
+    options.computePETScatter = false;
+end
+% Number of outer scatter-estimation iterations (reconstruct -> estimate
+% scatter -> rescale, repeated). Each iteration recomputes the scatter from
+% the latest reconstructed image
+if ~isfield(options, 'nScatterIter')
+    options.nScatterIter = 2;
+end
+% Scatter tail scaling method: 0 = one global tail least-squares factor, 1 = a separate
+% factor per axial (direct) plane, smoothed
+if ~isfield(options, 'scatterScale')
+    options.scatterScale = 0;
+end
+% LOR sampling factor for the SSS (only every coarseness_factor:th LOR is
+% simulated, the rest are interpolated)
+if ~isfield(options, 'coarseness_factor')
+    options.coarseness_factor = 5;
+end
+% Number of scatter points is at most nbr^3
+if ~isfield(options, 'nbr')
+    options.nbr = 12;
+end
+% Lowest attenuation coefficient (1/mm) accepted as scattering material. An empty
+% value lets computeRawSSS use its default (1e-3 1/mm: safely below any tissue, well above
+% air). Set this explicitly if the attenuation map has dense inserts or noise.
+if ~isfield(options, 'mu_limit')
+    options.mu_limit = [];
+end
+% The scatter-tail mask is built from the attenuation image restricted to the morphological opening of mu > mu_limit, which
+% removes thin structures such as the patient bed (they would push the tail beyond the bed, where the single scatter is
+% negligible, and the tail fit would over-scale the scatter). sssMaskOpening is the radius (mm) of the opening, 0 = off (the tail
+% mask is built from the full attenuation image). The scatter simulation itself always uses the full attenuation image.
+if ~isfield(options, 'sssMaskOpening')
+    options.sssMaskOpening = 6;
+end
+% Exponent p of the energy-dependent detection efficiency (511/E)^p, relative to 511 keV, that multiplies the energy-window
+% acceptance of every photon in the SSS (the photopeak efficiency rises at lower energy). 0 = off.
+if ~isfield(options, 'sssDetEffExponent')
+    options.sssDetEffExponent = 0;
+end
+% Optional attenuation image used only for the tail mask (e.g. the mu-map without the bed), same number of voxels as
+% options.vaimennus. Empty = derived from options.vaimennus with sssMaskOpening; if given, it takes precedence.
+if ~isfield(options, 'sssMaskAttenuation')
+    options.sssMaskAttenuation = [];
+end
+% Optional double scatter simulation (Watson, Hu and Zhou, IEEE TRPMS 4(5):570-584, 2020).
+% Adds the second order scatter on top of the single scatter; costs roughly nDSSpairs times
+% the single scatter combine step, so it is off by default.
+if ~isfield(options, 'useDSS')
+    options.useDSS = false;
+end
+% Scatter point pair multiplicity M: how many partners each scatter point is paired with
+if ~isfield(options, 'nDSSpairs')
+    options.nDSSpairs = 8;
+end
+% Place each scatter point at a deterministic pseudo-random position inside its grid cell instead of the
+% cell center (identical in MATLAB and Python). An empty value means on when useDSS is true and off otherwise;
+% true/false overrides. The jitter removes the angular artifact that the regular scatter point grid causes in
+% the double scatter (all point pair directions are lattice vectors).
+if ~isfield(options, 'scatterPointJitter')
+    options.scatterPointJitter = [];
+end
+% Scatter point separation (mm) below which the 1/R^2 between the two scatter points is
+% replaced by its analytic radial average (Watson et al. 2020, eqs 3-5)
+if ~isfield(options, 'DSSRs')
+    options.DSSRs = 25;
+end
+% Angle and plane step of the double scatter LOR grid: the double scatter is evaluated on every DSSAngleStep:th angle and every
+% DSSPlaneStep:th plane of each segment and interpolated in between (1 = every angle/plane; the radial dimension is never thinned)
+if ~isfield(options, 'DSSAngleStep')
+    options.DSSAngleStep = 4;
+end
+if ~isfield(options, 'DSSPlaneStep')
+    options.DSSPlaneStep = 4;
+end
+% Optional user-given scatter efficiency (see SSSEFFICIENCY). Empty = the plane-averaged normalization. Otherwise
+% used as it is: NSinos values (one per sinogram plane) or at least Ndist*Nang*NSinos values (one per LOR).
+if ~isfield(options, 'sssEfficiency')
+    options.sssEfficiency = [];
+end
+% Optional mat-file for the SSS scatter estimate. If not empty, the estimate is saved to it when it has been computed and loaded from
+% it when it exists (the sums of the data and the scatter settings are stored with it and checked on loading, see
+% COMPUTEPETSCATTERESTIMATE). Empty = the estimate is always computed and never saved.
+if ~isfield(options, 'sssEstimateFile')
+    options.sssEstimateFile = '';
+end
+% Lower energy discriminator level (keV)
+if ~isfield(options, 'E_LLD')
+    options.E_LLD = 350;
+end
+% Upper energy discriminator level (keV)
+if ~isfield(options, 'E_UHD')
+    options.E_UHD = 650;
+end
+% Energy resolution FWHM (keV) of the detectors. This has no sensible default
+% and MUST be provided by the user when computePETScatter is enabled; a value
+% of 0 triggers an error in sssCheckOptions (run by OMEGA_error_check and always by reconstructions_main)
+if ~isfield(options, 'Delta_E')
+    options.Delta_E = 0;
+end
 if ~isfield(options, 'attenuation_correction')
     options.attenuation_correction = false;
 end

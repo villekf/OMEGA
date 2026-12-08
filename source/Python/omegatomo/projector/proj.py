@@ -309,7 +309,7 @@ class projectorClass:
     colLxy: Optional[float] = None # Collimator hole length in the transaxial plane
     colLz: Optional[float] = None # Collimator hole length in the axial plane
     colR: float = 1. # Collimator hole radius
-    colD: float = 1. # Distance from collimator hole centre to detector surface
+    colD: float = 1. # Distance from collimator hole center to detector surface
     colFxy: float = np.inf # Collimator focal distance, XY plane
     colFz: float = np.inf # Collimator focal distance, Z direction
     iR: float = 1. # Detector intrinsic resolution
@@ -331,6 +331,66 @@ class projectorClass:
     CT_attenuation = True
     scatter_correction = 0
     subtract_scatter = True
+    # Single scatter simulation (SSS) based PET scatter correction (see
+    # omegatomo.reconstruction.scatterSSS). computePETScatter enables it in
+    # reconstructions_main and the output is always the scatter sinogram, an
+    # additive term in counts that is applied by the usual correction
+    # machinery (added during the reconstruction or subtracted as a
+    # precorrection). subtract_scatter is therefore always used as True and
+    # normalize_scatter, scatter_smoothing and scatter_variance_reduction as
+    # False with it. The options are checked in _checkSSSOptions().
+    computePETScatter = False   # master switch
+    nScatterIter = 2            # number of reconstruct -> estimate -> rescale rounds
+    scatterScale = 0            # 0 = one global tail least-squares factor, 1 = a separate factor per axial (direct) plane, smoothed
+    coarseness_factor = 5       # only every coarseness_factor:th radial bin is simulated
+    nbr = 12                    # number of scatter points is at most nbr**3
+    ## Lowest attenuation coefficient (1/mm) accepted as scattering material.
+    # 0 lets computeRawSSS use its default (1e-3 1/mm: safely below any tissue, well above air).
+    mu_limit = 0.
+    ## Radius (mm) of the morphological opening that removes thin structures (the patient bed) from the attenuation
+    # image used for the scatter-tail MASK only (the scatter simulation keeps the full attenuation image). 0 = off:
+    # the tail mask is built from the full attenuation image.
+    sssMaskOpening = 6.
+    ## Exponent p of the energy-dependent detection efficiency (511/E)**p, relative to 511 keV, that multiplies the
+    # energy-window acceptance of every photon in the SSS (the photopeak efficiency rises at lower energy). 0 = off.
+    sssDetEffExponent = 0.
+    ## Optional attenuation image used only for the scatter-tail mask (e.g. the mu-map without the bed), same number
+    # of voxels as vaimennus. Takes precedence over sssMaskOpening.
+    sssMaskAttenuation = None
+    ## Optional double scatter simulation (Watson, Hu and Zhou, IEEE TRPMS 4(5):570-584, 2020).
+    # Adds the second order scatter on top of the single scatter. Off by default: it costs roughly
+    # nDSSpairs times the single scatter combine step.
+    useDSS = False
+    ## Scatter point pair multiplicity M of the double scatter sampling
+    nDSSpairs = 8
+    ## Place each scatter point at a deterministic pseudo-random position inside its grid cell instead of the
+    # cell center (identical in MATLAB and Python). None means on when useDSS is True and off otherwise,
+    # True/False overrides. The jitter removes the angular artifact that the regular scatter point grid causes
+    # in the double scatter (all point pair directions are lattice vectors).
+    scatterPointJitter = None
+    ## Scatter point separation (mm) below which the 1/R^2 between the two scatter points is
+    # replaced by its analytic radial average (Watson et al. 2020, eqs 3-5)
+    DSSRs = 25.
+    ## Angle and plane step of the double scatter LOR grid: the double scatter is evaluated on every DSSAngleStep:th
+    # angle and every DSSPlaneStep:th plane of each segment and interpolated in between (1 = every angle/plane, the
+    # radial dimension is never thinned)
+    DSSAngleStep = 4
+    DSSPlaneStep = 4
+    ## Optional user-given scatter efficiency (see omegatomo.reconstruction.scatterSSS._sssEfficiency). None or empty
+    # means the plane-averaged normalization. Otherwise it is used as it is: NSinos values (one per sinogram plane)
+    # or at least Ndist*Nang*NSinos values (one per LOR).
+    sssEfficiency = None
+    ## Optional file for the SSS scatter estimate (a str or a path, .mat or .npz). If not empty, the estimate is saved to
+    # this file when it has been computed and loaded from it when the file exists, so that further reconstructions of the
+    # same data do not compute it again. The file also stores the sums of the data and the scatter settings, and a file that
+    # was computed from other data or with other scatter settings is rejected (see
+    # omegatomo.reconstruction.scatterSSS.computePETScatterEstimate). Empty = off.
+    sssEstimateFile = ''
+    ## Lower energy discriminator level (keV)
+    E_LLD = 350.
+    ## Upper energy discriminator level (keV)
+    E_UHD = 650.
+    Delta_E = 0.                # detector energy resolution FWHM (keV); MUST be set by the user
     useCUDA = False
     useCPU = False
     NxFull = 1
@@ -454,7 +514,7 @@ class projectorClass:
     w_sum = 1.
     RDP_gamma = 1.
     ## Scaling value of the Geman-McClure potential, i.e. the delta of NLGM. Differences much larger
-    # than this are ignored by the prior; it also scales the overall strength, as the slope at small
+    # than this are ignored by the prior. It also scales the overall strength, as the slope at small
     # differences is 2 / GM_delta^2
     GM_delta = 1.
     NLMsigma = 1.
@@ -1865,6 +1925,14 @@ class projectorClass:
         if len(reko) == 0:
             raise ValueError('No reconstruction method selected!')
         if MAP:
+            if self.GGMRF or (self.NLM and self.NLGGMRF):
+                p, q, c = self.GGMRF_p, self.GGMRF_q, self.GGMRF_c
+                if not (np.isfinite(p) and np.isfinite(q) and np.isfinite(c)) or p <= 0 or c <= 0 or q < 0:
+                    raise ValueError(f'GGMRF/NLGGMRF requires options.GGMRF_p > 0, options.GGMRF_q >= 0 and options.GGMRF_c > 0 (e.g. p = 1.5, q = 1 and c in the units of the image, see the examples), but p = {p}, q = {q} and c = {c}!')
+            if not self.NLM:
+                nlVariants = [name for name in ['NLTV', 'NLRD', 'NLM_MRP', 'NLLange', 'NLGGMRF', 'NLGM'] if getattr(self, name, False)]
+                if len(nlVariants) > 0:
+                    print(f'Warning: {", ".join(nlVariants)} selected, but options.NLM is False. These are variants of the NLM prior and are used only when options.NLM = True.')
             if self.TV:
                 if self.TV_use_anatomical:
                     if self.TVtype not in (1, 2, 3):
@@ -1913,6 +1981,163 @@ class projectorClass:
         if not self.useCUDA and loc != -1:
             platformName = info[loc + 4:]
         return description, platformName
+
+    def _checkSSSOptions(self):
+        """
+        Checks the options of the single scatter simulation (SSS) based PET scatter correction (self.computePETScatter), see
+        omegatomo.reconstruction.scatterSSS. Counterpart of MATLAB's sssCheckOptions.m. Raises a ValueError if the data or the
+        options cannot be used with the SSS. Nothing is modified.
+
+        The checks are run by OMEGAErrorCheck() (i.e. addProjector()) when self.computePETScatter is True and, always, by the
+        SSS scatter estimation before its first reconstruction: both for the options as they were given and for the
+        initialized object. The values that are derived in addProjector() (list-mode data, NSinos and TotSinos) are checked
+        as they are at the time of the call.
+
+        The SSS supports static (one time frame) PET sinogram data of single-layer detectors, reconstructed with one image
+        of Nx x Ny x Nz voxels (no extended FOV or multi-resolution volumes) from all the sinograms of the data, a GPU
+        implementation (OpenCL, CUDA) and image-based attenuation correction. The estimate is an additive term in counts: it
+        has to be applied either during the reconstruction or by precorrecting the measurements here.
+        """
+        def scalar(value):
+            # The value as a float if it is a real and finite scalar (a one-element array is accepted), otherwise None
+            if value is None or isinstance(value, (str, bytes)):
+                return None
+            value = np.asarray(value)
+            if value.size != 1 or value.dtype.kind not in 'buif':
+                return None
+            value = float(value.ravel()[0])
+            return value if np.isfinite(value) else None
+
+        def positiveInteger(value):
+            value = scalar(value)
+            return value is not None and value >= 1 and value == np.floor(value)
+
+        def given(value):
+            # False for an option that has not been set (None or empty), for which computeRawSSS uses its default value
+            return value is not None and np.size(value) > 0
+
+        name = 'options.computePETScatter (SSS scatter correction)'
+        # Data type
+        if self.CT or self.SPECT:
+            raise ValueError(name + ' is only supported with PET data!')
+        # self.listmode is derived in addProjector(). Before that the same detection is evaluated here (custom event
+        # coordinates), after it the detection cannot be repeated, as self.x then holds the sinogram coordinates
+        listmode = bool(self.listmode)
+        if not self.projectorAdded:
+            try:
+                listmode = listmode or bool(self._isListModeCandidate())
+            except Exception:
+                pass
+        if listmode or self.useIndexBasedReconstruction:
+            raise ValueError(name + ' is not supported with list-mode data or index-based reconstruction, only with sinogram data!')
+        if self.use_raw_data:
+            raise ValueError(name + ' is only supported with sinogram data, not with raw (detector pair) data!')
+        # Multi-layer data has three z values per sinogram plane (z1, z2 and the layer combination), which the SSS ring pairs and the
+        # detector grid cannot represent
+        if self.nLayers > 1:
+            raise ValueError(name + ' is not supported with multi-layer data (options.nLayers > 1)!')
+        # Dynamic data: the simulation is computed for one activity image and one sinogram
+        try:
+            nFrames = max(int(self.Nt), int(self._earlyFrameCount()))
+        except Exception:
+            nFrames = int(self.Nt)
+        if nFrames > 1:
+            raise ValueError(name + ' is only supported with static data (one time frame), not with dynamic data '
+                             '(options.partitions > 1 or options.SinM as a list of time frames)!')
+        # The simulation needs the activity image and the attenuation image as one image of Nx x Ny x Nz voxels
+        if self.useEFOV or self.useMultiResolutionVolumes:
+            raise ValueError(name + ' is not supported with extended FOV or multi-resolution reconstruction (options.useEFOV, '
+                             'options.useMultiResolutionVolumes): the simulation needs one image of Nx x Ny x Nz voxels!')
+        # The ring pairs and the scatter efficiency are formed for all the sinograms of the data
+        if int(self.NSinos) > 0 and int(self.TotSinos) > 0 and int(self.NSinos) < int(self.TotSinos):
+            raise ValueError(name + ' needs all the sinograms of the data, but options.NSinos (' + str(int(self.NSinos)) +
+                             ') is less than options.TotSinos (' + str(int(self.TotSinos)) + ')!')
+        # The measured prompts and the reconstruction have to be in the same sinogram geometry
+        if self.arc_correction or self.sampling > 1:
+            raise ValueError(name + ' is not supported with arc correction (options.arc_correction) or increased sampling '
+                             '(options.sampling > 1): they interpolate the measurements to another sinogram geometry!')
+        if self.reconstruct_trues or self.reconstruct_scatter:
+            raise ValueError(name + ' cannot be used with options.reconstruct_trues or options.reconstruct_scatter: no scatter '
+                             'correction is applied to the trues or scatter data!')
+        # Implementation and backend
+        if self.implementation != 2 or self.useCPU:
+            raise ValueError(name + ' needs a GPU implementation (implementation 2 with OpenCL or CUDA), it is not supported '
+                             'with the CPU implementation (options.useCPU or implementation 4)!')
+        # Attenuation: an attenuation image, either input or loaded from options.attenuation_datafile by the reconstruction
+        if not self.attenuation_correction or not (given(self.vaimennus) or len(str(self.attenuation_datafile or '')) > 0):
+            raise ValueError(name + ' requires attenuation correction (options.attenuation_correction = True) and an attenuation '
+                             'image, either in options.vaimennus or as a file in options.attenuation_datafile!')
+        if not self.CT_attenuation:
+            raise ValueError(name + ' requires options.CT_attenuation = True: the scatter points are sampled from an attenuation '
+                             'IMAGE, an attenuation sinogram cannot be used!')
+        # Energy window and detector energy resolution
+        Delta_E = scalar(self.Delta_E)
+        if Delta_E is None or Delta_E <= 0:
+            raise ValueError('options.computePETScatter requires options.Delta_E (detector energy resolution FWHM in keV) to be a '
+                             'finite positive scalar!')
+        E_LLD = scalar(self.E_LLD)
+        if E_LLD is None or E_LLD <= 0:
+            raise ValueError('options.E_LLD (lower energy discriminator level in keV) has to be a finite positive scalar!')
+        # An unset or non-positive E_UHD means the default of computeRawSSS (650 keV)
+        E_UHD = 650.
+        if given(self.E_UHD):
+            E_UHD = scalar(self.E_UHD)
+            if E_UHD is None:
+                raise ValueError('options.E_UHD (upper energy discriminator level in keV) has to be a finite positive scalar!')
+            if E_UHD <= 0:
+                E_UHD = 650.
+        if E_UHD <= E_LLD:
+            raise ValueError('options.E_UHD (upper energy discriminator level, ' + str(E_UHD) + ' keV) has to be greater than '
+                             'options.E_LLD (lower level, ' + str(E_LLD) + ' keV)!')
+        # Estimation and simulation parameters
+        if not positiveInteger(self.nScatterIter):
+            raise ValueError('options.nScatterIter has to be a positive integer!')
+        if scalar(self.scatterScale) not in (0., 1.):
+            raise ValueError('options.scatterScale has to be 0 (global scaling) or 1 (per-plane scaling)!')
+        if not positiveInteger(self.coarseness_factor):
+            raise ValueError('options.coarseness_factor has to be a positive integer!')
+        if int(self.Ndist) > 0 and scalar(self.coarseness_factor) >= int(self.Ndist):
+            raise ValueError('options.coarseness_factor (' + str(int(scalar(self.coarseness_factor))) + ') has to be less than the '
+                             'number of radial bins options.Ndist (' + str(int(self.Ndist)) + ')!')
+        if not positiveInteger(self.nbr):
+            raise ValueError('options.nbr has to be a positive integer (number of scatter points is at most nbr**3)!')
+        if given(self.mu_limit) and (scalar(self.mu_limit) is None or scalar(self.mu_limit) < 0):
+            raise ValueError('options.mu_limit (lowest attenuation coefficient of the scattering material, 1/mm) has to be a finite '
+                             'scalar that is not negative (0 = the default value)!')
+        if given(self.sssDetEffExponent) and scalar(self.sssDetEffExponent) is None:
+            raise ValueError('options.sssDetEffExponent has to be a finite scalar!')
+        # The scatter estimate file: empty (off) or a file name with a supported extension (raises a ValueError otherwise)
+        from ..reconstruction.scatterSSS import _estimateFileName
+        _estimateFileName(self.sssEstimateFile)
+        # Double scatter. An unset value (None) means the default of computeRawSSS
+        if given(self.nDSSpairs) and not positiveInteger(self.nDSSpairs):
+            raise ValueError('options.nDSSpairs (double scatter pair multiplicity) has to be a positive integer!')
+        if given(self.DSSRs) and (scalar(self.DSSRs) is None or scalar(self.DSSRs) < 0):
+            raise ValueError('options.DSSRs (double scatter close-pair threshold in mm) has to be a finite scalar that is not negative!')
+        if ((given(self.DSSAngleStep) and not positiveInteger(self.DSSAngleStep))
+                or (given(self.DSSPlaneStep) and not positiveInteger(self.DSSPlaneStep))):
+            raise ValueError('options.DSSAngleStep and options.DSSPlaneStep (double scatter LOR grid steps) have to be positive integers!')
+        # The estimate is an additive term in counts. It is applied either during the reconstruction (ordinary Poisson
+        # algorithms) or by subtracting it from the measurements (options.precorrect: with
+        # options.corrections_during_reconstruction = False, and with the algorithms without an additive term)
+        precorrectDisabled = self.precorrect is not None and not self.precorrect
+        if not self.corrections_during_reconstruction and precorrectDisabled:
+            raise ValueError(name + ' cannot be applied: options.corrections_during_reconstruction is False and '
+                             'options.precorrect is False, i.e. the scatter estimate would neither be used during the reconstruction '
+                             'nor subtracted from the measurements. Set options.corrections_during_reconstruction = True, or leave '
+                             'options.precorrect unset (or True) and input the measurements without precorrections.')
+        if (self.corrections_during_reconstruction and precorrectDisabled
+                and (self.PDHG or self.PDHGL1 or self.FISTA or self.FISTAL1 or self.LSQR or self.CGLS or self.PDDY)):
+            raise ValueError(name + ' cannot be applied with the selected algorithm and options.precorrect = False: PDHG, PDHGL1, '
+                             'PDDY, FISTA, FISTAL1, LSQR and CGLS have no additive term, the scatter estimate has to be subtracted '
+                             'from the measurements. Leave options.precorrect unset (or True).')
+        # The nested reconstructions of the estimation load the normalization as any reconstruction does: a normalization file that
+        # is selected with a file dialog would be asked for in every one of them
+        if (self.normalization_correction and self.use_user_normalization and not given(self.normalization)
+                and len(str(self.normalization_datafile or '')) == 0):
+            raise ValueError(name + ' with options.use_user_normalization = True needs the normalization either in '
+                             'options.normalization or as a file in options.normalization_datafile (the file is not asked with a '
+                             'file dialog)!')
 
     def OMEGAErrorCheck(self):
         if self.CT and self.normalization_correction:
@@ -2353,6 +2578,9 @@ class projectorClass:
             if self.use_raw_data and ((self.sampling_raw % 2 > 0 and self.sampling_raw != 1) or self.sampling_raw < 0):
                 raise ValueError('Sampling rate has to be divisible by two and positive or one!')
         
+        # Single scatter simulation (SSS) based PET scatter correction checks
+        if getattr(self, 'computePETScatter', False):
+            self._checkSSSOptions()
         if self.precondTypeMeas[1] and (self.subsetType < 8 and not(self.subsetType == 4) and not(self.subsetType == 0)):
             raise ValueError('Filtering-based preconditioner only works with subset types 0, 4 and 8-11!')
         if self.CT and (self.COSEM or self.ECOSEM or self.ACOSEM or self.OSL_COSEM > 0):

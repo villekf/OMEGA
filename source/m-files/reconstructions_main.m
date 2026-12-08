@@ -63,8 +63,99 @@ else
     partitions = options.param.partitions;
 end
 
+RandProp = [];
+ScatterProp = [];
 if tyyppi < 2
     [options.param, RandProp, ScatterProp] = loadInputData(options.param);
+elseif numel(varargin) > 2
+    % The nested calls of the SSS scatter estimation (see below) do not load the data, so they are given the randoms and scatter
+    % property flags of the load: the randoms are then processed exactly as in a single reconstruction
+    RandProp = varargin{2};
+    ScatterProp = varargin{3};
+end
+
+% Single scatter simulation (SSS) based PET scatter correction. The scatter
+% sinogram is estimated with an iterative reconstruct -> simulate -> rescale
+% procedure and then reconstructed normally with the estimate applied through
+% the usual scatter correction machinery (additive during reconstruction or, with
+% options.corrections_during_reconstruction = false or the algorithms without an
+% additive term, as a precorrection subtracted from the data). The output of the
+% estimation is always the scatter sinogram itself (stored in options.param.ScatterC),
+% an additive term in counts.
+if tyyppi < 2 && isfield(options.param, 'computePETScatter') && options.param.computePETScatter
+    if options.param.verbose > 0
+        disp('Computing the PET scatter estimate with the single scatter simulation (SSS)')
+    end
+    % The SSS option checks run always here, OMEGA_error_check runs them only with errorChecking on. The data is loaded
+    % by now, i.e. list-mode, index-based and dynamic data is known
+    sssCheckOptions(options.param);
+    if options.param.scatter_correction
+        warning('Both options.scatter_correction (external scatter data) and options.computePETScatter (SSS) are enabled. The SSS estimate will overwrite the additive scatter term.')
+    end
+    % The SSS estimate is in counts and always additive. With subtract_scatter = false it would be used as a multiplicative
+    % factor of the data (corrVector)
+    if ~options.param.subtract_scatter
+        warning('options.subtract_scatter = false is not possible with the SSS scatter estimate (it is in counts, an additive term). Using options.subtract_scatter = true.')
+    end
+    options.param.subtract_scatter = true;
+    % The attenuation image may still be a file path at this point: loadCorrections,
+    % which normally loads it, only runs later. The scatter simulation samples its
+    % scatter points from that image, so load and orient it first. The loader is
+    % idempotent, so the later loadCorrections call leaves it alone.
+    options.param = loadAttenuationImage(options.param);
+    % The simulation needs the attenuation image in 1/mm. The conversion from 1/cm (options.attIncm) is made in loadCorrections,
+    % which runs after this block, so make it here, the same as there (an attenuation image, divided by ten), and clear attIncm so
+    % that loadCorrections of the nested and the final reconstruction does not divide the image a second time (the only other
+    % thing loadCorrections does to a PET attenuation image is the single precision cast).
+    if options.param.attIncm
+        options.param.vaimennus = options.param.vaimennus ./ 10;
+        options.param.attIncm = false;
+    end
+    % The estimate already includes the detector efficiency (measured units), so the nested and the final
+    % reconstruction must not multiply it with the normalization (normalize_scatter), and it is not a measured scatter
+    % sinogram that could be smoothed or variance reduced
+    if options.param.normalize_scatter || options.param.scatter_smoothing || options.param.scatter_variance_reduction
+        warning('options.normalize_scatter, options.scatter_smoothing and options.scatter_variance_reduction are ignored for the SSS scatter estimate.')
+    end
+    options.param.normalize_scatter = false;
+    options.param.scatter_smoothing = false;
+    options.param.scatter_variance_reduction = false;
+    % Algorithms without an additive term and precorrection (options.ordinaryPoisson is false) apply the randoms options
+    % (variance_reduction, randoms_smoothing) to the scatter data as well (applyScatterRandoms) unless the scatter property
+    % flags say that it has been processed already. This is not done with the ordinary Poisson algorithms, for which
+    % loadCorrections would reload the scatter data from file when the flags and the scatter_* options disagree
+    sssChk = options.param;
+    sssChk.scatter_correction = true;
+    sssChk = convertOptions(sssChk);
+    if ~sssChk.ordinaryPoisson
+        ScatterProp.smoothing = true;
+        ScatterProp.variance_reduction = true;
+    end
+    % The coordinates have to be in the natural plane order of the sinograms. With the subset types >= 8 and more than one subset
+    % projectorClass permutes the axial coordinates into the subset order (options.index), but not the transaxial ones or the data,
+    % which are permuted only later in this function (parseInputData), i.e. they are in the natural order here
+    sssX = options.x;
+    sssZ = options.z;
+    if options.param.subset_type >= 8 && options.param.subsets > 1
+        sssIndex = double(options.index(:));
+        nPlanes = double(options.param.NSinos);
+        if numel(sssIndex) ~= nPlanes || ~isequal(sort(sssIndex), (1 : nPlanes)') || mod(numel(sssZ), nPlanes) ~= 0
+            error('The plane order of the subsets (options.subset_type >= 8) could not be undone for the SSS scatter estimate!')
+        end
+        sssZ = reshape(sssZ, [], nPlanes);
+        sssZNatural = zeros(size(sssZ), 'like', sssZ);
+        sssZNatural(:, sssIndex) = sssZ;
+        sssZ = sssZNatural(:);
+    end
+    options.param.ScatterC = computePETScatterEstimate(options.param, sssX, sssZ, RandProp, ScatterProp);
+    options.param.scatter_correction = true;
+    % Prevent recursion into the scatter estimation for the final reconstruction
+    options.param.computePETScatter = false;
+    % Reconstruct with the scatter estimate applied per the user's correction
+    % settings. tyyppi = 2 keeps the already-loaded measurement data.
+    varargout = cell(1, max(nargout - 1, 0));
+    [pz, varargout{:}] = reconstructions_main(options.param, 2, RandProp, ScatterProp);
+    return
 end
 
 if options.param.L && options.param.MAP

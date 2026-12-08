@@ -4,7 +4,9 @@ function install_mex(varargin)
 % OpenCL MEX-files are optional and require additional dependencies. ROOT
 % support requires that ROOT is installed and OpenCL MEX-files require
 % OpenCL headers and library and (for some features) ArrayFire library.
-% OpenC headers and libraries as well as ArrayFire path are automatically
+% The OpenCL headers are included with OMEGA (source/cpp/CL), so only the
+% OpenCL library is needed. HIP (ROCm, HIP_PATH/ROCM_PATH) is tried before
+% CUDA. OpenCL library and ArrayFire path are automatically
 % checked from standard folders, but they can also be inputted manually.
 % Second input is the OpenCL include folder, third OpenCL library folder
 % (x64) and fourth is the ArrayFire folder (one containing include and
@@ -128,6 +130,7 @@ end
 
 af_path_include = [af_path '/include'];
 hip_path = '';
+hipFound = false;
 
 if ispc
     [~,homedir] = system('echo %userprofile%');
@@ -323,6 +326,8 @@ if ispc
     if exist([hip_path '/include/hip'],'dir') ~= 7
         hip_path = cuda_path;
     end
+    % HIP is only attempted when a ROCm root with HIP headers was found
+    hipFound = ~isempty(hip_path) && exist([hip_path '/include/hip'],'dir') == 7;
 elseif ~ismac % Linux
     if isempty(cuda_path)
         cuda_path = '/usr/local/cuda';
@@ -340,6 +345,8 @@ elseif ~ismac % Linux
     if exist([hip_path '/include/hip'],'dir') ~= 7
         hip_path = cuda_path;
     end
+    % HIP is only attempted when a ROCm root with HIP headers was found
+    hipFound = ~isempty(hip_path) && exist([hip_path '/include/hip'],'dir') == 7;
     [~,ldirA] = system('echo $HOME');
     ldir = [ldirA(1:end-1) '/arrayfire/'];
     sdir = fileparts(which('install_mex.m'));
@@ -418,7 +425,7 @@ else % Apple silicon
 end
 
 if ispc && (isempty(opencl_include_path) || isempty(opencl_lib_path))
-    warning('No OpenCL SDK detected. If one is installed, insert the paths manually by using install_mex(0, ''C:\PATH\TO\OPENCL\INCLUDE'', ''C:\PATH\TO\OPENCL\LIB\X64'')')
+    warning('No OpenCL SDK detected. The OpenCL versions of implementations 2, 3 and 5 will not be built. If an SDK is installed, insert the paths manually by using install_mex(0, ''C:\PATH\TO\OPENCL\INCLUDE'', ''C:\PATH\TO\OPENCL\LIB\X64'')')
 end
 
 folder = fileparts(which('install_mex.m'));
@@ -753,20 +760,19 @@ if (exist('OCTAVE_VERSION','builtin') == 0) && ~ismac
     %%%%%%%%%%%%%%%%%%%%%%%%% Implementations 2, 3 & 5 %%%%%%%%%%%%%%%%%%%%%%%%
     if (ispc)
         %%% Windows %%%
-        if isempty(opencl_include_path)
-            warning('No OpenCL SDK found. Implementations 2 and 3 will not be built. Use install_mex(1, ''C:/PATH/TO/OPENCL/INCLUDE'', ''C:/PATH/TO/OPENCL/LIB/X64'') to set OpenCL include and library paths.')
+        if isempty(af_path)
+            warning('ArrayFire not found on path. Implementation 2 will not be built. Use install_mex(1, [], [], ''C:/PATH/TO/ARRAYFIRE/'') to set ArrayFire path.')
         else
-            if isempty(af_path)
-                warning('ArrayFire not found on path. Implementation 2 will not be built. Use install_mex(1, [], [], ''C:/PATH/TO/ARRAYFIRE/'') to set ArrayFire path.')
-            else
-                if implementation == 0 || implementation == 2
-                    if use_CUDA
-                        if strcmp(cc.Manufacturer, 'Microsoft')
-                        elseif strcmp(cc.Manufacturer, 'Intel')
-                        else
-                            compflags = 'COMPFLAGS="$COMPFLAGS -std=c++17"';
-                            cxxflags = 'CXXFLAGS="$CXXFLAGS -Wp"';
-                        end
+            if implementation == 0 || implementation == 2
+                if use_CUDA
+                    if strcmp(cc.Manufacturer, 'Microsoft')
+                    elseif strcmp(cc.Manufacturer, 'Intel')
+                    else
+                        compflags = 'COMPFLAGS="$COMPFLAGS -std=c++17"';
+                        cxxflags = 'CXXFLAGS="$CXXFLAGS -Wp"';
+                    end
+                    hipBuilt = false;
+                    if hipFound
                         try
                             disp('Building HIP code for float data type.')
                             mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree', compflags, cxxflags, '-DMATLAB', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', ['-I ' folder], ['-I"' hip_path '/include"'], '-lafcuda', '-lamdhip64', ...
@@ -780,51 +786,72 @@ if (exist('OCTAVE_VERSION','builtin') == 0) && ~ismac
                             mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_uint8', compflags, cxxflags, '-DMATLAB', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', '-DMTYPE2', ['-I ' folder], ['-I"' hip_path '/include"'], '-lafcuda', '-lamdhip64', ...
                                 '-lhiprtc', ['-L"' af_path '/lib"'], ['-L"' hip_path '/lib"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
 
+                            disp('Building HIP SSS scatter code.')
+                            mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_SSS_matrixfree', compflags, cxxflags, '-DMATLAB', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', ['-I ' folder], ['-I"' hip_path '/include"'], '-lafcuda', '-lamdhip64', ...
+                                '-lhiprtc', ['-L"' af_path '/lib"'], ['-L"' hip_path '/lib"'], ['-I"' af_path '/include"'], [folder '/SSS_matrixfree.cpp'])
+
                             disp('Building ArrayFire_HIP_device_info.cpp')
                             mex(compiler, '-largeArrayDims', '-outdir', folder, '-output', 'ArrayFire_HIP_device_info', '-lafcuda', '-lamdhip64', ['-L"' af_path '/lib"'],['-L"' hip_path '/lib"'], ...
                                 ['-I ' folder], ['-I"' hip_path '/include"'], ['-I"' af_path '/include"'], [folder '/ArrayFire_OpenCL_device_info.cpp'])
 
                             disp('HIP support enabled')
+                            hipBuilt = true;
+                        catch ME
+                            if verbose
+                                warning('HIP build failed, building the CUDA version instead. Compiler error:')
+                                disp(ME.message)
+                            else
+                                warning('HIP build failed, building the CUDA version instead. Use install_mex(1) to see the compiler error.')
+                            end
+                        end
+                    end
+                    if ~hipBuilt
+                        try
+                            disp('Building CUDA code for float data type.')
+                            mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree', compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', ['-I ' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', ...
+                                '-lnvrtc', ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib/x64"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
+
+                            disp('Building CUDA code for uint16 data type.')
+                            mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_uint16', compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', '-DMTYPE', ['-I ' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', ...
+                                '-lnvrtc', ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib/x64"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
+
+                            disp('Building CUDA code for uint8 data type.')
+                            mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_uint8', compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', '-DMTYPE2', ['-I ' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', ...
+                                '-lnvrtc', ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib/x64"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
+
+                            disp('Building CUDA SSS scatter code.')
+                            mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_SSS_matrixfree', compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', ['-I ' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', ...
+                                '-lnvrtc', ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib/x64"'], ['-I"' af_path '/include"'], [folder '/SSS_matrixfree.cpp'])
+
+                            disp('CUDA support enabled')
                         catch
-                            try
-                                disp('Building CUDA code for float data type.')
-                                mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree', compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', ['-I ' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', ...
-                                    '-lnvrtc', ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib/x64"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
-
-                                disp('Building CUDA code for uint16 data type.')
-                                mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_uint16', compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', '-DMTYPE', ['-I ' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', ...
-                                    '-lnvrtc', ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib/x64"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
-
-                                disp('Building CUDA code for uint8 data type.')
-                                mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_uint8', compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', '-DMTYPE2', ['-I ' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', ...
-                                    '-lnvrtc', ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib/x64"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
-
-                                disp('CUDA support enabled')
-                            catch
-                                if strcmp(cc.Manufacturer, 'GNU')
-                                    warning('CUDA support is not available with MinGW. Please use Visual Studio instead.')
-                                else
-                                    warning('CUDA support not enabled')
-                                end
+                            if strcmp(cc.Manufacturer, 'GNU')
+                                warning('CUDA support is not available with MinGW. Please use Visual Studio instead.')
+                            else
+                                warning('CUDA support not enabled')
                             end
                         end
                     end
                 end
-                if strcmp(cc.Manufacturer, 'Microsoft')
-                    compflags = 'COMPFLAGS="$COMPFLAGS -DOPENCL"';
-                    cxxflags = 'CXXFLAGS="$CXXFLAGS"';
-                elseif strcmp(cc.Manufacturer, 'Intel')
-                    %                     if ispc
-                    compflags = 'COMPFLAGS="$COMPFLAGS -DOPENCL"';
-                    %                     else
-                    %                         compflags = 'COMPFLAGS="$COMPFLAGS -DOPENCL"';
-                    %                     end
-                    cxxflags = 'CXXFLAGS="$CXXFLAGS"';
+            end
+            if strcmp(cc.Manufacturer, 'Microsoft')
+                compflags = 'COMPFLAGS="$COMPFLAGS -DOPENCL"';
+                cxxflags = 'CXXFLAGS="$CXXFLAGS"';
+            elseif strcmp(cc.Manufacturer, 'Intel')
+                %                     if ispc
+                compflags = 'COMPFLAGS="$COMPFLAGS -DOPENCL"';
+                %                     else
+                %                         compflags = 'COMPFLAGS="$COMPFLAGS -DOPENCL"';
+                %                     end
+                cxxflags = 'CXXFLAGS="$CXXFLAGS"';
+            else
+                compflags = 'COMPFLAGS="$COMPFLAGS -std=c++11"';
+                cxxflags = 'CXXFLAGS="$CXXFLAGS -DOPENCL -Wno-ignored-attributes"';
+            end
+            if implementation == 0 || implementation == 2
+                if isempty(opencl_include_path)
+                    warning('No OpenCL SDK found. The OpenCL version of implementation 2 will not be built. Use install_mex(1, ''C:/PATH/TO/OPENCL/INCLUDE'', ''C:/PATH/TO/OPENCL/LIB/X64'') to set the OpenCL paths.')
                 else
-                    compflags = 'COMPFLAGS="$COMPFLAGS -std=c++11"';
-                    cxxflags = 'CXXFLAGS="$CXXFLAGS -DOPENCL -Wno-ignored-attributes"';
-                end
-                if implementation == 0 || implementation == 2
                     try
                         %%%%%%%%%%%%%%%%%%%%%% Implementation 2 %%%%%%%%%%%%%%%%%%%%%%%
                         disp('Building OpenCL code for float data type.')
@@ -838,6 +865,10 @@ if (exist('OCTAVE_VERSION','builtin') == 0) && ~ismac
                         disp('Building OpenCL code for uint8 data type.')
                         mex(compiler, complexFlag, '-outdir', folder, '-output', 'OpenCL_matrixfree_uint8', ['-I ' folder], ['-I"' opencl_include_path '"'], compflags, cxxflags, '-DMATLAB', '-DAF', '-DMTYPE2', '-lafopencl', '-lOpenCL', ['-L"' af_path '/lib"'],...
                             ['-L"' opencl_lib_path '"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
+
+                        disp('Building OpenCL SSS scatter code.')
+                        mex(compiler, complexFlag, '-outdir', folder, '-output', 'SSS_matrixfree', ['-I ' folder], ['-I"' opencl_include_path '"'], compflags, cxxflags, '-DMATLAB', '-DAF', '-lafopencl', '-lOpenCL', ['-L"' af_path '/lib"'],...
+                            ['-L"' opencl_lib_path '"'], ['-I"' af_path '/include"'], [folder '/SSS_matrixfree.cpp'])
 
                         disp('Building ArrayFire_OpenCL_device_info.cpp')
                         mex(compiler, '-largeArrayDims', '-outdir', folder, '-lafopencl', '-lOpenCL', ['-L"' af_path '/lib"'],['-L"' opencl_lib_path '"'], ...
@@ -863,52 +894,56 @@ if (exist('OCTAVE_VERSION','builtin') == 0) && ~ismac
                         end
                     end
                 end
-                if implementation == 0 || implementation == 2
-                    if strcmp(cc.Manufacturer, 'Microsoft')
-                        compflags = 'COMPFLAGS="$COMPFLAGS /openmp -DCPU"';
-                        cxxflags = 'CXXFLAGS="$CXXFLAGS"';
-                    elseif strcmp(cc.Manufacturer, 'Intel')
-                        if ispc
-                            compflags = 'COMPFLAGS="$COMPFLAGS /Qopenmp -DCPU"';
-                        else
-                            compflags = 'COMPFLAGS="$COMPFLAGS -qopenmp -DCPU"';
-                        end
-                        cxxflags = 'CXXFLAGS="$CXXFLAGS"';
+            end
+            if implementation == 0 || implementation == 2
+                if strcmp(cc.Manufacturer, 'Microsoft')
+                    compflags = 'COMPFLAGS="$COMPFLAGS /openmp -DCPU"';
+                    cxxflags = 'CXXFLAGS="$CXXFLAGS"';
+                elseif strcmp(cc.Manufacturer, 'Intel')
+                    if ispc
+                        compflags = 'COMPFLAGS="$COMPFLAGS /Qopenmp -DCPU"';
                     else
-                        compflags = 'COMPFLAGS="$COMPFLAGS -std=c++11"';
-                        cxxflags = 'CXXFLAGS="$CXXFLAGS -fopenmp -DCPU -Wno-ignored-attributes"';
+                        compflags = 'COMPFLAGS="$COMPFLAGS -qopenmp -DCPU"';
                     end
-                    try
-                        %%%%%%%%%%%%%%%%%%%%%% Implementation 2 %%%%%%%%%%%%%%%%%%%%%%%
-                        mex(compiler, complexFlag, '-outdir', folder, '-output', 'CPU_matrixfree', ['-L' OMPPath], OMPh, OMPLib, LPLib, ['-I ' folder], compflags, cxxflags, '-DMATLAB', '-DAF', '-lafcpu', ['-L"' af_path '/lib"'],...
-                            ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
+                    cxxflags = 'CXXFLAGS="$CXXFLAGS"';
+                else
+                    compflags = 'COMPFLAGS="$COMPFLAGS -std=c++11"';
+                    cxxflags = 'CXXFLAGS="$CXXFLAGS -fopenmp -DCPU -Wno-ignored-attributes"';
+                end
+                try
+                    %%%%%%%%%%%%%%%%%%%%%% Implementation 2 %%%%%%%%%%%%%%%%%%%%%%%
+                    mex(compiler, complexFlag, '-outdir', folder, '-output', 'CPU_matrixfree', ['-L' OMPPath], OMPh, OMPLib, LPLib, ['-I ' folder], compflags, cxxflags, '-DMATLAB', '-DAF', '-lafcpu', ['-L"' af_path '/lib"'],...
+                        ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
 
-                        disp('Implementation 2 built with CPU support')
-                    catch ME
-                        if verbose
-                            warning('Unable to build CPU support for implementation 2! Compiler error:');
-                            disp(ME.message)
+                    disp('Implementation 2 built with CPU support')
+                catch ME
+                    if verbose
+                        warning('Unable to build CPU support for implementation 2! Compiler error:');
+                        disp(ME.message)
+                    else
+                        if strcmp(cc.Manufacturer, 'GNU')
+                            warning(['Implementation 2 support with MinGW compiler requires ArrayFire to be compiled from source with MinGW. Compiler error is shown with install_mex(1).'...
+                                'If you do not need implementation 2 (matrix free OpenCL with ArrayFire) ignore this warning. If you compiled ArrayFire with MinGW, add the path manually by using '...
+                                'install_mex(0, ''C:/PATH/TO/OPENCL/INCLUDE'', ''C:/PATH/TO/OPENCL/LIB/X64'', ''C:/PATH/TO/ARRAYFIRE/V3'')'])
                         else
-                            if strcmp(cc.Manufacturer, 'GNU')
-                                warning(['Implementation 2 support with MinGW compiler requires ArrayFire to be compiled from source with MinGW. Compiler error is shown with install_mex(1).'...
-                                    'If you do not need implementation 2 (matrix free OpenCL with ArrayFire) ignore this warning. If you compiled ArrayFire with MinGW, add the path manually by using '...
-                                    'install_mex(0, ''C:/PATH/TO/OPENCL/INCLUDE'', ''C:/PATH/TO/OPENCL/LIB/X64'', ''C:/PATH/TO/ARRAYFIRE/V3'')'])
-                            else
-                                warning(['Unable to build CPU support for implementation 2! Compiler error is shown with install_mex(1). If ArrayFire has been installed in a non-standard path, it can be added manually '...
-                                    'by using install_mex(0, '''', '''', ''C:/PATH/TO/ARRAYFIRE/V3'')']);
-                            end
+                            warning(['Unable to build CPU support for implementation 2! Compiler error is shown with install_mex(1). If ArrayFire has been installed in a non-standard path, it can be added manually '...
+                                'by using install_mex(0, '''', '''', ''C:/PATH/TO/ARRAYFIRE/V3'')']);
                         end
                     end
                 end
             end
-            if implementation == 0 || implementation == 3
-                if strcmp(cc.Manufacturer, 'Microsoft')
-                    cxxflags = 'CXXFLAGS="$CXXFLAGS"';
-                elseif strcmp(cc.Manufacturer, 'Intel')
-                    cxxflags = 'CXXFLAGS="$CXXFLAGS"';
-                else
-                    cxxflags = 'CXXFLAGS="$CXXFLAGS -Wno-ignored-attributes"';
-                end
+        end
+        if implementation == 0 || implementation == 3
+            if strcmp(cc.Manufacturer, 'Microsoft')
+                cxxflags = 'CXXFLAGS="$CXXFLAGS"';
+            elseif strcmp(cc.Manufacturer, 'Intel')
+                cxxflags = 'CXXFLAGS="$CXXFLAGS"';
+            else
+                cxxflags = 'CXXFLAGS="$CXXFLAGS -Wno-ignored-attributes"';
+            end
+            if isempty(opencl_include_path)
+                warning('No OpenCL SDK found. Implementations 3 and 5 (OpenCL) will not be built. Use install_mex(1, ''C:/PATH/TO/OPENCL/INCLUDE'', ''C:/PATH/TO/OPENCL/LIB/X64'') to set the OpenCL paths.')
+            else
                 try
                     %%%%%%%%%%%%%%%%%%%%%%%%% Implementation 3 %%%%%%%%%%%%%%%%%%%%%%%%
                     mex(compiler, '-largeArrayDims', '-outdir', folder, cxxflags, '-lOpenCL', ['-L"' opencl_lib_path '"'], ['-I ' folder], ...
@@ -931,36 +966,36 @@ if (exist('OCTAVE_VERSION','builtin') == 0) && ~ismac
                             'install_mex(0, ''C:\PATH\TO\OPENCL\INCLUDE'', ''C:\PATH\TO\OPENCL\LIB\X64'')']);
                     end
                 end
-                if use_CUDA
-                    try
-                        %%%%%%%%%%%%%%%%%%%%%%%%% Implementation 5 (CUDA, gpuArray) %%%%%%%%%%%%%%%%%%%%%%%%
-                        % MATLAB's mxGPU library was renamed across releases: gpu -> gpumexbinder.
-                        % Pick whichever this installation actually ships.
-                        gpuLibPath = fullfile(matlabroot, 'extern', 'lib', computer('arch'), 'microsoft');
-                        if exist(fullfile(gpuLibPath, 'gpumexbinder.lib'), 'file') == 2
-                            gpuLib = '-lgpumexbinder';
-                        elseif exist(fullfile(gpuLibPath, 'gpu.lib'), 'file') == 2
-                            gpuLib = '-lgpu';
-                        else
-                            gpuLib = '-lmwgpu';
-                        end
-                        mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_multi_gpu', cxxflags, ...
-                            '-DMATLAB', '-DCUDA', '-DMATLABGPU', ['-I ' folder], ['-I"' cuda_path '/include"'], ...
-                            ['-I"' fullfile(matlabroot,'toolbox','parallel','gpu','extern','include') '"'], ...
-                            '-lcuda', '-lnvrtc', '-lcudart', gpuLib, ['-L"' cuda_path '/lib/x64"'], ...
-                            ['-L"' fullfile(matlabroot,'extern','lib',computer('arch'),'microsoft') '"'], ...
-                            [folder '/OpenCL_matrixfree_multi_gpu.cpp'])
+            end
+            if use_CUDA
+                try
+                    %%%%%%%%%%%%%%%%%%%%%%%%% Implementation 5 (CUDA, gpuArray) %%%%%%%%%%%%%%%%%%%%%%%%
+                    % MATLAB's mxGPU library was renamed across releases: gpu -> gpumexbinder.
+                    % Pick whichever this installation actually ships.
+                    gpuLibPath = fullfile(matlabroot, 'extern', 'lib', computer('arch'), 'microsoft');
+                    if exist(fullfile(gpuLibPath, 'gpumexbinder.lib'), 'file') == 2
+                        gpuLib = '-lgpumexbinder';
+                    elseif exist(fullfile(gpuLibPath, 'gpu.lib'), 'file') == 2
+                        gpuLib = '-lgpu';
+                    else
+                        gpuLib = '-lmwgpu';
+                    end
+                    mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_multi_gpu', cxxflags, ...
+                        '-DMATLAB', '-DCUDA', '-DMATLABGPU', ['-I ' folder], ['-I"' cuda_path '/include"'], ...
+                        ['-I"' fullfile(matlabroot,'toolbox','parallel','gpu','extern','include') '"'], ...
+                        '-lcuda', '-lnvrtc', '-lcudart', gpuLib, ['-L"' cuda_path '/lib/x64"'], ...
+                        ['-L"' fullfile(matlabroot,'extern','lib',computer('arch'),'microsoft') '"'], ...
+                        [folder '/OpenCL_matrixfree_multi_gpu.cpp'])
 
-                        disp('Implementation 5 built with CUDA and gpuArray support')
-                    catch ME
-                        if verbose
-                            warning('Unable to build CUDA support for implementation 5 (gpuArray)! Compiler error:');
-                            disp(ME.message)
-                        else
-                            warning(['Unable to build CUDA support for implementation 5 (gpuArray)! Implementation 5 will still work with OpenCL, '...
-                                'but will not accept gpuArray inputs. Compiler error is shown with install_mex(1). If the CUDA toolkit has been installed '...
-                                'in a non-standard path, it can be added manually by using install_mex(0, [], [], [], [], true, ''C:\PATH\TO\CUDA'')']);
-                        end
+                    disp('Implementation 5 built with CUDA and gpuArray support')
+                catch ME
+                    if verbose
+                        warning('Unable to build CUDA support for implementation 5 (gpuArray)! Compiler error:');
+                        disp(ME.message)
+                    else
+                        warning(['Unable to build CUDA support for implementation 5 (gpuArray)! Implementation 5 will still work with OpenCL, '...
+                            'but will not accept gpuArray inputs. Compiler error is shown with install_mex(1). If the CUDA toolkit has been installed '...
+                            'in a non-standard path, it can be added manually by using install_mex(0, [], [], [], [], true, ''C:\PATH\TO\CUDA'')']);
                     end
                 end
             end
@@ -971,25 +1006,41 @@ if (exist('OCTAVE_VERSION','builtin') == 0) && ~ismac
             if use_CUDA
                 compflags = 'COMPFLAGS="$COMPFLAGS -std=c++17"';
                 cxxflags = 'CXXFLAGS="$CXXFLAGS -w"';
-				try
-					disp('Building HIP code for float data type.')
-					mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree', ldflags, compflags, cxxflags, '-DMATLAB', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', ['-I"' folder '"'], ['-I"' hip_path '/include"'], '-lafcuda', '-lamdhip64', ...
-						'-lhiprtc', ['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'], ['-L"' hip_path '/lib"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
+				hipBuilt = false;
+				if hipFound
+					try
+						disp('Building HIP code for float data type.')
+						mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree', ldflags, compflags, cxxflags, '-DMATLAB', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', ['-I"' folder '"'], ['-I"' hip_path '/include"'], '-lafcuda', '-lamdhip64', ...
+							'-lhiprtc', ['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'], ['-L"' hip_path '/lib"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
 
-					disp('Building HIP code for uint16 data type.')
-					mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_uint16', ldflags, compflags, cxxflags, '-DMATLAB', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', '-DMTYPE', ['-I"' folder '"'], ['-I"' hip_path '/include"'], '-lafcuda', '-lamdhip64', ...
-						'-lhiprtc', ['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'], ['-L"' hip_path '/lib"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
+						disp('Building HIP code for uint16 data type.')
+						mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_uint16', ldflags, compflags, cxxflags, '-DMATLAB', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', '-DMTYPE', ['-I"' folder '"'], ['-I"' hip_path '/include"'], '-lafcuda', '-lamdhip64', ...
+							'-lhiprtc', ['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'], ['-L"' hip_path '/lib"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
 
-					disp('Building HIP code for uint8 data type.')
-					mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_uint8', ldflags, compflags, cxxflags, '-DMATLAB', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', '-DMTYPE2', ['-I"' folder '"'], ['-I"' hip_path '/include"'], '-lafcuda', '-lamdhip64', ...
-						'-lhiprtc', ['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'], ['-L"' hip_path '/lib"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
+						disp('Building HIP code for uint8 data type.')
+						mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_uint8', ldflags, compflags, cxxflags, '-DMATLAB', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', '-DMTYPE2', ['-I"' folder '"'], ['-I"' hip_path '/include"'], '-lafcuda', '-lamdhip64', ...
+							'-lhiprtc', ['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'], ['-L"' hip_path '/lib"'], ['-I"' af_path '/include"'], [folder '/OpenCL_matrixfree.cpp'])
 
-					disp('Building ArrayFire_HIP_device_info.cpp')
-					mex(compiler, '-largeArrayDims', '-outdir', folder, '-output', 'ArrayFire_HIP_device_info', '-lafcuda', '-lamdhip64', ['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'],['-L"' hip_path '/lib"'], ...
-						['-I"' folder '"'], ['-I"' hip_path '/include"'], ['-I"' af_path '/include"'], [folder '/ArrayFire_OpenCL_device_info.cpp'])
+						disp('Building HIP SSS scatter code.')
+						mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_SSS_matrixfree', ldflags, compflags, cxxflags, '-DMATLAB', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', ['-I ' folder], ['-I"' hip_path '/include"'], '-lafcuda', '-lamdhip64', ...
+							'-lhiprtc', ['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'], ['-L"' hip_path '/lib"'], ['-I"' af_path '/include"'], [folder '/SSS_matrixfree.cpp'])
 
-					disp('HIP support enabled')
-				catch
+						disp('Building ArrayFire_HIP_device_info.cpp')
+						mex(compiler, '-largeArrayDims', '-outdir', folder, '-output', 'ArrayFire_HIP_device_info', '-lafcuda', '-lamdhip64', ['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'],['-L"' hip_path '/lib"'], ...
+							['-I"' folder '"'], ['-I"' hip_path '/include"'], ['-I"' af_path '/include"'], [folder '/ArrayFire_OpenCL_device_info.cpp'])
+
+						disp('HIP support enabled')
+						hipBuilt = true;
+					catch ME
+						if verbose
+							warning('HIP build failed, building the CUDA version instead. Compiler error:')
+							disp(ME.message)
+						else
+							warning('HIP build failed, building the CUDA version instead. Use install_mex(1) to see the compiler error.')
+						end
+					end
+				end
+				if ~hipBuilt
 					try
 						disp('Building CUDA code for float data type.')
 						mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree', ldflags, compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', ['-I' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', '-lnvrtc', ...
@@ -1003,6 +1054,10 @@ if (exist('OCTAVE_VERSION','builtin') == 0) && ~ismac
 						mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_matrixfree_uint8', ldflags, compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', '-DMTYPE2', ['-I' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', '-lnvrtc', ...
 							['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib64"'], ['-I' af_path_include], [folder '/OpenCL_matrixfree.cpp']);
 
+						disp('Building CUDA SSS scatter code.')
+						mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_SSS_matrixfree', ldflags, compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', ['-I' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', '-lnvrtc', ...
+							['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib64"'], ['-I' af_path_include], [folder '/SSS_matrixfree.cpp']);
+
 						disp('CUDA support enabled')
 					catch ME
 						warning('CUDA support not enabled')
@@ -1010,7 +1065,7 @@ if (exist('OCTAVE_VERSION','builtin') == 0) && ~ismac
 							disp(ME.message)
 						end
 					end
-               end
+				end
             end
         end
         if strcmp(cc.Manufacturer, 'Microsoft')
@@ -1052,6 +1107,12 @@ if (exist('OCTAVE_VERSION','builtin') == 0) && ~ismac
                     ['-L"' cuda_path '/lib64"'], ['-L"' opencl_lib_path '"'], '-L/opt/amdgpu-pro/lib64', '-L/opt/AMDAPPSDK-3.0/lib/x86_64', ['-I"' folder '"'], ...
                     ['-I' af_path_include], ['-I"' cuda_path '/include"'], ['-I"' opencl_include_path '"'], '-I/opt/AMDAPPSDK-3.0/include', ...
                     [folder '/OpenCL_matrixfree.cpp'])
+
+                disp('Building OpenCL SSS scatter code.')
+                mex(compiler, complexFlag, '-outdir', folder, '-output', 'SSS_matrixfree', ldflags, compflags, cxxflags, '-DMATLAB', '-DOPENCL', '-DAF', '-lafopencl', cxxlib, ['-L' af_path '/lib64'], ['-L"' af_path '/lib"'], ...
+                    ['-L"' cuda_path '/lib64"'], ['-L"' opencl_lib_path '"'], '-L/opt/amdgpu-pro/lib64', '-L/opt/AMDAPPSDK-3.0/lib/x86_64', ['-I ' folder], ...
+                    ['-I' af_path_include], ['-I"' cuda_path '/include"'], ['-I"' opencl_include_path '"'], '-I/opt/AMDAPPSDK-3.0/include', ...
+                    [folder '/SSS_matrixfree.cpp'])
                 disp('OpenCL support enabled')
             catch ME
                 if verbose
