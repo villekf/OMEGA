@@ -634,6 +634,11 @@ Bug fixes:
 - PDHG, PDHG-KL, PDHG-L1, FISTA and FISTA-L1 with the image-based filtering preconditioner (the sixth element of ```options.precondTypeImage```) and a user-given ```options.tauCP``` used a zero step size after the filtering iterations (```options.filteringIterations```), so the image no longer changed. The given ```options.tauCP``` is now used after the filtering (implementation 2, MATLAB and Python)
 - A scalar ```options.lambdaFiltered``` (or fewer values than ```options.Niter```) was read past its end with implementation 2 and failed with an indexing error with implementations 1, 4 and 5. A scalar is now expanded into a decreasing sequence in the same way as a scalar ```options.lambda```, and fewer values than iterations give an error (MATLAB and Python)
 - The fused PDHG step (```options.fastPDHG```) with the TV prior (standard TV and SATV) used ```options.epps``` as the TV smoothing parameter instead of ```options.TVsmoothing```, so its result differed from the non-fused path (about 0.7 % with the default values). It now uses ```options.TVsmoothing``` and matches the non-fused path (implementation 2)
+- ```install_mex``` (MATLAB, Windows) no longer requires an OpenCL SDK to build the HIP, CUDA and CPU versions of implementation 2 and the CUDA (gpuArray) version of implementation 5; without an OpenCL SDK only the OpenCL builds are skipped (with a warning)
+- ```install_mex``` tries the HIP build only when ROCm (```HIP_PATH```/```ROCM_PATH``` or the default install folder) is found, and shows a warning (with the compiler error when ```install_mex(1)```) when the HIP build fails and the CUDA version is built instead
+- Python: ```compileOMEGA``` accepts the paths as a list (```compileOMEGA(['-A', '/path/to/arrayfire'])```) or as a string, and no longer reads the command line arguments of the Python process, which failed in IPython, Jupyter and Spyder
+- ```compile.py```: the ```-O``` OpenCL path also accepts SDKs with the library in ```lib/x86_64``` or ```lib``` (Windows) and ```lib64``` (Linux)
+- ```compile.py``` (macOS): links against the ArrayFire Metal backend (```libafmetal```) as ```install_mex``` does, checks that it exists and finds ```Metal.hpp``` in the same locations as ```install_mex``` (```METALCPP_INCLUDE_PATH```, ```source/cpp```, ```~/Documents/metal-cpp/include```)
 
 ## OMEGA v2.2.0
 
