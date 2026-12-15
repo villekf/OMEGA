@@ -9,8 +9,6 @@ Open-source multi-dimensional tomographic reconstruction software for MATLAB, GN
 - [Getting started](#getting-started)
 - [System requirements](#system-requirements)
 - [Installation](#installation)
-    - [Windows / Linux](#windows--linux)
-    - [MacOS](#MacOS)
 - [Additional and upcoming features](#additional-and-upcoming-features)
     - [Independent functions](#independent-functions)
     - [Upcoming features](#upcoming-features)
@@ -101,7 +99,7 @@ The software has been tested with MATLAB versions 2022a, 2023b, 2024a, 2024b and
 
 A C++11 compiler is required when manually compiling. On Windows, [Visual Studio](https://visualstudio.microsoft.com/) 2019 or 2022 is recommended with "Desktop development with C++", no other options are required. On Linux, use the g++ compiler that comes with your distribution whenever possible. Note that MATLAB only supports certain compiler versions, so please check the [supported compilers table](https://www.mathworks.com/support/requirements/supported-compilers-linux.html). On MacOS, [Xcode](https://apps.apple.com/us/app/xcode/id497799835?mt=12) should be used.
 
-OpenCL functionality requires OpenCL libraries and an OpenCL 1.2 (or higher) compatible device. CUDA functionality requires CUDA libraries and a device with compute capability of 2.0 (or higher). [ArrayFire](https://arrayfire.com/binaries/) libraries are recommended for MATLAB, and required for Python.
+OpenCL functionality requires an OpenCL 1.2 (or higher) compatible device and driver, the OpenCL headers are bundled with OMEGA, but building requires the OpenCL library. CUDA functionality requires the CUDA toolkit and a CUDA-capable device. HIP (AMD GPUs) requires ROCm 7.0 or newer. On MacOS only Metal is supported (Apple Silicon). [ArrayFire](https://arrayfire.com/binaries/) libraries are required for the built-in algorithms (implementation 2) in MATLAB, Octave and Python. Python custom algorithms with the projection operators do not need ArrayFire.
 
 The following third-party MATLAB codes are NOT required, but can be useful in certain specialized cases as they can be optionally used:
 - [Shuffle](https://www.mathworks.com/matlabcentral/fileexchange/27076-shuffle), used for random subset sampling
@@ -110,118 +108,22 @@ The following third-party MATLAB codes are NOT required, but can be useful in ce
 
 ## Installation
 
-### Windows / Linux
+For detailed installation instructions and troubleshooting, see the [installation page](https://omega-doc.readthedocs.io/latest/installation.html).
 
-For additional install help, see [installation help](https://omega-doc.readthedocs.io/latest/installation.html).
+**Precompiled binaries.** Precompiled libraries are included in the pip package (`pip install omegatomo`, no MacOS binaries), in the MATLAB toolbox file and in the [releases](https://github.com/villekf/OMEGA/releases). If they work, no compiler is needed, only the GPU driver (OpenCL/CUDA/HIP runtime) and, for the built-in algorithms (implementation 2), ArrayFire.
 
-As a first step you should install either OpenCL (install either https://github.com/GPUOpen-LibrariesAndSDKs/OCL-SDK/releases/tag/1.0 for Windows or in Linux use `sudo apt install ocl-icd-opencl-dev`) or [CUDA](https://developer.nvidia.com/cuda-downloads), and then [ArrayFire](https://arrayfire.com/binaries/). See more details in the above link or below.
+**Manual build.** In MATLAB/Octave, add the OMEGA folder and subfolders to the path (done automatically with the toolbox) and run `install_mex`; possible errors can be seen with `install_mex(1)`. For Python, run `compile.py` in `/path/to/OMEGA/source/Python` (with pip, `from omegatomo.util.compile import compileOMEGA; compileOMEGA()`, paths e.g. `compileOMEGA(['-A', '/path/to/arrayfire'])`). The ArrayFire, OpenCL, CUDA and ROOT locations can be set manually with `install_mex(0, OpenCL_include_path, OpenCL_lib_path, AF_PATH, ROOT_PATH)` and `python compile.py -A /path/to/arrayfire -O /path/to/OpenCL -R /path/to/ROOT`. A C++ compiler is required (Visual Studio on Windows, g++ on Linux, Xcode on MacOS).
 
-Pre-built libraries are supplied in the [releases](https://github.com/villekf/OMEGA/releases), however, you can also manually compile everything. Python pip version and MATLAB toolbox contain prebuilt libraries, which should work in most cases.
+**GPU backends.**
+- OpenCL: the headers are bundled, you only need the OpenCL library (e.g. `sudo apt install ocl-icd-opencl-dev` on Ubuntu, any OpenCL SDK such as the CUDA toolkit on Windows) and a driver/OpenCL runtime for your device.
+- CUDA: requires the [CUDA toolkit](https://developer.nvidia.com/cuda-downloads).
+- HIP (AMD GPUs): requires ROCm 7.0 or newer and ArrayFire built from the [experimental/hip branch](https://github.com/arrayfire/arrayfire/tree/experimental/hip). HIP is tried before CUDA (if a ROCm root is found; a warning is shown if the HIP build fails and CUDA is built instead) and uses the same file names and options (e.g. `options.use_CUDA = true`).
+- Metal (MacOS only): requires Xcode, the single-header [metal-cpp](https://developer.apple.com/metal/cpp/) `Metal.hpp` (set `METALCPP_INCLUDE_PATH` to its folder) and ArrayFire built from the [experimental/metal branch](https://github.com/arrayfire/arrayfire/tree/experimental/metal). These instructions are initial and may change.
 
-**All library paths needs to be on system path when running the mex-files or Python scripts or otherwise the required libraries will not be found. This means ArrayFire and OpenCL and/or CUDA.**
-
-Read the below part only if you encounter issues or are using Octave:
-
-For manual compilation you're going to need a C++ compiler in order to compile the MEX-files/libraries and use this software. Visual Studio and GCC have been tested to work and are recommended depending on your platform (Visual Studio in Windows, GCC in Linux, clang should work in MacOS). Specifically, Visual Studio 2019 and 2022 have been tested to work in Windows 10 and as well as g++ 9.3 and g++ 10.5 on Ubuntu 22.04. MinGW++ also works though it is unable to compile ArrayFire OpenCL reconstructions (implementation 2) in Windows by default. Octave supports only MinGW++ in Windows and as such implementation 2 in Windows is only supported if you manually compile ArrayFire from source with MinGW (for instructions, see [here](https://github.com/villekf/OMEGA/wiki/Building-ArrayFire-with-Mingw-on-Windows)).
-
-MinGW++ for MATLAB can be downloaded from [here](https://se.mathworks.com/matlabcentral/fileexchange/52848-matlab-support-for-mingw-w64-c-c-compiler).
-
-Visual Studio can be downloaded from [here](https://visualstudio.microsoft.com/). For Visual studio you'll only need "Desktop development with C++".
-
-On Ubuntu you can install g++ with `sudo apt install build-essential`.
-
-To install the OMEGA software, either simply extract the release/master package, download the MATLAB toolbox file from [releases](https://github.com/villekf/OMEGA/releases) (`OMEGA.-.Open-source.MATLAB.emission.tomography.software.mltbx`, MATLAB only), install for Python through pip (`pip install omegatomo`), or obtain the source code through git:  
-`git clone https://github.com/villekf/OMEGA`
-and then add the OMEGA folder and subfolders to MATLAB/Octave path (this is done automatically if you install with the mltbx-file) or /path/to/OMEGA/source/Python to PYTHONPATH (this step is not required when installing through pip). 
-Finally, run `install_mex` in the source folder to build the necessary MEX-files or compile.py with Python. ROOT, OpenCL and CUDA support will be installed, if the corresponding files are found. 
-Possible compilation errors can be seen with `install_mex(1)`. OpenCL include and library paths, ArrayFire path and ROOT path can also be set manually with 
-`install_mex(0, OpenCL_include_path, OpenCL_lib_path, AF_PATH, ROOT_PATH)`. `OpenCL_include_path` should be the folder where `cl.h` is located, `OpenCL_lib_path` the folder where `OpenCL.lib/libOpenCL.so` (Windows/Linux) is located, 
-`AF_PATH` the path to ArrayFire installation location and `ROOT_PATH` to ROOT installation location. For Python the paths can be input with "python compile.py -R /path/to/ROOT -A /path/to/arrayfire -O /path/to/OpenCL".
-
-Certain features on Octave (such as normalization calculation) require packages io and statistics. You can install them from the Octave user interface with the following commands (io has to be installed first):
-
-`pkg install -forge io`
-
-`pkg install -forge statistics`
-
-and then you need to load the statistics package:
-
-`pkg load statistics`
-
-Python only requires NumPy (1.20 or newer), though to load mat-files you need `pymatreader` and for multi-resolution reconstruction `scikit-image`.
-
-In order to enable OpenCL support (implementations 2 and 3), you're going to need an OpenCL SDK/library and (for implementation 2) ArrayFire (see below). 
-in Linux you can alternatively just install the OpenCL headers and library. Below examples are for Ubuntu, but the packages should exist for other distros as well.
-
-Headers (required only when manually building):
-`sudo apt-get install opencl-headers`
-
-and then the library:  
-`sudo apt-get install ocl-icd-opencl-dev`
-
-Alternative libraries in case the above one fails:
-`sudo apt-get install nvidia-opencl-dev`
-or
-`sudo apt-get install intel-opencl-icd`
-
-In case the above doesn't work or you use Windows then you need to obtain an OpenCL SDK. The SDK can be any (or all) of the following: CUDA Toolkit, Intel OpenCL SDK, OCL-SDK, AMD APP SDK (see below for links). 
-On all cases, the OpenCL library and header files (only when manually building) need to be on your system's PATH. By default, the install_mex-file assumes that you have installed CUDA toolkit (Linux and Windows), 
-AMD APP SDK v3.0 (Linux and Windows), OCL-SDK (Windows), AMD GPU Pro drivers (Linux) or Intel SDK (Linux and Windows). If you get an error message like "CL/cl.h: No such file or directory", the headers could not be found. 
-You can manually add custom OpenCL paths with `install_mex(0, '/path/to/cl.h', '/path/to/libOpenCL.so')`. On Ubuntu you can use command `find / -iname cl.h 2>/dev/null` to find the required cl.h file and 
-`find / -iname libOpenCL.so 2>/dev/null` to find the required library file. See `install_mex.m` for further details. `compile.py` functions similarly.
-
-CUDA functionality requires CUDA toolkit.
-
-Links:  
-https://developer.nvidia.com/cuda-toolkit  
-https://github.com/GPUOpen-LibrariesAndSDKs/OCL-SDK/releases  
-https://github.com/KhronosGroup/OpenCL-SDK (for this, you'll need to extract the contents and make sure they can be found by either MATLAB/Octave or Python)
-
-Once you have the header and library files, you need drivers/OpenCL runtimes for your device(s). If you have GPUs/APUs then simply having the vendor drivers should be enough. 
-For Intel CPUs without an integrated GPU you need CPU runtimes (see the link below). 
-
-For AMD CPUs you need to use PoCL http://portablecl.org/ or try the Intel runtimes (link below). Note that PoCL can be used for Intel CPUs as well.
-
-Intel runtimes can be found here:
-https://software.intel.com/en-us/articles/opencl-drivers
-
-
-This software also uses ArrayFire library for the GPU/OpenCL implementation. You can find AF binaries from here:  
-https://arrayfire.com/binaries
-and the source code from here:  
-https://github.com/arrayfire/arrayfire
-
-Installing/building ArrayFire to the default location (`C:\Program Files\ArrayFire` in Windows, `/opt/arrayfire/` in Linux/MacOS) should cause `install_mex` and `compile.py` to automatically locate everything. 
-However, in both cases you need to add the library paths to the system PATH. In Windows you will be prompted for this during the installation, for Linux you need to add `/opt/arrayfire/lib` or 
-`/opt/arrayfire/lib64` (depending which exists) to the library path (e.g. `sudo ldconfig /opt/arrayfire/lib64/` or `export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/opt/arrayfire/lib64` if you don't have sudo permissions). 
-Alternatively, in Linux, you can also build/install ArrayFire directly into the `/usr/local/` folder.
-
-Using CUDA code instead of OpenCL requires the CUDA toolkit. On both cases the CUDA folder should be on the system path. `install_mex` and `compile.py` always attempts to build the CUDA code as well so no 
-additional input is required from the user if all the header and library data is found. By default `install_mex` and `compile.py` looks for CUDA in `/usr/local/cuda/` in Linux. 
-In Windows, CUDA location is determined from the environmental variables (PATH).
-
-For additional install help, see [installation help](https://omega-doc.readthedocs.io/latest/installation.html).
+**ArrayFire.** Binaries can be downloaded from https://arrayfire.com/binaries. Installing to the default location (`C:\Program Files\ArrayFire` on Windows, `/opt/arrayfire/` on Linux/MacOS) lets `install_mex` and `compile.py` find it automatically. The library path must be on the system path: on Windows the installer prompts for this, on Linux add `/opt/arrayfire/lib64` (or `lib`) to `LD_LIBRARY_PATH` or run `sudo ldconfig /opt/arrayfire/lib64/`.
 
 Portions of version 2 were tested with the following GPUs: Nvidia Tesla A100, AMD Instinct MI100, Nvidia Tesla P100, Nvidia Tesla M40, Nvidia GeForce RTX 4060, Nvidia GeForce RTX 4090, AMD Radeon 7900 XT, Nvidia Titan RTX, Nvidia Quadro A6000 Ada, and Intel Arc A380.
 All the GPUs were tested on Linux except AMD Radeon 7900 XT which was tested on Windows.
-
-### MacOS
-
-For installation on MacOS you need Xcode. For Metal support you also need the single-header version of metal-cpp. A good location for the header is `~/Documents/metal-cpp/include/Metal.hpp`; set the `METALCPP_INCLUDE_PATH` environment variable to the folder containing `Metal.hpp`, for example:
-
-```bash
-export METALCPP_INCLUDE_PATH="$HOME/Documents/metal-cpp/include"
-```
-
-If MATLAB is launched outside the shell environment, you can also set it inside MATLAB before running `install_mex`:
-
-```matlab
-setenv('METALCPP_INCLUDE_PATH', fullfile(getenv('HOME'), 'Documents', 'metal-cpp', 'include'))
-```
-
-For backwards compatibility, `install_mex` also checks `source/cpp/Metal.hpp`, but using `METALCPP_INCLUDE_PATH` keeps the external metal-cpp header separate from the OMEGA source tree. 
-
-ArrayFire-based Metal reconstructions require ArrayFire binaries with Metal backend support. That support is not included in the ArrayFire mainline releases; the source code can be downloaded from [https://github.com/arrayfire/arrayfire/tree/experimental/metal](https://github.com/arrayfire/arrayfire/tree/experimental/metal). A good location to install the compiled source is `/opt/arrayfire`.
 
 ## Additional and upcoming features
 
@@ -281,9 +183,9 @@ Implementation 3 doesn't support TOF data. In general, implementation 3 is not r
 If you get GLIBCXX_3.4.XX/CXXABI_1.3.XX not found error (or similar with a different version number) or an error about "undefined reference to dlopen/dlclose/dlsomethingelse" when building or running files, this should be fixed with one of the methods presented here:  
 https://se.mathworks.com/matlabcentral/answers/329796-issue-with-libstdc-so-6
 
-Or see the solutions in [installation help](https://omega-doc.readthedocs.io/latest/installation.html#linux).
+Or see the solutions in [installation help](https://omega-doc.readthedocs.io/latest/installation.html#troubleshooting).
 
-If you are using ROOT data with ROOT 6.16.00 or newer you might receive the following (or similar) error message: "undefined symbol: _ZN3tbb10interface78internal20isolate_within_arenaERNS1_13delegate_baseEl". This is caused by the `libtbb.so.2` used by MATLAB (located in `/matlabroot/bin/glnxa64`). Same solutions apply as with the above case (e.g. renaming the file). See [installation help](https://omega-doc.readthedocs.io/latest/installation.html#linux) for details.
+If you are using ROOT data with ROOT 6.16.00 or newer you might receive the following (or similar) error message: "undefined symbol: _ZN3tbb10interface78internal20isolate_within_arenaERNS1_13delegate_baseEl". This is caused by the `libtbb.so.2` used by MATLAB (located in `/matlabroot/bin/glnxa64`). Same solutions apply as with the above case (e.g. renaming the file). See [installation help](https://omega-doc.readthedocs.io/latest/installation.html#troubleshooting) for details.
 
 ROOT data import is unstable in MATLAB R2018b and earlier versions due to a library incompatibility between the Java virtual machine in MATLAB and ROOT. In Linux you will experience MATLAB crashes when importing ROOT data. There is a workaround for this by using MATLAB in the no Java mode (e.g `matlab -nojvm`), though you won't have any GUI or graphic features. MATLAB R2019a and up are unaffected. It is recommended to use `nojvm` for data load only (set `options.only_sinos = true` to load only the data). The new desktop might not have this issue, but this is currently untested. This affects only Linux and only MATLAB.
 
