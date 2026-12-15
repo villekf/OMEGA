@@ -4,7 +4,9 @@ Created on Thu Jul 10 13:25:14 2025
 """
 from __future__ import annotations
 
+import itertools
 import numpy as np
+import weakref
 
 
 class _KernelArgs:
@@ -858,6 +860,8 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
         timestep = self.timestep
     timestep = int(timestep)
     subset = int(subset)
+    # Which volumes are the input of an active fixedInput block (None without a block); before f is copied or reordered
+    held = _fixed_input_held(self, f)
     if isinstance(f, list):
         # Work on a shallow copy so PSF convolution below (which replaces f[k] in place)
         # never mutates the caller's own list.
@@ -927,17 +931,33 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
                 else:
                     y = cp.zeros(measLen, dtype=cp.float32)
                 for k in range(self.nMultiVolumes + 1):
-                    if isinstance(f,list):
-                        if self.use_psf:
-                            f[k] = self.computeConvolution(f[k], k)
-                        if self.useTorch:
-                            fD = cp.asarray(f[k])
-                    else:
-                        if self.use_psf:
-                            f = self.computeConvolution(f)
-                        if self.useTorch:
-                            fD = cp.asarray(f)
+                    # Texture slots of this volume; skip means they already hold the held input of a fixedInput block
+                    kk = k if isinstance(f,list) else 0
+                    heldK = bool(held is not None and kk < len(held) and held[kk])
                     if self.FPType == 5:
+                        fpKeys = (('FP5_yz', k), ('FP5_xz', k)) + ((('FP5_mean', k),) if self.meanFP else ())
+                    elif self.FPType == 4 or (self.FPType in [1, 2, 3] and self.useImages):
+                        fpKeys = (('FP', kk),)
+                    else:
+                        fpKeys = ()
+                    skip = heldK and _fixed_input_ready(self, fpKeys)
+                    if not skip:
+                        if isinstance(f,list):
+                            if self.use_psf:
+                                f[k] = self.computeConvolution(f[k], k)
+                            if self.useTorch:
+                                fD = cp.asarray(f[k])
+                        else:
+                            if self.use_psf:
+                                f = self.computeConvolution(f)
+                            if self.useTorch:
+                                fD = cp.asarray(f)
+                    if self.FPType == 5 and skip:
+                        texCache = _texture_cache(self)
+                        ff2 = texCache[('FP5_yz', k)][2]
+                        ff = texCache[('FP5_xz', k)][2]
+                        dMeanFP = texCache[('FP5_mean', k)][1] if self.meanFP else None
+                    elif self.FPType == 5:
                         if self.useTorch:
                             volSrc = fD
                         elif isinstance(f,list):
@@ -955,15 +975,8 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
                         intIm = intIm.cumsum(0)
                         intIm = intIm.cumsum(1)
                         intIm = intIm.ravel('F')
-                        chl = cp.cuda.texture.ChannelFormatDescriptor(32,0,0,0, cp.cuda.runtime.cudaChannelFormatKindFloat)
-                        # 2D layered textures (cudaArrayLayered, 1 if not exported by CuPy): one layer per slice
-                        _flFP = (getattr(cp.cuda.runtime, 'cudaArrayLayered', 1),) if _layered_fp5(self) else ()
-                        array = cp.cuda.texture.CUDAarray(chl, self.Ny[k].item() + 1, self.Nz[k].item() + 1, self.Nx[k].item(), *_flFP)
-                        array.copy_from(intIm.reshape((self.Nx[k].item(), self.Nz[k].item() + 1, self.Ny[k].item() + 1)))
-                        res = cp.cuda.texture.ResourceDescriptor(cp.cuda.runtime.cudaResourceTypeArray, cuArr=array)
-                        tdes= cp.cuda.texture.TextureDescriptor(addressModes=(cp.cuda.runtime.cudaAddressModeClamp, cp.cuda.runtime.cudaAddressModeClamp,cp.cuda.runtime.cudaAddressModeClamp),
-                                                                filterMode=cp.cuda.runtime.cudaFilterModeLinear, normalizedCoords=1)
-                        ff2 = cp.cuda.texture.TextureObject(res, tdes)
+                        # The integral images are 2D layered textures (one layer per slice) if _layered_fp5
+                        ff2 = _cupy_cached_texture(self, ('FP5_yz', k), intIm.reshape((self.Nx[k].item(), self.Nz[k].item() + 1, self.Ny[k].item() + 1)), (self.Ny[k].item() + 1, self.Nz[k].item() + 1, self.Nx[k].item()), layered=_layered_fp5(self))
                         intIm = cp.zeros((self.Nx[k].item() + 1, self.Nz[k].item() + 1, self.Ny[k].item()), dtype=cp.float32, order='F')
                         im_xz = cp.transpose(vol5, (0, 2, 1))
                         if self.meanFP:
@@ -973,12 +986,11 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
                         intIm = intIm.cumsum(0)
                         intIm = intIm.cumsum(1)
                         intIm = intIm.ravel('F')
-                        array2 = cp.cuda.texture.CUDAarray(chl, self.Nx[k].item() + 1, self.Nz[k].item() + 1, self.Ny[k].item(), *_flFP)
-                        array2.copy_from(intIm.reshape((self.Ny[k].item(), self.Nz[k].item() + 1, self.Nx[k].item() + 1)))
-                        res = cp.cuda.texture.ResourceDescriptor(cp.cuda.runtime.cudaResourceTypeArray, cuArr=array2)
-                        tdes= cp.cuda.texture.TextureDescriptor(addressModes=(cp.cuda.runtime.cudaAddressModeClamp, cp.cuda.runtime.cudaAddressModeClamp,cp.cuda.runtime.cudaAddressModeClamp),
-                                                                filterMode=cp.cuda.runtime.cudaFilterModeLinear, normalizedCoords=1)
-                        ff = cp.cuda.texture.TextureObject(res, tdes)
+                        ff = _cupy_cached_texture(self, ('FP5_xz', k), intIm.reshape((self.Ny[k].item(), self.Nz[k].item() + 1, self.Nx[k].item() + 1)), (self.Nx[k].item() + 1, self.Nz[k].item() + 1, self.Ny[k].item()), layered=_layered_fp5(self))
+                        _fixed_input_mark(self, ('FP5_yz', k), heldK)
+                        _fixed_input_mark(self, ('FP5_xz', k), heldK)
+                        if self.meanFP:
+                            _fixed_input_store_mean(self, k, dMeanFP, heldK)
                     kIndLoc = self.kIndF
                     if self.FPType == 1 or self.FPType == 2 or self.FPType == 3 or self.FPType == 4:
                         if (self.attenuation_correction and not self.CTAttenuation):
@@ -1007,28 +1019,16 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
                             kIndLoc += (cp.float32(self.dScaleY4[k].item()),)
                             kIndLoc += (cp.float32(self.dScaleZ4[k].item()),)
                     if self.FPType == 4:
-                        if isinstance(f,list):
-                            chl = cp.cuda.texture.ChannelFormatDescriptor(32,0,0,0, cp.cuda.runtime.cudaChannelFormatKindFloat)
-                            array = cp.cuda.texture.CUDAarray(chl, self.Nx[k].item(), self.Ny[k].item(), self.Nz[k].item())
-                            if self.useTorch:
-                                array.copy_from(fD.reshape((self.Nz[k].item(), self.Ny[k].item(), self.Nx[k].item())))
-                            else:
-                                array.copy_from(f[k].reshape((self.Nz[k].item(), self.Ny[k].item(), self.Nx[k].item())))
-                            res = cp.cuda.texture.ResourceDescriptor(cp.cuda.runtime.cudaResourceTypeArray, cuArr=array)
-                            tdes= cp.cuda.texture.TextureDescriptor(addressModes=(cp.cuda.runtime.cudaAddressModeClamp, cp.cuda.runtime.cudaAddressModeClamp,cp.cuda.runtime.cudaAddressModeClamp),
-                                                                    filterMode=cp.cuda.runtime.cudaFilterModeLinear, normalizedCoords=1)
-                            ff = cp.cuda.texture.TextureObject(res, tdes)
+                        if skip:
+                            ff = _texture_cache(self)[('FP', kk)][2]
+                        elif isinstance(f,list):
+                            ff = _cupy_cached_texture(self, ('FP', k), fD.reshape((self.Nz[k].item(), self.Ny[k].item(), self.Nx[k].item())) if self.useTorch else f[k].reshape((self.Nz[k].item(), self.Ny[k].item(), self.Nx[k].item())),
+                                                      (self.Nx[k].item(), self.Ny[k].item(), self.Nz[k].item()))
                         else:
-                            chl = cp.cuda.texture.ChannelFormatDescriptor(32,0,0,0, cp.cuda.runtime.cudaChannelFormatKindFloat)
-                            array = cp.cuda.texture.CUDAarray(chl, self.Nx[0].item(), self.Ny[0].item(), self.Nz[0].item())
-                            if self.useTorch:
-                                array.copy_from(fD.reshape((self.Nz[0].item(), self.Ny[0].item(), self.Nx[0].item())))
-                            else:
-                                array.copy_from(f.reshape((self.Nz[0].item(), self.Ny[0].item(), self.Nx[0].item())))
-                            res = cp.cuda.texture.ResourceDescriptor(cp.cuda.runtime.cudaResourceTypeArray, cuArr=array)
-                            tdes= cp.cuda.texture.TextureDescriptor(addressModes=(cp.cuda.runtime.cudaAddressModeClamp, cp.cuda.runtime.cudaAddressModeClamp,cp.cuda.runtime.cudaAddressModeClamp),
-                                                                    filterMode=cp.cuda.runtime.cudaFilterModeLinear, normalizedCoords=1)
-                            ff = cp.cuda.texture.TextureObject(res, tdes)
+                            ff = _cupy_cached_texture(self, ('FP', 0), fD.reshape((self.Nz[0].item(), self.Ny[0].item(), self.Nx[0].item())) if self.useTorch else f.reshape((self.Nz[0].item(), self.Ny[0].item(), self.Nx[0].item())),
+                                                      (self.Nx[0].item(), self.Ny[0].item(), self.Nz[0].item()))
+                        if not skip:
+                            _fixed_input_mark(self, ('FP', kk), heldK)
                         f_arg = ff
                         y_arg = yD if self.useTorch else y
                         args = _KernelArgs(self).seed(kIndLoc)
@@ -1042,34 +1042,30 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
                     elif self.FPType in [1, 2, 3]:
                         if isinstance(f,list):
                             if self.useImages:
-                                chl = cp.cuda.texture.ChannelFormatDescriptor(32,0,0,0, cp.cuda.runtime.cudaChannelFormatKindFloat)
-                                array = cp.cuda.texture.CUDAarray(chl, self.Nx[k].item(), self.Ny[k].item(), self.Nz[k].item())
-                                if self.useTorch:
-                                    array.copy_from(fD.reshape((self.Nz[k].item(), self.Ny[k].item(), self.Nx[k].item())))
+                                if skip:
+                                    ff = _texture_cache(self)[('FP', k)][2]
                                 else:
-                                    array.copy_from(f[k].reshape((self.Nz[k].item(), self.Ny[k].item(), self.Nx[k].item())))
-                                res = cp.cuda.texture.ResourceDescriptor(cp.cuda.runtime.cudaResourceTypeArray, cuArr=array)
-                                tdes= cp.cuda.texture.TextureDescriptor(addressModes=(cp.cuda.runtime.cudaAddressModeClamp, cp.cuda.runtime.cudaAddressModeClamp,cp.cuda.runtime.cudaAddressModeClamp),
-                                                                        filterMode=cp.cuda.runtime.cudaFilterModePoint, normalizedCoords=0)
-                                ff = cp.cuda.texture.TextureObject(res, tdes)
+                                    if self.useTorch:
+                                        apuArray = fD.reshape((self.Nz[k].item(), self.Ny[k].item(), self.Nx[k].item()))
+                                    else:
+                                        apuArray = f[k].reshape((self.Nz[k].item(), self.Ny[k].item(), self.Nx[k].item()))
+                                    ff = _cupy_cached_texture(self, ('FP', k), apuArray, (self.Nx[k].item(), self.Ny[k].item(), self.Nz[k].item()), linear=False, normalized=False)
+                                    _fixed_input_mark(self, ('FP', k), heldK)
                                 f_arg = ff
                             else:
                                 f_arg = fD if self.useTorch else f[k]
                         else:
                             if self.useImages:
-                                chl = cp.cuda.texture.ChannelFormatDescriptor(32,0,0,0, cp.cuda.runtime.cudaChannelFormatKindFloat)
-                                array = cp.cuda.texture.CUDAarray(chl, self.Nx[0].item(), self.Ny[0].item(), self.Nz[0].item())
-                                if self.useTorch:
-                                    apuArray = fD.reshape((self.Nx[0].item(), self.Ny[0].item(), self.Nz[0].item()), order='F')
-                                    apuArray = np.transpose(apuArray, (2, 1, 0))
-                                    array.copy_from(apuArray)
-                                    # array.copy_from(fD.reshape((self.Nz[0].item(), self.Ny[0].item(), self.Nx[0].item())))
+                                if skip:
+                                    ff = _texture_cache(self)[('FP', 0)][2]
                                 else:
-                                    array.copy_from(f.reshape((self.Nz[0].item(), self.Ny[0].item(), self.Nx[0].item())))
-                                res = cp.cuda.texture.ResourceDescriptor(cp.cuda.runtime.cudaResourceTypeArray, cuArr=array)
-                                tdes= cp.cuda.texture.TextureDescriptor(addressModes=(cp.cuda.runtime.cudaAddressModeClamp, cp.cuda.runtime.cudaAddressModeClamp,cp.cuda.runtime.cudaAddressModeClamp),
-                                                                        filterMode=cp.cuda.runtime.cudaFilterModePoint, normalizedCoords=0)
-                                ff = cp.cuda.texture.TextureObject(res, tdes)
+                                    if self.useTorch:
+                                        apuArray = fD.reshape((self.Nx[0].item(), self.Ny[0].item(), self.Nz[0].item()), order='F')
+                                        apuArray = np.transpose(apuArray, (2, 1, 0))
+                                    else:
+                                        apuArray = f.reshape((self.Nz[0].item(), self.Ny[0].item(), self.Nx[0].item()))
+                                    ff = _cupy_cached_texture(self, ('FP', 0), apuArray, (self.Nx[0].item(), self.Ny[0].item(), self.Nz[0].item()), linear=False, normalized=False)
+                                    _fixed_input_mark(self, ('FP', 0), heldK)
                                 f_arg = ff
                             else:
                                 f_arg = fD if self.useTorch else f
@@ -1093,7 +1089,6 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
         else:
             import pyopencl as cl
             import pyopencl.array
-            from pyopencl.version import VERSION
             _load_listmode_subset(self, timestep, subset)
             measLen = _expected_measurement_length(self, timestep, subset)
             if self.useAF:
@@ -1103,8 +1098,6 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
                 yD = cl.MemoryObject.from_int_ptr(yPtr)
             else:
                 y = cl.array.zeros(self.queue, measLen, dtype=cl.cltypes.float)
-            imformat = cl.ImageFormat(cl.channel_order.A, cl.channel_type.FLOAT)
-            mf = cl.mem_flags
             for k in range(self.nMultiVolumes + 1):
                 # FP type 5's -DMEANDISTANCEFP d_meanV kernel argument (only used when
                 # self.meanFP is set); built below alongside the SAT images and consumed
@@ -1112,19 +1105,17 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
                 meanV_arg = None
                 if self.useImages:
                     if self.FPType < 5:
-                        if VERSION[0] > 2024 or (VERSION[0] == 2024 and VERSION[1] > 2):
-                            d_im = cl.create_image(self.clctx, mf.READ_ONLY, imformat, shape=(self.Nx[k].item(), self.Ny[k].item(), self.Nz[k].item()))
-                        else:
-                            d_im = cl.Image(self.clctx, mf.READ_ONLY, imformat, shape=(self.Nx[k].item(), self.Ny[k].item(), self.Nz[k].item()))
+                        d_im = _cl_cached_image(self, ('FP', k), (self.Nx[k].item(), self.Ny[k].item(), self.Nz[k].item()))
+                        # The image already holds the held input of a fixedInput block: no PSF, no copy
+                        skip = bool(held is not None and k < len(held) and held[k]) and _fixed_input_ready(self, (('FP', k),))
                     else:
+                        skip = False
                         _layFP = _layered_fp5(self)
-                        if VERSION[0] > 2024 or (VERSION[0] == 2024 and VERSION[1] > 2):
-                            d_imInt = cl.create_image(self.clctx, mf.READ_ONLY, imformat, shape=(self.Ny[k].item() + 1, self.Nz[k].item() + 1, self.Nx[k].item()), is_array=_layFP)
-                            d_im = cl.create_image(self.clctx, mf.READ_ONLY, imformat, shape=(self.Nx[k].item() + 1, self.Nz[k].item() + 1, self.Ny[k].item()), is_array=_layFP)
-                        else:
-                            d_imInt = cl.Image(self.clctx, mf.READ_ONLY, imformat, shape=(self.Ny[k].item() + 1, self.Nz[k].item() + 1, self.Nx[k].item()), is_array=_layFP)
-                            d_im = cl.Image(self.clctx, mf.READ_ONLY, imformat, shape=(self.Nx[k].item() + 1, self.Nz[k].item() + 1, self.Ny[k].item()), is_array=_layFP)
-                    if isinstance(f,list):
+                        d_imInt = _cl_cached_image(self, ('FP5_yz', k), (self.Ny[k].item() + 1, self.Nz[k].item() + 1, self.Nx[k].item()), is_array=_layFP)
+                        d_im = _cl_cached_image(self, ('FP5_xz', k), (self.Nx[k].item() + 1, self.Nz[k].item() + 1, self.Ny[k].item()), is_array=_layFP)
+                    if skip:
+                        pass
+                    elif isinstance(f,list):
                         if self.use_psf:
                             f[k] = self.computeConvolution(f[k], k)
                         if self.useAF:
@@ -1248,6 +1239,8 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
                                 cl.enqueue_copy(self.queue, d_im, im_xz, origin=(0, 0, 0), region=(self.Nx[k].item() + 1, self.Nz[k].item() + 1, self.Ny[k].item()));
                                 if self.meanFP:
                                     meanV_arg = cl.Buffer(self.clctx, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR, hostbuf=meanFP_host)
+                    if self.FPType < 5:
+                        _fixed_input_mark(self, ('FP', k), bool(held is not None and k < len(held) and held[k]))
                 else:
                     if self.useAF:
                         if isinstance(f,list):
@@ -1454,20 +1447,10 @@ def _backwardProjectionFlat(self, y, subset = -1, timestep = -1):
                                     kIndLoc += (cp.float32(self.kerroin[k].item()),)
                             if self.BPType == 4:
                                 if self.useImages:
-                                    chl = cp.cuda.texture.ChannelFormatDescriptor(32,0,0,0, cp.cuda.runtime.cudaChannelFormatKindFloat)
-                                    if _layered_bp(self):
-                                        # 2D layered texture (cudaArrayLayered, 1 if not exported by CuPy): exact bilinear filtering within one projection
-                                        array = cp.cuda.texture.CUDAarray(chl, self.nRowsD, self.nColsD, self.nProjSubset[timestep, subset].item(), getattr(cp.cuda.runtime, 'cudaArrayLayered', 1))
-                                    else:
-                                        array = cp.cuda.texture.CUDAarray(chl, self.nRowsD, self.nColsD, self.nProjSubset[timestep, subset].item())
-                                    if self.useTorch:
-                                        array.copy_from(yD.reshape((self.nProjSubset[timestep, subset].item(), self.nColsD, self.nRowsD)))
-                                    else:
-                                        array.copy_from(y.reshape((self.nProjSubset[timestep, subset].item(), self.nColsD, self.nRowsD)))
-                                    res = cp.cuda.texture.ResourceDescriptor(cp.cuda.runtime.cudaResourceTypeArray, cuArr=array)
-                                    tdes= cp.cuda.texture.TextureDescriptor(addressModes=(cp.cuda.runtime.cudaAddressModeClamp, cp.cuda.runtime.cudaAddressModeClamp,cp.cuda.runtime.cudaAddressModeClamp),
-                                                                            filterMode=cp.cuda.runtime.cudaFilterModeLinear, normalizedCoords=1)
-                                    yy = cp.cuda.texture.TextureObject(res, tdes)
+                                    # 2D layered texture if _layered_bp (exact bilinear filtering within one projection), otherwise a 3D texture.
+                                    # The projections are the same for every volume, so they are copied only for the first one (k == 0)
+                                    nP = self.nProjSubset[timestep, subset].item()
+                                    yy = _cupy_cached_texture(self, 'BP', yD.reshape((nP, self.nColsD, self.nRowsD)) if self.useTorch else y.reshape((nP, self.nColsD, self.nRowsD)), (self.nRowsD, self.nColsD, nP), layered=_layered_bp(self), copy=(k == 0))
                                     y_arg = yy
                                 else:
                                     y_arg = yD if self.useTorch else y
@@ -1480,17 +1463,10 @@ def _backwardProjectionFlat(self, y, subset = -1, timestep = -1):
                                 kIndLoc = args.as_tuple()
                             else:
                                 if self.useImages:
-                                    chl = cp.cuda.texture.ChannelFormatDescriptor(32,0,0,0, cp.cuda.runtime.cudaChannelFormatKindFloat)
-                                    if _layered_bp5(self):
-                                        # 2D layered texture (cudaArrayLayered, 1 if not exported by CuPy): one layer per projection
-                                        array = cp.cuda.texture.CUDAarray(chl, self.nRowsD + 1, self.nColsD + 1, self.nProjSubset[timestep, subset].item(), getattr(cp.cuda.runtime, 'cudaArrayLayered', 1))
-                                    else:
-                                        array = cp.cuda.texture.CUDAarray(chl, self.nRowsD + 1, self.nColsD + 1, self.nProjSubset[timestep, subset].item())
-                                    array.copy_from(yy.reshape((self.nProjSubset[timestep, subset].item(), self.nColsD + 1, self.nRowsD + 1)))
-                                    res = cp.cuda.texture.ResourceDescriptor(cp.cuda.runtime.cudaResourceTypeArray, cuArr=array)
-                                    tdes= cp.cuda.texture.TextureDescriptor(addressModes=(cp.cuda.runtime.cudaAddressModeClamp, cp.cuda.runtime.cudaAddressModeClamp,cp.cuda.runtime.cudaAddressModeClamp),
-                                                                            filterMode=cp.cuda.runtime.cudaFilterModeLinear, normalizedCoords=1)
-                                    yy = cp.cuda.texture.TextureObject(res, tdes)
+                                    # 2D layered texture if _layered_bp5 (one layer per projection), otherwise a 3D texture.
+                                    # The projections are the same for every volume, so they are copied only for the first one (k == 0)
+                                    nP = self.nProjSubset[timestep, subset].item()
+                                    yy = _cupy_cached_texture(self, 'BP5', yy.reshape((nP, self.nColsD + 1, self.nRowsD + 1)), (self.nRowsD + 1, self.nColsD + 1, nP), layered=_layered_bp5(self), copy=(k == 0))
                                     y_arg = yy
                                 else:
                                     y_arg = yD if self.useTorch else y
@@ -1531,7 +1507,6 @@ def _backwardProjectionFlat(self, y, subset = -1, timestep = -1):
         else:
             import pyopencl as cl
             import pyopencl.array
-            from pyopencl.version import VERSION
             if self.useAF:
                 import arrayfire as af
                 cltype = af.Dtype.f32
@@ -1548,23 +1523,14 @@ def _backwardProjectionFlat(self, y, subset = -1, timestep = -1):
                 elif self.use_32bit_atomics:
                     cltype = cl.cltypes.uint
             if self.CT and self.BPType in [4,5]:
-                imformat = cl.ImageFormat(cl.channel_order.A, cl.channel_type.FLOAT)
                 if self.BPType < 5:
-                    _lay = _layered_bp(self)
-                    if VERSION[0] > 2024 or (VERSION[0] == 2024 and VERSION[1] > 2):
-                        d_im = cl.create_image(self.clctx, cl.mem_flags.READ_ONLY, imformat, shape=(self.nRowsD, self.nColsD, self.nProjSubset[timestep, subset].item()), is_array=_lay)
-                    else:
-                        d_im = cl.Image(self.clctx, cl.mem_flags.READ_ONLY, imformat, shape=(self.nRowsD, self.nColsD, self.nProjSubset[timestep, subset].item()), is_array=_lay)
+                    d_im = _cl_cached_image(self, 'BP', (self.nRowsD, self.nColsD, self.nProjSubset[timestep, subset].item()), is_array=_layered_bp(self))
                     if self.useAF:
                         cl.enqueue_copy(self.queue, d_im, yD, offset=(0), origin=(0,0,0), region=(self.nRowsD, self.nColsD, self.nProjSubset[timestep, subset].item()));
                     else:
                         cl.enqueue_copy(self.queue, d_im, y.data, offset=(0), origin=(0,0,0), region=(self.nRowsD, self.nColsD, self.nProjSubset[timestep, subset].item()));
                 else:
-                    _lay = _layered_bp5(self)
-                    if VERSION[0] > 2024 or (VERSION[0] == 2024 and VERSION[1] > 2):
-                        d_im = cl.create_image(self.clctx, cl.mem_flags.READ_ONLY, imformat, shape=(self.nRowsD + 1, self.nColsD + 1, self.nProjSubset[timestep, subset].item()), is_array=_lay)
-                    else:
-                        d_im = cl.Image(self.clctx, cl.mem_flags.READ_ONLY, imformat, shape=(self.nRowsD + 1, self.nColsD + 1, self.nProjSubset[timestep, subset].item()), is_array=_lay)
+                    d_im = _cl_cached_image(self, 'BP5', (self.nRowsD + 1, self.nColsD + 1, self.nProjSubset[timestep, subset].item()), is_array=_layered_bp5(self))
                     if self.useAF:
                         y = af.moddims(y, self.nRowsD, d1=self.nColsD, d2=self.nProjSubset[timestep, subset].item())
                         if self.normalization_correction:
@@ -1746,6 +1712,162 @@ def _layered_fp5(self):
 def _layered_bp5(self):
     """True if the integral image of the type 5 backprojection is held in a 2D layered texture / image2d_array (decided in init.py)."""
     return bool(getattr(self, '_layeredBP5', False))
+
+
+# Texture cache of the operator interface. forwardProjection/backwardProjection keep the CUDA arrays and texture objects (CuPy)
+# or OpenCL images of their inputs between calls and only copy the data on each call; creating the CUDA array cost 1-2 ms per
+# call. One entry per input slot (key) and projector object. An entry is replaced when its signature (dimensions, layered
+# flag, filtering, device/context) changes. The cache is held outside the projector object (weak reference to it), so copying
+# or pickling the options never touches device memory, and it is released when the projector object is deleted, by
+# initProjector and by projectorClass.releaseTextureCache().
+_TEXTURE_CACHES = weakref.WeakKeyDictionary()
+# Generation numbers of the cache entries: an entry created later never matches a mark made for an earlier one
+_ENTRY_GEN = itertools.count(1)
+
+
+def _texture_cache(self):
+    """The texture cache (dict) of this projector object."""
+    cache = _TEXTURE_CACHES.get(self)
+    if cache is None:
+        cache = {}
+        _TEXTURE_CACHES[self] = cache
+    return cache
+
+
+def _release_texture_cache(self):
+    """Drops all cached CUDA arrays/texture objects and OpenCL images of this projector object."""
+    _TEXTURE_CACHES.pop(self, None)
+
+
+def _cupy_cached_texture(self, key, src, dims, *, layered=False, linear=True, normalized=True, copy=True):
+    """CuPy texture object (clamp addressing, float32) of the input slot `key`, holding `src` (C-ordered, shape reversed from
+    `dims`). The CUDA array and the texture object are created only when missing or when the signature changes, otherwise only
+    `src` is copied. copy=False skips the copy of an existing entry (the same data as in the previous call of this slot); a
+    new entry is always filled."""
+    import cupy as cp
+    cache = _texture_cache(self)
+    dims = tuple(int(d) for d in dims)
+    sig = ('cupy', dims, bool(layered), bool(linear), bool(normalized), int(cp.cuda.runtime.getDevice()))
+    entry = cache.get(key)
+    if entry is None or entry[0] != sig:
+        if entry is not None:
+            # Free the old array before the new one is allocated
+            del cache[key]
+            entry = None
+        chl = cp.cuda.texture.ChannelFormatDescriptor(32, 0, 0, 0, cp.cuda.runtime.cudaChannelFormatKindFloat)
+        # 2D layered texture (cudaArrayLayered, 1 if not exported by CuPy)
+        flags = (getattr(cp.cuda.runtime, 'cudaArrayLayered', 1),) if layered else ()
+        array = cp.cuda.texture.CUDAarray(chl, *dims, *flags)
+        res = cp.cuda.texture.ResourceDescriptor(cp.cuda.runtime.cudaResourceTypeArray, cuArr=array)
+        tdes = cp.cuda.texture.TextureDescriptor(addressModes=(cp.cuda.runtime.cudaAddressModeClamp, cp.cuda.runtime.cudaAddressModeClamp, cp.cuda.runtime.cudaAddressModeClamp),
+                                                 filterMode=cp.cuda.runtime.cudaFilterModeLinear if linear else cp.cuda.runtime.cudaFilterModePoint,
+                                                 normalizedCoords=1 if normalized else 0)
+        entry = (sig, array, cp.cuda.texture.TextureObject(res, tdes), next(_ENTRY_GEN))
+        cache[key] = entry
+        copy = True
+    if copy:
+        # On the current stream, i.e. the stream of the kernel launch that reads the texture: the copy is ordered after the
+        # previous launch that read the same array
+        entry[1].copy_from(src, stream=cp.cuda.get_current_stream())
+    return entry[2]
+
+
+def _cl_cached_image(self, key, shape, *, is_array=False):
+    """READ_ONLY float32 (channel order A) OpenCL image of the input slot `key`, created only when missing or when the shape,
+    the is_array flag or the context changes. The caller copies the data into it."""
+    import pyopencl as cl
+    from pyopencl.version import VERSION
+    cache = _texture_cache(self)
+    shape = tuple(int(s) for s in shape)
+    sig = ('opencl', shape, bool(is_array), int(self.clctx.int_ptr))
+    entry = cache.get(key)
+    if entry is None or entry[0] != sig:
+        if entry is not None:
+            del cache[key]
+            entry = None
+        imformat = cl.ImageFormat(cl.channel_order.A, cl.channel_type.FLOAT)
+        if VERSION[0] > 2024 or (VERSION[0] == 2024 and VERSION[1] > 2):
+            image = cl.create_image(self.clctx, cl.mem_flags.READ_ONLY, imformat, shape=shape, is_array=is_array)
+        else:
+            image = cl.Image(self.clctx, cl.mem_flags.READ_ONLY, imformat, shape=shape, is_array=is_array)
+        entry = (sig, image, next(_ENTRY_GEN))
+        cache[key] = entry
+    return entry[1]
+
+
+# fixedInput blocks (projectorClass.fixedInput): within a block, a forward projection of the same object as the block's input
+# reuses the texture(s) filled by an earlier call and skips the copy and the work that only feeds the texture (PSF
+# convolution, integral images, means). projector -> {'obj': the input, 'filled': {slot key: generation of the cache entry
+# that holds the input}}. A mark refers to the generation of an entry, so it is void when the entry is replaced or released.
+_FIXED_INPUTS = weakref.WeakKeyDictionary()
+
+
+class _FixedInput:
+    """Context manager returned by projectorClass.fixedInput."""
+
+    def __init__(self, projector, f):
+        self._projector = projector
+        self._f = f
+
+    def __enter__(self):
+        if self._projector in _FIXED_INPUTS:
+            raise ValueError('fixedInput blocks cannot be nested')
+        _FIXED_INPUTS[self._projector] = {'obj': self._f, 'filled': {}}
+        self._f = None
+        return self._projector
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        _FIXED_INPUTS.pop(self._projector, None)
+        return False
+
+
+def _fixed_input_held(self, f):
+    """None without an active fixedInput block, otherwise a list with one boolean per volume of the caller's input f: True if
+    it is the same object as the block's input."""
+    state = _FIXED_INPUTS.get(self)
+    if state is None:
+        return None
+    obj = state['obj']
+    if isinstance(f, (list, tuple)):
+        if isinstance(obj, (list, tuple)) and len(obj) == len(f):
+            return [a is b for a, b in zip(f, obj)]
+        return [False] * len(f)
+    return [f is obj]
+
+
+def _fixed_input_ready(self, keys):
+    """True if and only if a fixedInput block is active and every texture slot in keys holds the block's input."""
+    state = _FIXED_INPUTS.get(self)
+    if state is None or not keys:
+        return False
+    cache = _texture_cache(self)
+    for key in keys:
+        entry = cache.get(key)
+        if entry is None or state['filled'].get(key) != entry[-1]:
+            return False
+    return True
+
+
+def _fixed_input_mark(self, key, held):
+    """Call after every write into a forward projection texture slot while a block may be active: marks the slot as holding the
+    block's input if held, otherwise clears the mark (the slot now holds another input)."""
+    state = _FIXED_INPUTS.get(self)
+    if state is None:
+        return
+    entry = _texture_cache(self).get(key)
+    if held and entry is not None:
+        state['filled'][key] = entry[-1]
+    else:
+        state['filled'].pop(key, None)
+
+
+def _fixed_input_store_mean(self, k, dMeanFP, held):
+    """Keeps the type 5 mean array of volume k in the cache and marks it, only while a fixedInput block is active."""
+    if self not in _FIXED_INPUTS:
+        return
+    key = ('FP5_mean', k)
+    _texture_cache(self)[key] = (('cupy-mean', (int(dMeanFP.size),)), dMeanFP, next(_ENTRY_GEN))
+    _fixed_input_mark(self, key, held)
 
 from typing import Any
 

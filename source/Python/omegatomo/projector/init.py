@@ -886,6 +886,9 @@ def _cupy_texture(data_c_order, shape_xyz, *, linear, normalized, uint8=False, a
 
 
 def initProjector(self):
+    # Release the operator textures of an earlier initialization (dimensions or device may have changed)
+    from omegatomo.projector.projfunctions import _release_texture_cache
+    _release_texture_cache(self)
     if self.useMetal and not self.useTorch:
         raise ValueError('The Metal/MPS projector requires useTorch=True.')
     # CTAttenuation (the internal mirror of the user-facing CT_attenuation option) is derived once,

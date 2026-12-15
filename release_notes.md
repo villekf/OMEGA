@@ -299,6 +299,9 @@ Other changes:
   - The forward projection image of each subvolume is uploaded directly to the texture, the backprojection reuses the texture of the projections between subvolumes, and the sensitivity image is computed subvolume by subvolume
   - The GPU memory peak is lower (e.g. PDHG with 2 subvolumes 7852 MiB to 4724 MiB with CUDA), and less host memory is used with priors
   - The results are unchanged by these, apart from the bug fixes below
+- Python projector operators (```forwardProject```/```backwardProject``` with CuPy/PyTorch or PyOpenCL): the CUDA texture arrays and OpenCL images of the inputs are now kept between calls and only the data is copied, instead of a new array being created on every call. The output is unchanged. Forward projection passes with projector type 4 (CT) are 4-34 % faster (RTX 4090, 20-30 subsets) and backprojection passes up to 1.8 times faster, 4.4 times with multi-resolution volumes (the projections were copied once per volume)
+  - The arrays now stay allocated between calls: one image-sized array per volume (two per volume with projector type 5) and the projections of one subset for the CT backprojection (projector types 4 and 5). ```releaseTextureCache()``` of the projector object frees them; they are also freed when the projector object is deleted or initialized again
+  - ```fixedInput(x)``` (a context manager of the projector object) skips the repeated copy when the same image is projected for several subsets (with projector type 5 also the integral images, with PSF also the convolution): ```with A.fixedInput(x): y = [A.forwardProject(x, s) for s in range(A.subsets)]```. The image must not be modified within the block
 
 Bug fixes:
 - OSL-OSEM denominator (sensitivity image + prior gradient) is now limited to at least 10 % of the sensitivity image (and at least ```epps```), preventing sign changes, division by zero and blow-up with strong priors (implementation 2 and Python implementation 4)

@@ -3431,8 +3431,31 @@ class projectorClass:
             self.initProj()
         from omegatomo.projector.projfunctions import backwardProjection
         return backwardProjection(self, y, subset, timestep)
-    
-    
+
+    def releaseTextureCache(self):
+        """Releases the device memory that forwardProject and backwardProject keep between calls: the CUDA arrays and texture
+        objects (CuPy/PyTorch) or OpenCL images of their inputs, i.e. one image-sized array per volume for the forward
+        projection with textures (two integral images per volume for projector type 5) and the projections of the latest subset
+        for the CT backprojection of projector types 4 and 5. Only the data is copied into them on each call. They are released
+        automatically when the projector object is deleted or re-initialized; they are created again on the next call."""
+        from omegatomo.projector.projfunctions import _release_texture_cache
+        _release_texture_cache(self)
+
+    def fixedInput(self, f):
+        """Context manager for projecting the same image repeatedly, e.g. for all subsets:
+
+            with A.fixedInput(x):
+                for s in range(A.subsets):
+                    y[s] = A.forwardProject(x, s)
+
+        Within the block, forward projections of this same object f (identity; for multi-resolution volumes the same list
+        elements) copy f into the texture only once and skip the copy afterwards, together with the PSF convolution and, with
+        projector type 5, the integral images. f must not be modified within the block: a change is not detected. Other inputs
+        are projected normally. Applies to the forward projection with textures (useImages) of projector types 1-5 with
+        CuPy/PyTorch and 1-4 with PyOpenCL/ArrayFire; other cases copy as usual. Blocks cannot be nested."""
+        from omegatomo.projector.projfunctions import _FixedInput
+        return _FixedInput(self, f)
+
     def T(self):
         self.trans = True
         return self
