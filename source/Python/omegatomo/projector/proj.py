@@ -671,6 +671,10 @@ class projectorClass:
     subset = 0
     timestep = 0
     largeDim = False
+    # Number of z-subvolumes. With largeDim the image is streamed in this many subvolumes (default 32 when left at 1). Without largeDim a value
+    # above 1 divides the forward projection of projector types 4 and 5 into this many z-slabs (CT, CUDA and HIP), which can be faster for large
+    # volumes with a small change in the results. 1 = off
+    nChunks = 1
     loadTOF = True
     # True if the randoms/scatter term (SinDelayed) is TOF-resolved, i.e. it has the size and order of the TOF measurements.
     # Set automatically when TOF-resolved scatter data is input with corrections during reconstruction (see loadCorrections)
@@ -3586,6 +3590,7 @@ class projectorClass:
             ('PET', ctypes.c_bool),
             ('CT', ctypes.c_bool),
             ('largeDim', ctypes.c_bool),
+            ('nChunks', ctypes.c_uint32),
             ('usingLinearizedData', ctypes.c_bool),
             ('loadTOF', ctypes.c_bool),
             ('randomsTOF', ctypes.c_bool),

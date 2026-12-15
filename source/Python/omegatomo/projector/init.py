@@ -469,6 +469,12 @@ def _min_subsets_for_projections(nProj, limit, subsetType):
     return 0
 
 
+def _largest_subvolume_nz(Nz, N):
+    """Depth of the largest forward projection image of type 4 when Nz slices are divided into N subvolumes. The first subvolume is the
+    largest as it gets the remainder, and its image also holds the neighboring slice of each adjacent subvolume."""
+    return Nz // N + max(Nz % N + 1, 2 if N > 2 else 1)
+
+
 def _check_texture_limits(self):
     """CT: raise a clear error if a 3D texture needed by the projectors exceeds the maximum 3D texture size of the device (otherwise the
     texture creation fails with an obscure error). Checks the texture of the measurements of the type 4 and 5 backprojection (one layer
@@ -528,29 +534,33 @@ def _check_texture_limits(self):
                 if dims[jj] <= limits[jj]:
                     continue
                 msg = ('The ' + texName + ' texture exceeds the maximum 3D texture ' + limNames[jj] + ' of the device in the ' + dimNames[jj] + ': '
-                       + str(dims[jj]) + (' (in one largeDim chunk)' if (jj == zDim and chunk) else '') + ', the limit is ' + str(limits[jj]) + '.')
-                if jj == zDim and not chunk and nMulti == 0 and largeDimSupported:
+                       + str(dims[jj]) + (' (in one largeDim subvolume)' if (jj == zDim and chunk) else '') + ', the limit is ' + str(limits[jj]) + '.')
+                if jj == zDim and nMulti == 0 and largeDimSupported:
                     minChunks = 0
-                    for N in range(2, NzFull + 1):
-                        if NzFull // N + NzFull % N + zExtra <= limits[jj]:
+                    for N in range(nC + 1 if chunk else 2, NzFull + 1):
+                        if _largest_subvolume_nz(NzFull, N) + zExtra <= limits[jj]:
                             minChunks = N
                             break
                     if minChunks > 0:
-                        msg += ' Use largeDim (options.largeDim = true) with at least ' + str(minChunks) + ' subsets.'
+                        msg += ' Use ' + ('' if chunk else 'largeDim (options.largeDim = true) with ') + 'at least ' + str(minChunks) + ' subvolumes (options.nChunks).'
                 raise ValueError(msg)
 
         Nx = np.atleast_1d(self.Nx)
         Ny = np.atleast_1d(self.Ny)
         Nz = np.atleast_1d(self.Nz)
+        # Number of subvolumes of largeDim; nChunks <= 1 means min(32, Nz)
+        nC = int(getattr(self, 'nChunks', 1))
+        if largeDim and nC <= 1:
+            nC = min(32, int(Nz[0]))
         for kk in range(nMulti + 1):
             nx = int(Nx[kk])
             ny = int(Ny[kk])
             nzFull = int(Nz[kk])
             nz = nzFull
-            # With largeDim the first subvolume is the largest
-            chunk = largeDim and kk == 0 and int(self.subsets) > 1
+            # With largeDim the volume is divided into nChunks subvolumes, the first of which is the largest
+            chunk = largeDim and kk == 0 and nC > 1
             if chunk:
-                nz = nzFull // int(self.subsets) + nzFull % int(self.subsets)
+                nz = _largest_subvolume_nz(nzFull, nC)
             if self.FPType != 5:
                 checkTexture('forward projection image', (nx, ny, nz * int(getattr(self, 'nRekos', 1))),
                              ('x-direction (Nx)', 'y-direction (Ny)', 'z-direction (Nz)'), 2, 0, nzFull, chunk)

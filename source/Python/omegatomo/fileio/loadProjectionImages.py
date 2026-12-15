@@ -75,7 +75,7 @@ def loadProjectionImages(nProjections, binning = 1, fpath = ''):
             if not summa:
                 B = np.sum(A.reshape(binning, -1, order='F'), axis=0)
             if (np.max(B) >= 2**16 - 1 and A.dtype == 'uint16') or summa:
-                B = np.sum(A.reshape(-1, binning, order='F'), axis=1, dtype=np.uint32)
+                B = np.sum(A.reshape(binning, -1, order='F'), axis=0, dtype=np.uint32)
                 B = np.sum(B.reshape(s[0] // binning, binning, -1, order='F'), axis=1, dtype=np.uint32)
                 summa = True
                 # A = np.mean(A.reshape(-1, binning), axis=1)
@@ -83,7 +83,7 @@ def loadProjectionImages(nProjections, binning = 1, fpath = ''):
             else:
                 B = np.sum(B.reshape(s[0] // binning, binning, -1, order='F'), axis=1)
                 if np.max(B) >= 2**16 - 1 and A.dtype == 'uint16':
-                    B = np.sum(A.reshape(-1, binning, order='F'), axis=1, dtype=np.uint32)
+                    B = np.sum(A.reshape(binning, -1, order='F'), axis=0, dtype=np.uint32)
                     B = np.sum(B.reshape(s[0] // binning, binning, -1, order='F'), axis=1, dtype=np.uint32)
                     summa = True
             B.reshape((s[0] // binning, s[1] // binning), order='F')

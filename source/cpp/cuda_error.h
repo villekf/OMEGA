@@ -57,6 +57,8 @@
 #define cuMemAlloc                                    hipMalloc
 #define cuMemFree                                     hipFree
 #define cuMemGetInfo                                  hipMemGetInfo
+#define cuMemHostRegister                             hipHostRegister
+#define cuMemHostUnregister                           hipHostUnregister
 #define cuMemcpyHtoD                                  hipMemcpyHtoD
 #define cuMemcpyDtoH                                  hipMemcpyDtoH
 #define cuMemcpyHtoDAsync                             hipMemcpyHtoDAsync

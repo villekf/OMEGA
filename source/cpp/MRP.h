@@ -12,9 +12,9 @@ void medianFilter3D(const T* grad, T* output, const int Nx, const int Ny, const 
 	int64_t Nxy = static_cast<int64_t>(Nx) * static_cast<int64_t>(Ny);
 #ifdef _OPENMP
 #if _OPENMP >= 201511
-#pragma omp parallel for schedule(monotonic:dynamic, nChunks)
+#pragma omp parallel for schedule(monotonic:dynamic, OMP_CHUNK_SIZE)
 #else
-#pragma omp parallel for schedule(dynamic, nChunks)
+#pragma omp parallel for schedule(dynamic, OMP_CHUNK_SIZE)
 #endif
 #endif
 	for (int64_t n = start; n < end; n++) {

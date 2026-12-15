@@ -244,6 +244,9 @@ struct inputStruct {
     bool CT = false;
     // Use high-dimensional reconstruction
     bool largeDim = false;
+    // Number of z-subvolumes. With largeDim the image is streamed in this many subvolumes (default 32 when left at 1). Without largeDim a value
+    // above one divides the forward projection of the projector types 4 and 5 into this many z-slabs (CT, CUDA and HIP). 1 = off
+    uint32_t nChunks = 1;
     // CT data is already linearized (log-transformed) by the user
     bool usingLinearizedData = false;
     // Load TOF data
@@ -858,6 +861,7 @@ void copyStruct(inputStruct& options, structForScalars& inputScalars, Weighting&
     inputScalars.scatter = options.additionalCorrection;
     inputScalars.CTAttenuation = options.CTAttenuation;
     inputScalars.largeDim = options.largeDim;
+    inputScalars.nChunks = options.nChunks;
     inputScalars.usingLinearizedData = options.usingLinearizedData;
     inputScalars.loadTOF = options.loadTOF;
     inputScalars.randomsTOF = options.randomsTOF;

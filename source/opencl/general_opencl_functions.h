@@ -153,7 +153,9 @@
     const uint currentSubset = scalarParams.currentSubset; \
     const int aa = scalarParams.aa; \
     const float bzGlobalMin = scalarParams.dSize5.x; \
-    const float bzGlobalMax = scalarParams.dSize5.y;
+    const float bzGlobalMax = scalarParams.dSize5.y; \
+    const float bzClipMin = scalarParams.b.z; \
+    const float bzClipMax = scalarParams.d_bmax.z;
 
 #define UNPACK_SCALAR_PARAMS_4_BP(scalarParams) \
     const uint d_size_x = scalarParams.nRowsD; \

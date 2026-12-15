@@ -19,7 +19,7 @@ def loadSkyscanData(options):
             if not os.path.exists(options.fpath):
                 import tkinter as tk
                 from tkinter.filedialog import askopenfilename
-                print('Specified file was not found! Please select Nikon xtekct file')
+                print('Specified file was not found! Please select the Skyscan log file')
                 root = tk.Tk()
                 root.withdraw()
                 nimi = askopenfilename(title='Select Skyscan log file',filetypes=([('log Files','*.log')]))
@@ -45,11 +45,12 @@ def loadSkyscanData(options):
         options.only_reconstructions = False
 
 
+    cameraBinning = [1, 1]
     for i in range(len(hdr)):
         if hdr[i].split("=")[0] == 'Number of Columns':
-            options.nRowsD = int(hdr[i].split("=")[1]) / options.binning
+            options.nRowsD = int(hdr[i].split("=")[1]) // options.binning
         if hdr[i].split("=")[0] == 'Number of Rows':
-            options.nColsD = int(hdr[i].split("=")[1]) / options.binning
+            options.nColsD = int(hdr[i].split("=")[1]) // options.binning
         if hdr[i].split("=")[0] == 'Camera Pixel Size (um)':
             options.dPitchX = float(hdr[i].split("=")[1]) * options.binning / 1000
         if hdr[i].split("=")[0] == 'Camera Pixel Size (um)':
@@ -60,6 +61,16 @@ def loadSkyscanData(options):
             options.sourceToCRot = float(hdr[i].split("=")[1])
         if hdr[i].split("=")[0] == 'Number of Files':
             options.nProjections = int(hdr[i].split("=")[1]) - 1
+        if hdr[i].split("=")[0] == 'Camera binning':
+            apu = hdr[i].split("=")[1].lower().split('x')
+            if len(apu) == 2 and apu[0].strip().isdigit() and apu[1].strip().isdigit() and int(apu[0]) > 0 and int(apu[1]) > 0:
+                cameraBinning = [int(apu[0]), int(apu[1])]
+
+    # The camera pixel size in the log file is that of the unbinned camera,
+    # while the projection images are stored with the camera binning used in
+    # the scan (e.g. 2x2)
+    options.dPitchX = options.dPitchX * cameraBinning[0]
+    options.dPitchY = options.dPitchY * cameraBinning[1]
 
     if not hasattr(options, 'only_reconstructions') or not options.only_reconstructions:
         file_path = os.path.join(fpath, file + '0000.tif')

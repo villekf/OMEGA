@@ -1266,6 +1266,9 @@ class ProjectorClass {
 		// For largeDim, projector type 4 needs the entire volume sizes/locations to correctly interpolate the ray
 		if (inputScalars.largeDim)
 			ADD_OPT(options, "-DLARGEDIM");
+		// The forward projection of the temporary projector that computes the attenuation factors of largeDim writes the raw line integral
+		if (inputScalars.largeDimAttenLI)
+			ADD_OPT(options, "-DLINEINT");
 		if (inputScalars.CT && MethodList.FDK && inputScalars.useFDKWeights)
 			ADD_OPT(options, "-DFDK");
 		if (inputScalars.offset)
@@ -1417,6 +1420,9 @@ class ProjectorClass {
 				}
 			}
 			if (inputScalars.FPType == 4) {
+				// The regular-path forward projection in z-slabs (nSlabFP) uses the largeDim ray clipping of the type 4 kernel
+				if (inputScalars.nSlabFP > 0U)
+					ADD_OPT(os_options, "-DLARGEDIM");
 				status = buildBackendProgram(contentFP, programFP, os_options);
 				if (status == BUILD_SUCCESS_VALUE && DEBUG) {
 					mexPrint("FP 4 program built\n");
@@ -1505,6 +1511,9 @@ class ProjectorClass {
 				mexPrintBase("Type 5 forward projection: %u detector columns per thread\n", forwardProjectionColumns(inputScalars));
 			}
 			if (inputScalars.FPType == 5) {
+				// The regular-path forward projection in z-slabs (nSlabFP): the kernel skips the rays and slices whose footprints are outside the slab
+				if (inputScalars.nSlabFP > 0U)
+					ADD_OPT(os_options, "-DSLABFP5");
 				status = buildBackendProgram(contentFP, programFP, os_options);
 				if (status == BUILD_SUCCESS_VALUE && DEBUG) {
 					mexPrint("FP 5 program built\n");
@@ -2363,6 +2372,16 @@ class ProjectorClass {
 			// type 4) and with the algorithms PDHG, PKMA and FDK
 			const bool largeDimSupported = inputScalars.BPType == 4 && (inputScalars.FPType == 1 || inputScalars.FPType == 4) &&
 				(MethodList.PDHG || MethodList.PDHGKL || MethodList.PDHGL1 || MethodList.PDDY || MethodList.PKMA || MethodList.FDK);
+			// Depth of the largest forward projection image when Nz slices are divided into N subvolumes. The first subvolume is the largest
+			// as it gets the remainder. With the forward projection type 4 (except on Metal) the image of a subvolume also holds the
+			// neighboring slice of each adjacent subvolume
+			auto largestSubvolumeNz = [&](const int64_t Nz, const int64_t N) -> int64_t {
+#ifndef METAL
+				if (inputScalars.FPType == 4)
+					return Nz / N + std::max<int64_t>(Nz % N + 1, N > 2 ? 2 : 1);
+#endif
+				return Nz / N + Nz % N;
+			};
 			// Checks one texture of the image volume. zDim is the index (0 = width, 1 = height, 2 = depth) of the dimension that is the
 			// axial direction of the volume and zExtra the number of added elements in it. largeDim divides only that one
 			auto checkTexture = [&](const char* texName, const int64_t dims[3], const char* const dimNames[3], const int zDim, const int64_t zExtra,
@@ -2374,18 +2393,20 @@ class ProjectorClass {
 						continue;
 					char msg[768];
 					const int len = std::snprintf(msg, sizeof(msg), "The %s texture exceeds the maximum 3D texture %s of the device in the %s: %lld%s, the limit is %lld.", texName,
-						limNames[jj], dimNames[jj], static_cast<long long>(dims[jj]), (jj == zDim && chunk) ? " (in one largeDim chunk)" : "",
+						limNames[jj], dimNames[jj], static_cast<long long>(dims[jj]), (jj == zDim && chunk) ? " (in one largeDim subvolume)" : "",
 						static_cast<long long>(limits[jj]));
-					if (jj == zDim && !chunk && inputScalars.nMultiVolumes == 0 && largeDimSupported) {
+					if (jj == zDim && inputScalars.nMultiVolumes == 0 && largeDimSupported) {
 						int64_t minChunks = 0;
-						for (int64_t N = 2; N <= Nz; N++) {
-							if (Nz / N + Nz % N + zExtra <= limits[jj]) {
+						for (int64_t N = chunk ? static_cast<int64_t>(inputScalars.nChunks) + 1 : 2; N <= Nz; N++) {
+							if (largestSubvolumeNz(Nz, N) + zExtra <= limits[jj]) {
 								minChunks = N;
 								break;
 							}
 						}
-						if (minChunks > 0 && len > 0 && len < static_cast<int>(sizeof(msg)))
-							std::snprintf(msg + len, sizeof(msg) - len, " Use largeDim (options.largeDim = true) with at least %lld subsets.", static_cast<long long>(minChunks));
+						if (minChunks > 0 && len > 0 && len < static_cast<int>(sizeof(msg))) {
+							std::snprintf(msg + len, sizeof(msg) - len, " Use %sat least %lld subvolumes (options.nChunks).", chunk ? "" : "largeDim (options.largeDim = true) with ",
+								static_cast<long long>(minChunks));
+						}
 					}
 					mexPrint(msg);
 					mexPrint("\n");
@@ -2397,10 +2418,10 @@ class ProjectorClass {
 				const int64_t nx = static_cast<int64_t>(inputScalars.Nx[kk]);
 				const int64_t ny = static_cast<int64_t>(inputScalars.Ny[kk]);
 				int64_t nz = static_cast<int64_t>(inputScalars.Nz[kk]);
-				// With largeDim the first subvolume is the largest
-				const bool chunk = inputScalars.largeDim && kk == 0 && inputScalars.subsets > 1U;
+				// With largeDim the volume is divided into nChunks subvolumes, the first of which is the largest
+				const bool chunk = inputScalars.largeDim && kk == 0 && inputScalars.nChunks > 1U;
 				if (chunk)
-					nz = nz / static_cast<int64_t>(inputScalars.subsets) + nz % static_cast<int64_t>(inputScalars.subsets);
+					nz = largestSubvolumeNz(nz, static_cast<int64_t>(inputScalars.nChunks));
 				if (inputScalars.FPType != 5) {
 					const int64_t dims[3] = { nx, ny, nz * static_cast<int64_t>(inputScalars.nRekos) };
 					const char* const names[3] = { "x-direction (Nx)", "y-direction (Ny)", "z-direction (Nz)" };
@@ -4409,6 +4430,8 @@ public:
 #if defined(OPENCL)
 	// 1x1x1 placeholder for the fastPDHG prior image argument (image3d_t) when the BP measurements are in a layered image2d_array
 	cl::Image3D d_dummyImage3D;
+	// Depth of the largeDim prior image d_inputI (0 if not created by the largeDim path)
+	size_t inputIDepth = 0;
 #endif
 	TEXARRAY_t atArray, uRefArray, maskArrayBP, maskArrayPrior, BPArray, FPArray, integArrayXY, imArray, RDPrefArray;
 	std::vector<TEX3D_t> d_attenIm;
@@ -4423,6 +4446,8 @@ public:
 	std::vector<FLOAT3_t> b, d, bmax;
 	// Axial extent of the full volume with largeDim, where b/bmax above only cover the current subvolume
 	float bzGlobalFP[2] = { 0.f, 0.f }, bzGlobalBP[2] = { 0.f, 0.f };
+	// Axial extent of the subvolume in which the ray is integrated (largeDim)
+	float bzClipFP[2] = { 0.f, 0.f }, bzClipBP[2] = { 0.f, 0.f };
 	// FDK projection-angle offset of the current measurement chunk and the total projection count (largeDim chunks)
 	int64_t fdkAngleOffset = 0LL, fdkNProjections = 0LL;
 	std::vector<INT3_t> d_N;
@@ -4757,6 +4782,24 @@ public:
 #elif defined(OPENCL) || defined(METAL)
 	~ProjectorClass() {}
 #endif // END CUDA
+
+	// Frees the persistent backprojection input image/texture (type 4 CT backprojection). The next backprojection re-creates
+	// it, as BPImageDims no longer match. Used by largeDim between the backprojection sweeps. No-op for CPU and Metal
+	inline void releaseBPInputImage() {
+#if defined(CUDA) || defined(HIP) || defined(OPENCL)
+		if (BPImageDims[2] != 0) {
+#if defined(CUDA) || defined(HIP)
+			getErrorString(cuTexObjectDestroy(d_inputImage));
+			getErrorString(cuArrayDestroy(BPArray));
+#else
+			d_inputImage = cl::Image3D();
+#endif
+		}
+		BPImageDims[0] = 0;
+		BPImageDims[1] = 0;
+		BPImageDims[2] = 0;
+#endif
+	}
 
 	/// <summary>
 	/// Create the additional queues/streams for the multi-resolution case,
@@ -5529,6 +5572,9 @@ public:
 			if (inputScalars.useImages && !inputScalars.largeDim) {
 				CREATE_FLOAT_TEXTURE3D_EMPTY(d_inputI, imArray, region[0], region[1], region[2]);
 				CHECK(status, "Failed to create prior image\n", (STATUS_t)(-1));
+#if defined(OPENCL)
+				inputIDepth = 0;
+#endif
 			}
 		}
 		// RDP reference image
@@ -6929,16 +6975,22 @@ public:
 			else {
 				KARG_SCALAR(kTemp, kernelFP, kernelIndFPSubIter, bmax[ii]);
 				KARG_SCALAR(kTemp, kernelFP, kernelIndFPSubIter, inputScalars.d_Scale4[ii]);
-				if (inputScalars.largeDim) {
+				if (inputScalars.largeDim || (inputScalars.nSlabFP > 0U && inputScalars.FPType == 4)) {
 					// Only volume 0 is divided into subvolumes
 					// for the multi-resolution volumes b/bmax already span the whole volume
 					bzGlobalFP[0] = (ii == 0) ? inputScalars.lDimStruct.bz[0] : VEC_Z(b[ii]);
-					bzGlobalFP[1] = (ii == 0) ? inputScalars.lDimStruct.bmaxZ[inputScalars.subsets - 1] : VEC_Z(bmax[ii]);
+					bzGlobalFP[1] = (ii == 0) ? inputScalars.lDimStruct.bmaxZ[inputScalars.nChunks - 1] : VEC_Z(bmax[ii]);
 #ifdef METAL
 					kParams.dSize5 = { bzGlobalFP[0], bzGlobalFP[1] };
 #endif
 					KARG_SCALAR(kTemp, kernelFP, kernelIndFPSubIter, bzGlobalFP[0]);
 					KARG_SCALAR(kTemp, kernelFP, kernelIndFPSubIter, bzGlobalFP[1]);
+					// The forward projection image of the subvolume can include neighboring slices, the ray is integrated only inside the subvolume itself
+					// (Metal takes the extent of b/bmax)
+					bzClipFP[0] = (ii == 0 && inputScalars.lDimStruct.clipActive) ? inputScalars.lDimStruct.bzClip : VEC_Z(b[ii]);
+					bzClipFP[1] = (ii == 0 && inputScalars.lDimStruct.clipActive) ? inputScalars.lDimStruct.bmaxZClip : VEC_Z(bmax[ii]);
+					KARG_SCALAR(kTemp, kernelFP, kernelIndFPSubIter, bzClipFP[0]);
+					KARG_SCALAR(kTemp, kernelFP, kernelIndFPSubIter, bzClipFP[1]);
 				}
 			}
 		}
@@ -7943,12 +7995,17 @@ public:
 				if (inputScalars.largeDim) {
 					// Non-CT BP 4 needs the same volume information as FP
 					bzGlobalBP[0] = (ii == 0) ? inputScalars.lDimStruct.bz[0] : VEC_Z(b[ii]);
-					bzGlobalBP[1] = (ii == 0) ? inputScalars.lDimStruct.bmaxZ[inputScalars.subsets - 1] : VEC_Z(bmax[ii]);
+					bzGlobalBP[1] = (ii == 0) ? inputScalars.lDimStruct.bmaxZ[inputScalars.nChunks - 1] : VEC_Z(bmax[ii]);
 #ifdef METAL
 					kParams.dSize5 = { bzGlobalBP[0], bzGlobalBP[1] };
 #endif
 					KARG_SCALAR(kTemp, kernelBP, kernelIndBPSubIter, bzGlobalBP[0]);
 					KARG_SCALAR(kTemp, kernelBP, kernelIndBPSubIter, bzGlobalBP[1]);
+					// The backprojection integrates the whole extent of the current geometry
+					bzClipBP[0] = VEC_Z(b[ii]);
+					bzClipBP[1] = VEC_Z(bmax[ii]);
+					KARG_SCALAR(kTemp, kernelBP, kernelIndBPSubIter, bzClipBP[0]);
+					KARG_SCALAR(kTemp, kernelBP, kernelIndBPSubIter, bzClipBP[1]);
 				}
 				KARG_METAL_SLOT(kernelIndBPSubIter, 1);
 				KARG(kTemp, kernelBP, kernelIndBPSubIter, d_output);
@@ -8612,9 +8669,12 @@ public:
 			NzOrig = VEC_Z(d_N[0]);
 			VEC_Z(d_N[0]) = Nz;
 		}
-		if (kk == 0 && inputScalars.largeDim)
+		// A single subvolume has no neighboring slices
+		if (inputScalars.largeDim && inputScalars.nChunks == 1U)
+			nOffset = { 0, Nz };
+		else if (kk == 0 && inputScalars.largeDim)
 			nOffset = { 0, Nz - w_vec.Nlz - w_vec.Ndz };
-		else if (kk < inputScalars.subsetsUsed - 1 && kk > 0 && inputScalars.largeDim)
+		else if (kk < inputScalars.nChunks - 1 && kk > 0 && inputScalars.largeDim)
 			nOffset = { w_vec.Nlz + w_vec.Ndz, Nz - w_vec.Nlz - w_vec.Ndz };
 		else if (inputScalars.largeDim)
 			nOffset = { w_vec.Nlz + w_vec.Ndz, Nz };
@@ -8776,9 +8836,12 @@ public:
 			NzOrig = VEC_Z(d_N[0]);
 			VEC_Z(d_N[0]) = Nz;
 		}
-		if (kk == 0 && inputScalars.largeDim)
+		// A single subvolume has no neighboring slices
+		if (inputScalars.largeDim && inputScalars.nChunks == 1U)
+			nOffset = { 0, Nz };
+		else if (kk == 0 && inputScalars.largeDim)
 			nOffset = { 0, NzOrig };
-		else if (kk < inputScalars.subsetsUsed - 1 && kk > 0 && inputScalars.largeDim)
+		else if (kk < inputScalars.nChunks - 1 && kk > 0 && inputScalars.largeDim)
 			nOffset = { (Nz - NzOrig) / 2, (Nz + NzOrig) / 2 };
 		else if (inputScalars.largeDim)
 			nOffset = { Nz - NzOrig, Nz };
@@ -8930,9 +8993,12 @@ public:
 			NzOrig = VEC_Z(d_N[0]);
 			VEC_Z(d_N[0]) = Nz;
 		}
-		if (kk == 0 && inputScalars.largeDim)
+		// A single subvolume has no neighboring slices
+		if (inputScalars.largeDim && inputScalars.nChunks == 1U)
+			nOffset = { 0, Nz };
+		else if (kk == 0 && inputScalars.largeDim)
 			nOffset = { 0, Nz - w_vec.Ndz };
-		else if (kk < inputScalars.subsetsUsed - 1 && kk > 0 && inputScalars.largeDim)
+		else if (kk < inputScalars.nChunks - 1 && kk > 0 && inputScalars.largeDim)
 			nOffset = { w_vec.Ndz, Nz - w_vec.Ndz };
 		else if (inputScalars.largeDim)
 			nOffset = { w_vec.Ndz, Nz };
@@ -9485,9 +9551,12 @@ public:
 			NzOrig = VEC_Z(d_N[0]);
 			VEC_Z(d_N[0]) = Nz;
 		}
-		if (kk == 0 && inputScalars.largeDim)
+		// A single subvolume has no neighboring slices
+		if (inputScalars.largeDim && inputScalars.nChunks == 1U)
+			nOffset = { 0, Nz };
+		else if (kk == 0 && inputScalars.largeDim)
 			nOffset = { 0, Nz - w_vec.Ndz };
-		else if (kk < inputScalars.subsetsUsed - 1 && kk > 0 && inputScalars.largeDim)
+		else if (kk < inputScalars.nChunks - 1 && kk > 0 && inputScalars.largeDim)
 			nOffset = { w_vec.Ndz, Nz - w_vec.Ndz };
 		else if (inputScalars.largeDim)
 			nOffset = { w_vec.Ndz, Nz };
@@ -9621,9 +9690,12 @@ public:
 			NzOrig = VEC_Z(d_N[0]);
 			VEC_Z(d_N[0]) = Nz;
 		}
-		if (kk == 0 && inputScalars.largeDim)
+		// A single subvolume has no neighboring slices
+		if (inputScalars.largeDim && inputScalars.nChunks == 1U)
+			nOffset = { 0, Nz };
+		else if (kk == 0 && inputScalars.largeDim)
 			nOffset = { 0, Nz - 1 };
-		else if (kk < inputScalars.subsetsUsed - 1 && kk > 0 && inputScalars.largeDim)
+		else if (kk < inputScalars.nChunks - 1 && kk > 0 && inputScalars.largeDim)
 			nOffset = { 1, Nz - 1 };
 		else if (inputScalars.largeDim)
 			nOffset = { 1, Nz };

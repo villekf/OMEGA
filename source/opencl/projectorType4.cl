@@ -188,6 +188,9 @@ void projectorType4Forward(
 	// Axial extent of the FULL volume, i.e. of every subvolume combined
 	// b/bmax above cover the current subvolume only
 	const float bzGlobalMin, const float bzGlobalMax,
+	// Axial extent of the current subvolume itself. With the forward projection b/bmax above also include the neighboring slices
+	// of the subvolume that are in the image but are integrated by the neighboring subvolumes
+	const float bzClipMin, const float bzClipMax,
 #endif
 #ifdef FP
     IMAGE3D d_OSEM, CLGLOBAL float* CLRESTRICT d_output,
@@ -459,8 +462,30 @@ void projectorType4Forward(
 		return;
 #endif  //////////////// END MULTIRAY ////////////////
     const float3 bmin = b;
+#ifdef LARGEDIM
+    // The ray is integrated only inside the current subvolume, while b/bmax span the image of the subvolume with its neighboring slices
+    float3 bminC = b;
+    bminC.z = bzClipMin;
+    float3 bmaxC = bmax;
+    bmaxC.z = bzClipMax;
+    // A ray parallel to the axial planes (v.z == 0) exactly on the lower boundary of an inner subvolume would give 0/0 at that boundary in
+    // both subvolumes and be skipped by both. Such a ray belongs to the subvolume above the boundary: moving the lower clip plane below
+    // the ray makes it an inside ray here
+    if (v.z == FLOAT_ZERO && s.z == bzClipMin && bzClipMin > bzGlobalMin)
+        bminC.z -= FLOAT_ONE;
+    // ... and it is skipped in the subvolume below the boundary
+    if (v.z == FLOAT_ZERO && s.z == bzClipMax && bzClipMax < bzGlobalMax)
+#ifdef N_RAYS //////////////// MULTIRAY ////////////////
+        continue;
+#else
+        return;
+#endif  //////////////// END MULTIRAY ////////////////
+    const float3 tBack = (bminC - s) / v;
+    const float3 tFront = (bmaxC - s) / v;
+#else
     const float3 tBack = (bmin - s) / v;
     const float3 tFront = (bmax - s) / v;
+#endif
 
     const float3 tMin = FMIN(tFront, tBack);
     const float3 tMax = FMAX(tFront, tBack);
@@ -762,6 +787,11 @@ void projectorType4Forward(
 #endif
 #if defined(ATN) && defined(FP)
 		temp *= EXP(jelppi);
+#endif
+#if defined(LINEINT) && defined(FP) && !defined(CT) && !defined(N_RAYS)
+	// The forward projection is then sum(f * stepLen), i.e. the line integral inside the (sub)volume. This overrides the 1 / L (or 1 / LL)
+	// scaling and all the corrections above. Used for the attenuation factors of largeDim, see reconstructionAF
+	temp = FLOAT_ONE;
 #endif
 #if defined(FP) && !defined(N_RAYS) //////////////// FORWARD PROJECTION ////////////////
 #if defined(CT) && defined(NORM)

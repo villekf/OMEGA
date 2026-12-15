@@ -40,7 +40,10 @@ def computePixelSize(options):
         The coordinates of the voxel boundaries in z-direction.
 
     """
-    FOV = np.column_stack((options.FOVa_x,options.FOVa_y, options.axial_fov)).astype(dtype=np.float32)
+    # The voxel boundaries are computed in double precision (as in MATLAB's computePixelSize.m). In single precision the
+    # boundaries near +-FOV/2 are rounded to the float32 spacing there, so dx = xx[1] - xx[0] can be off by ~4e-5 relative
+    # (e.g. FOV 26 mm, N = 2000 gives 0.012999535), which shifts the voxel grid by a fraction of a voxel. dx, bx etc. stay float32
+    FOV = np.column_stack((options.FOVa_x,options.FOVa_y, options.axial_fov)).astype(dtype=np.float64)
     etaisyys = -(FOV) / 2
     options.dx = np.zeros((FOV.shape[0]),dtype=np.float32)
     options.dy = np.zeros((FOV.shape[0]),dtype=np.float32)
@@ -50,13 +53,13 @@ def computePixelSize(options):
     options.bz = np.zeros((FOV.shape[0]),dtype=np.float32)
     for kk in range(FOV.shape[0] - 1, -1, -1):
         if isinstance(options.Nx, np.ndarray):
-            xx = np.linspace(etaisyys[kk,0] + options.oOffsetX, -etaisyys[kk,0] + options.oOffsetX, options.Nx[kk].item() + 1, dtype=np.float32)
-            yy = np.linspace(etaisyys[kk,1] + options.oOffsetY, -etaisyys[kk,1] + options.oOffsetY, options.Ny[kk].item() + 1, dtype=np.float32)
-            zz = np.linspace(etaisyys[kk,2] + options.oOffsetZ, -etaisyys[kk,2] + options.oOffsetZ, options.Nz[kk].item() + 1, dtype=np.float32)
+            xx = np.linspace(etaisyys[kk,0] + options.oOffsetX, -etaisyys[kk,0] + options.oOffsetX, options.Nx[kk].item() + 1, dtype=np.float64)
+            yy = np.linspace(etaisyys[kk,1] + options.oOffsetY, -etaisyys[kk,1] + options.oOffsetY, options.Ny[kk].item() + 1, dtype=np.float64)
+            zz = np.linspace(etaisyys[kk,2] + options.oOffsetZ, -etaisyys[kk,2] + options.oOffsetZ, options.Nz[kk].item() + 1, dtype=np.float64)
         else:
-            xx = np.linspace(etaisyys[kk,0] + options.oOffsetX, -etaisyys[kk,0] + options.oOffsetX, options.Nx + 1, dtype=np.float32)
-            yy = np.linspace(etaisyys[kk,1] + options.oOffsetY, -etaisyys[kk,1] + options.oOffsetY, options.Ny + 1, dtype=np.float32)
-            zz = np.linspace(etaisyys[kk,2] + options.oOffsetZ, -etaisyys[kk,2] + options.oOffsetZ, options.Nz + 1, dtype=np.float32)
+            xx = np.linspace(etaisyys[kk,0] + options.oOffsetX, -etaisyys[kk,0] + options.oOffsetX, options.Nx + 1, dtype=np.float64)
+            yy = np.linspace(etaisyys[kk,1] + options.oOffsetY, -etaisyys[kk,1] + options.oOffsetY, options.Ny + 1, dtype=np.float64)
+            zz = np.linspace(etaisyys[kk,2] + options.oOffsetZ, -etaisyys[kk,2] + options.oOffsetZ, options.Nz + 1, dtype=np.float64)
         # Distance of adjacent pixels
         options.dx[kk] = xx[1] - xx[0]
         options.dy[kk] = yy[1] - yy[0]

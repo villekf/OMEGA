@@ -188,7 +188,7 @@ inline int computeOSEstimates(AF_im_vectors& vec, Weighting& w_vec, const RecMet
         if (largeDim && kk == 0 && vec.im_os[timestep][0].elements() > vec.rhs_os[timestep][0].elements()) {
             if (vv == 0)
                 vec.im_os[timestep][0] = vec.im_os[timestep][0](af::seq(0, vec.rhs_os[timestep][0].elements() - 1));
-            else if (vv < inputScalars.subsetsUsed - 1)
+            else if (vv < inputScalars.nChunks - 1)
                     vec.im_os[timestep][0] = vec.im_os[timestep][0](af::seq(inputScalars.lDimStruct.startPr[vv], vec.rhs_os[timestep][0].elements() - 1 + inputScalars.lDimStruct.endPr[vv]));
             else
                     vec.im_os[timestep][0] = vec.im_os[timestep][0](af::seq(inputScalars.lDimStruct.startPr[vv], af::end));
