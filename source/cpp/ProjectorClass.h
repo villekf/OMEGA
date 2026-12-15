@@ -4433,8 +4433,25 @@ public:
 	// Depth of the largeDim prior image d_inputI (0 if not created by the largeDim path)
 	size_t inputIDepth = 0;
 #endif
-	TEXARRAY_t atArray, uRefArray, maskArrayBP, maskArrayPrior, BPArray, FPArray, integArrayXY, imArray, RDPrefArray;
+	TEXARRAY_t uRefArray, maskArrayBP, maskArrayPrior, BPArray, FPArray, integArrayXY, imArray, RDPrefArray;
 	std::vector<TEX3D_t> d_attenIm;
+#if defined(CUDA) || defined(HIP)
+	// Point-sampled, unnormalized-coordinate texture object of the attenuation image for the Siddon/orthogonal kernels (projector
+	// types 1-3), on the same CUDA array as d_attenIm. Created only when d_attenIm is linear + normalized because the other
+	// projector is type 4 (projector types 14, 41, 24, 42, 34, 43): CUDA/HIP store the filter and coordinate mode in the texture
+	// object, and compute_attenuation in the Siddon/orthogonal kernels reads integer voxel indices. OpenCL and Metal set the
+	// sampling in the kernel and use d_attenIm for every kernel.
+	std::vector<TEX3D_t> d_attenImPoint;
+	bool attenPointTex = false;
+#endif
+	// The attenuation image texture for a kernel of projector type projType at time step t (see d_attenImPoint)
+	inline TEX3D_t& attenuationTexture(const uint32_t t, const int projType) {
+#if defined(CUDA) || defined(HIP)
+		if (attenPointTex && projType != 4)
+			return d_attenImPoint[t];
+#endif
+		return d_attenIm[t];
+	}
 #if defined(CUDA) || defined(HIP)
 	CUmodule programFP, programBP, programAux, programSens;
 	std::vector<void*> FPArgs, BPArgs, SensArgs;
@@ -4469,6 +4486,8 @@ public:
 #endif // END CUDA
 	std::vector<TEX3D_t> d_maskFP3;
 	std::vector<TEXARRAY_t> maskArrayFP;
+	// One CUDA array per attenuation time step (dynamic attenuation allocates one texture per step)
+	std::vector<TEXARRAY_t> atArray;
 	std::vector<AFDEVBUFF_t> d_Summ;
 	std::vector<AFDEVBUFF_t> d_meas, d_rand, d_imTemp, d_imFinal;
 	// Vector device buffers common to both backends
@@ -4583,16 +4602,17 @@ public:
 		if (memAlloc.V)
 			getErrorString(cuMemFree(d_V));
 		if (memAlloc.atten && !memAlloc.useBuffers) {
-			getErrorString(cuArrayDestroy(atArray));
+			// The texture objects of each time step before the CUDA array they read
+			for (int tt = 0; tt < memAlloc.attenSize; tt++) {
+				getErrorString(cuTexObjectDestroy(d_attenIm[tt]));
+				if (attenPointTex)
+					getErrorString(cuTexObjectDestroy(d_attenImPoint[tt]));
+				getErrorString(cuArrayDestroy(atArray[tt]));
+			}
 		}
 		for (int tt = 0; tt < memAlloc.tSteps; tt++) {
-			if (memAlloc.atten && memAlloc.attenSize < tt) {
-				if (memAlloc.useBuffers) {
-					getErrorString(cuMemFree(d_attenB[tt]));
-				}
-				else {
-					getErrorString(cuTexObjectDestroy(d_attenIm[tt]));
-				}
+			if (memAlloc.atten && memAlloc.useBuffers && tt < memAlloc.attenSize) {
+				getErrorString(cuMemFree(d_attenB[tt]));
 			}
 			if (memAlloc.xSteps >= 0) {
 				for (int kk = 0; kk <= memAlloc.xSteps / memAlloc.tSteps; kk++) {
@@ -5773,11 +5793,23 @@ public:
 							ALLOC_BUFFER(d_attenB[timestep], CL_MEM_READ_ONLY, sizeof(float) * inputScalars.im_dim[0]);
 						else {
 							const bool interpolationTexture = inputScalars.FPType == 4 || inputScalars.BPType == 4;
-							CREATE_FLOAT_TEXTURE3D_FROM_HOST(d_attenIm[timestep], atArray, &atten[inputScalars.im_dim[0] * timestep],
+							CREATE_FLOAT_TEXTURE3D_FROM_HOST(d_attenIm[timestep], atArray[timestep], &atten[inputScalars.im_dim[0] * timestep],
 								inputScalars.Nx[0], inputScalars.Ny[0], inputScalars.Nz[0],
 								interpolationTexture ? BACKEND_TEXTURE_LINEAR : BACKEND_TEXTURE_POINT,
 								interpolationTexture ? BACKEND_TEXTURE_NORMALIZED : BACKEND_TEXTURE_DEFAULT_FLAGS);
 							CHECK(status, "\n", (STATUS_t)(-1));
+#if defined(CUDA) || defined(HIP)
+							// The Siddon/orthogonal kernel of projector types 14/41/24/42/34/43 gets a point-sampled, unnormalized texture
+							// object on the same CUDA array (see d_attenImPoint)
+							const bool siddonReadsAtten = inputScalars.FPType == 1 || inputScalars.FPType == 2 || inputScalars.FPType == 3 ||
+								inputScalars.BPType == 1 || inputScalars.BPType == 2 || inputScalars.BPType == 3;
+							if (interpolationTexture && siddonReadsAtten) {
+								status = createCudaTextureFromArray(d_attenImPoint[timestep], atArray[timestep],
+									cudaFloatTextureSpec(inputScalars.Ny[0], inputScalars.Nx[0], inputScalars.Nz[0], BACKEND_TEXTURE_POINT, BACKEND_TEXTURE_DEFAULT_FLAGS), true);
+								CHECK(status, "\n", (STATUS_t)(-1));
+								attenPointTex = true;
+							}
+#endif
 						}
 						memAlloc.atten = true;
 						memAlloc.attenSize++;
@@ -6347,6 +6379,10 @@ public:
 		if (inputScalars.attenuation_correction && inputScalars.CTAttenuation) {
 			d_attenB.resize(inputScalars.Nt);
 			d_attenIm.resize(inputScalars.Nt);
+			RESIZE_TEXTURE_ARRAY(atArray, inputScalars.Nt);
+#if defined(CUDA) || defined(HIP)
+			d_attenImPoint.resize(inputScalars.Nt);
+#endif
 		}
 		if (inputScalars.projector_type != 6) {
 			d_scat.resize(inputScalars.Nt);
@@ -6953,14 +6989,14 @@ public:
 						KARG(kTemp, kernelFP, kernelIndFPSubIter, d_attenB[timestep]);
 					}
 					else
-						KARG(kTemp, kernelFP, kernelIndFPSubIter, d_attenIm[timestep]);
+						KARG(kTemp, kernelFP, kernelIndFPSubIter, attenuationTexture(timestep, inputScalars.FPType));
 				}
 				else {
 					if (inputScalars.useBuffers) {
 						KARG(kTemp, kernelFP, kernelIndFPSubIter, d_attenB[0]);
 					}
 					else
-						KARG(kTemp, kernelFP, kernelIndFPSubIter, d_attenIm[0]);
+						KARG(kTemp, kernelFP, kernelIndFPSubIter, attenuationTexture(0, inputScalars.FPType));
 				}
 			}
 		}
@@ -7399,14 +7435,14 @@ public:
 						KARG(kTemp, kernelBP, kernelIndBPSubIter, d_attenB[timestep]);
 					}
 					else
-						KARG(kTemp, kernelBP, kernelIndBPSubIter, d_attenIm[timestep]);
+						KARG(kTemp, kernelBP, kernelIndBPSubIter, attenuationTexture(timestep, inputScalars.BPType));
 				}
 				else {
 					if (inputScalars.useBuffers) {
 						KARG(kTemp, kernelBP, kernelIndBPSubIter, d_attenB[0]);
 					}
 					else
-						KARG(kTemp, kernelBP, kernelIndBPSubIter, d_attenIm[0]);
+						KARG(kTemp, kernelBP, kernelIndBPSubIter, attenuationTexture(0, inputScalars.BPType));
 				}
 			}
 		}

@@ -26,6 +26,16 @@ def _kernel_crystal_pitch(self):
     return self.cr_p, self.cr_pz
 
 
+def _attenuation_image(self, proj_type):
+    """The attenuation image argument for a kernel of projector type proj_type: the point-sampled texture object
+    d_attenPoint for the Siddon/orthogonal kernels (types 1-3) when it exists (CuPy with projector types
+    14/41/24/42/34/43), otherwise d_atten."""
+    point = getattr(self, 'd_attenPoint', None)
+    if point is not None and proj_type in (1, 2, 3):
+        return point
+    return self.d_atten
+
+
 def _build_kIndF(self):
     """The constant FP kernel-argument prefix (everything set once at init
     time, before any per-subset geometry/output arguments), shared by the
@@ -76,7 +86,7 @@ def _build_kIndF(self):
         a.f32(self.epps)
     if self.attenuation_correction and self.CTAttenuation and self.FPType in (1, 2, 3, 4):
         if self.useImages or self.useCUDA:
-            a.img(self.d_atten)
+            a.img(_attenuation_image(self, self.FPType))
         else:
             a.buf(self.d_atten)
     return a
@@ -120,7 +130,7 @@ def _build_kIndB(self):
         a.f32(self.epps)
     if self.attenuation_correction and self.CTAttenuation and self.BPType in (1, 2, 3, 4) and not self.CT:
         if self.useImages or self.useCUDA:
-            a.img(self.d_atten)
+            a.img(_attenuation_image(self, self.BPType))
         else:
             a.buf(self.d_atten)
     return a
@@ -838,6 +848,30 @@ def _cl_image(clctx, flags, imformat, shape, hostbuf):
         return cl.Image(clctx, flags, imformat, hostbuf=hostbuf, shape=shape)
 
 
+def _cupy_texture_resource(data_c_order, shape_xyz, *, uint8=False):
+    """A CUDA array holding data_c_order, wrapped in a CuPy ResourceDescriptor. One array can back several texture
+    objects with different sampling, see _cupy_texture_object."""
+    import cupy as cp
+    if uint8:
+        chl = cp.cuda.texture.ChannelFormatDescriptor(8, 0, 0, 0, cp.cuda.runtime.cudaChannelFormatKindUnsigned)
+    else:
+        chl = cp.cuda.texture.ChannelFormatDescriptor(32, 0, 0, 0, cp.cuda.runtime.cudaChannelFormatKindFloat)
+    array = cp.cuda.texture.CUDAarray(chl, *shape_xyz)
+    array.copy_from(data_c_order)
+    return cp.cuda.texture.ResourceDescriptor(cp.cuda.runtime.cudaResourceTypeArray, cuArr=array)
+
+
+def _cupy_texture_object(res, *, linear, normalized, address='clamp'):
+    """A CuPy TextureObject reading the resource res with the given filter and coordinate mode."""
+    import cupy as cp
+    addr = (cp.cuda.runtime.cudaAddressModeClamp if address == 'clamp'
+            else cp.cuda.runtime.cudaAddressModeBorder)
+    filt = cp.cuda.runtime.cudaFilterModeLinear if linear else cp.cuda.runtime.cudaFilterModePoint
+    tdes = cp.cuda.texture.TextureDescriptor(addressModes=(addr, addr, addr),
+                                              filterMode=filt, normalizedCoords=(1 if normalized else 0))
+    return cp.cuda.texture.TextureObject(res, tdes)
+
+
 def _cupy_texture(data_c_order, shape_xyz, *, linear, normalized, uint8=False, address='clamp'):
     """One CuPy CUDA texture (ChannelFormatDescriptor + CUDAarray +
     ResourceDescriptor + TextureDescriptor + TextureObject), preserving
@@ -847,20 +881,8 @@ def _cupy_texture(data_c_order, shape_xyz, *, linear, normalized, uint8=False, a
     branch uses filterMode=Linear while the mask textures' equivalent
     branch uses filterMode=Point), so callers must pass their own exact
     flags rather than relying on a default."""
-    import cupy as cp
-    if uint8:
-        chl = cp.cuda.texture.ChannelFormatDescriptor(8, 0, 0, 0, cp.cuda.runtime.cudaChannelFormatKindUnsigned)
-    else:
-        chl = cp.cuda.texture.ChannelFormatDescriptor(32, 0, 0, 0, cp.cuda.runtime.cudaChannelFormatKindFloat)
-    array = cp.cuda.texture.CUDAarray(chl, *shape_xyz)
-    array.copy_from(data_c_order)
-    res = cp.cuda.texture.ResourceDescriptor(cp.cuda.runtime.cudaResourceTypeArray, cuArr=array)
-    addr = (cp.cuda.runtime.cudaAddressModeClamp if address == 'clamp'
-            else cp.cuda.runtime.cudaAddressModeBorder)
-    filt = cp.cuda.runtime.cudaFilterModeLinear if linear else cp.cuda.runtime.cudaFilterModePoint
-    tdes = cp.cuda.texture.TextureDescriptor(addressModes=(addr, addr, addr),
-                                              filterMode=filt, normalizedCoords=(1 if normalized else 0))
-    return cp.cuda.texture.TextureObject(res, tdes)
+    return _cupy_texture_object(_cupy_texture_resource(data_c_order, shape_xyz, uint8=uint8),
+                                linear=linear, normalized=normalized, address=address)
 
 
 def initProjector(self):
@@ -1427,6 +1449,7 @@ def initProjector(self):
                 # Projection windows of the helical backprojection (see -DPROJWINDOW in projectorType4.cl and projectorType5.cl)
                 if _uses_projection_window(self):
                     _initialize_projection_window_buffers(self, upload)
+                self.d_attenPoint = None
                 if (self.attenuation_correction and not self.CTAttenuation):
                     # Measurement-domain attenuation: build [Nt][subsets], mirroring mps_backend.py's
                     # d_attenuation. As in C++ (a single d_atten[kk] buffer shared by all timesteps), a
@@ -1444,11 +1467,17 @@ def initProjector(self):
                     if not self.useImages:
                         self.d_atten = upload(self.vaimennus)
                     else:
-                        linear_norm = (self.BPType == 4 and not self.CT)
-                        self.d_atten = _cupy_texture(
+                        # Linear interpolation with normalized coordinates whenever a type-4 kernel reads the attenuation image
+                        # (as ProjectorClass.h does). The Siddon/orthogonal kernels (types 1-3) read integer voxel indices, so with
+                        # projector types 14/41/24/42/34/43 they get their own point-sampled, unnormalized texture object on the
+                        # same CUDA array (see _attenuation_image)
+                        linear_norm = ((self.FPType == 4 or self.BPType == 4) and not self.CT)
+                        res = _cupy_texture_resource(
                             self.vaimennus.reshape((self.Nz[0].item(), self.Ny[0].item(), self.Nx[0].item())),
-                            (self.Nx[0].item(), self.Ny[0].item(), self.Nz[0].item()),
-                            linear=linear_norm, normalized=linear_norm)
+                            (self.Nx[0].item(), self.Ny[0].item(), self.Nz[0].item()))
+                        self.d_atten = _cupy_texture_object(res, linear=linear_norm, normalized=linear_norm)
+                        if linear_norm and (self.FPType in (1, 2, 3) or self.BPType in (1, 2, 3)):
+                            self.d_attenPoint = _cupy_texture_object(res, linear=False, normalized=False)
                 if self.useMaskFP:
                     if not self.useImages:
                         self.d_maskFP = upload(self.maskFP)
