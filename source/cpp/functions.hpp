@@ -2828,15 +2828,11 @@ inline std::vector<double> attVolumeKeyType6(const float* atten, const scalarStr
 	return k;
 }
 
-// The device memory that the retained attenuation of a subset may use: the fraction of the available memory that the option type6AttenuationCache
-// gives (default 0.4, clamped to [0, 0.9]; 0 keeps nothing, so the backprojection recomputes the attenuation). Available memory is, for CUDA and HIP, the
-// free memory of the device and the part of ArrayFire's pool that is not in use, and, for OpenCL, the whole memory of the device (which has no
-// query for the free part)
+// Retain subset attenuation for backprojection within the type-6 device budget.
 inline int64_t attBudgetType6(ProjectorClass& proj, const scalarStruct& inputScalars) {
-	double frac = static_cast<double>(inputScalars.type6AttenuationCache);
-	if (!(frac > 0.0))
-		return 0;
-	frac = (std::min)(frac, 0.9);
+    const double mib = inputScalars.type6Cache;
+    if (mib >= 0.)
+        return static_cast<int64_t>((std::min)(mib * 1048576., static_cast<double>(proj.getGlobalMem())));
 	int64_t avail = proj.getGlobalMem();
 #if defined(CUDA) || defined(HIP)
 	size_t memFree = 0ULL, memTotal = 0ULL;
@@ -2846,7 +2842,7 @@ inline int64_t attBudgetType6(ProjectorClass& proj, const scalarStruct& inputSca
 		avail = static_cast<int64_t>(memFree) + static_cast<int64_t>(allocBytes > lockBytes ? allocBytes - lockBytes : 0);
 	}
 #endif
-	return (std::max)(static_cast<int64_t>(frac * static_cast<double>(avail)), static_cast<int64_t>(0));
+    return (std::max<int64_t>)(0, (std::min<int64_t>)(avail / 2, 13LL << 30));
 }
 
 

@@ -127,12 +127,20 @@ class projectorClass:
     CDRFCoeffs6: npt.NDArray[np.float32] = np.zeros(5, dtype = np.float32) # {Az, Bz, Axy, Bxy, C} for the on-the-fly CDRF
     CDRFOnTheFly: Optional[bool] = None # Compute the CDRF per projection in the native library (None = automatic)
     type6BPRotation: str = 'adjoint' # Projector type 6: how the backprojection rotates a view back into the image, 'adjoint' (default, exact transpose of the forward rotation) or 'fast' (cheaper gather, only an approximate transpose)
+    # Python type-6 operators (ArrayFire and PyTorch, including MPS).
+    type6AttenuationMode: int = 2  # 0 through whole voxel, 1 to centre, 2 averaged over voxel.
+    type6RotationCompensation: bool = True  # Correct on-the-fly CDRF for rotation blur.
     # Custom PyTorch type-6 table (gFilter with gFilterSpacing in mm).
     type6PSFMode: str = 'dense'  # 'dense', 'crop', or 'rank1'
     type6PSFAxialRadiusMM: float = 59.04
-    type6PSFCacheMB: float = 2048.0  # PSF, rotation grid, and CT factor cache in MiB.
-    type6PSFViewBatch: int = 8  # PyTorch dense/crop views per batch; one uses the per-view path.
-    type6AttenuationCache: float = 0.4 # Projector type 6: fraction of the available GPU memory the attenuation cache may use (clamped to [0, 0.9], 0 = keep nothing)
+    # Device tensor budget in MiB. None sizes it at first use, zero disables storage.
+    type6Cache: Optional[float] = None
+    type6PSFUseFFT: bool = True  # CUDA/MPS dense PSFs with large kernels. False keeps spatial convolution.
+    type6PSFUseTriton: bool = False  # Fuse CUDA Fourier products and CT-weighted BP scatter.
+    type6PSFUseMetalKernels: bool = False  # MPS equivalent, requires torch.mps.compile_shader.
+    type6PSFHalfCT: bool = False  # Store batched transmission factors in FP16 (approximate).
+    type6PSFViewBatch: Optional[int] = None  # Auto for multiresolution, otherwise 8. One disables batching.
+    type6PSFMergeSides: bool = True  # Combine compatible dense transverse slabs on the coarse grid.
     CDRFModel: str = 'gaussian' # Projector type 6: the model of the collimator response of the on-the-fly CDRF, 'gaussian' (default) or 'square' (square holes: a triangle convolved with the intrinsic Gaussian)
     cropProjections: Optional[bool] = None # Type-6 SPECT detector-window crop; automatic by default, forced on for an off-centre FOV
     radiusPerProj: npt.NDArray[np.float32] = np.empty(0, dtype = np.float32)
@@ -3783,7 +3791,7 @@ class projectorClass:
             ('blurPlanes2F', ctypes.POINTER(ctypes.c_float)),
             ('CDRFCoeffs6', ctypes.POINTER(ctypes.c_float)),
             ('CDRFOnTheFly', ctypes.c_bool),
-            ('type6AttenuationCache', ctypes.c_float),
+            ('type6Cache', ctypes.c_float),
             ('cdrfModel6', ctypes.c_uint32),
             ('bpRot6', ctypes.c_uint32),
             ('radiusPerProj', ctypes.POINTER(ctypes.c_float)),

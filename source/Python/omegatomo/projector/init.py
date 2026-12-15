@@ -1031,7 +1031,7 @@ def initProjector(self):
     self.projectorInitialized = False
     if getattr(self, '_type6_custom_psf', False):
         from .type6_psf import Type6PSFCache
-        self._type6_psf_cache = Type6PSFCache(self.type6PSFCacheMB)
+        self._type6_psf_cache = Type6PSFCache(self.type6Cache)
     if self.useAF:
         try:
             import arrayfire as af

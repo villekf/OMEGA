@@ -475,9 +475,8 @@ typedef struct structForScalars {
 	// Depth-dependent collimator-detector response coefficients for projector type 6: {Az, Bz, Axy, Bxy, C}
 	// with FWHM_axis(z_mm) = sqrt((A_axis * z + B_axis)^2 + C^2), z the distance from the collimator surface in mm
 	float CDRFCoeffs6[5] = { 0.f, 0.f, 0.f, 0.f, 0.f };
-	// The fraction of the available device memory that the type-6 projector may use to keep the attenuation of the
-	// forward projection of a subset for its backprojection (option type6AttenuationCache, clamped to [0, 0.9], 0 = keep nothing)
-	float type6AttenuationCache = 0.4f;
+	// Type-6 cache limit in MiB. Negative selects automatic sizing.
+	float type6Cache = -1.f;
 	// The largest absolute lateral shift of the detector panel over all projections of the rotation-based
 	// SPECT projector, in mm (the maximum of |blurPlanes2F| * dx[0]). Used to size the rotated grid of the
 	// main volume with multi-resolution, see rotGridType6

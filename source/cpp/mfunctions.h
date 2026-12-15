@@ -513,9 +513,8 @@ inline void form_data_variables(Weighting& w_vec, const mxArray* options, scalar
 		// How the backprojection rotates a view back into the image (option type6BPRotation, mapped to a number by SPECTParameters; older option structs without the field keep the exact adjoint)
 		if (mxGetFieldNumber(options, "bpRot6") >= 0 && mxGetNumberOfElements(mxGetField(options, 0, "bpRot6")) == 1)
 			inputScalars.bpRot6 = getScalarUInt32(options, 0, "bpRot6");
-		// The fraction of the available device memory that the attenuation cache may use (older option structs without the field keep the default)
-		if (mxGetFieldNumber(options, "type6AttenuationCache") >= 0 && mxGetNumberOfElements(mxGetField(options, 0, "type6AttenuationCache")) == 1)
-			inputScalars.type6AttenuationCache = getScalarFloat(getField(options, 0, "type6AttenuationCache"));
+		if (mxGetFieldNumber(options, "type6Cache") >= 0 && mxGetNumberOfElements(mxGetField(options, 0, "type6Cache")) == 1)
+			inputScalars.type6Cache = getScalarFloat(getField(options, 0, "type6Cache"));
 		w_vec.angles = getSingles(options, "angles");
 		w_vec.distInt = getInt32s(options, "blurPlanes");
         w_vec.distInt2 = getInt32s(options, "blurPlanes2");

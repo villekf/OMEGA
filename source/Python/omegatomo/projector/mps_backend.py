@@ -792,8 +792,16 @@ def forward_projection_mps(self: Any, f: Any, subset: int, timestep: int) -> Any
         inputs[volume] = image
     batch_type6 = (self.FPType == 6 and _type6_view_batch(self)
                    and self.nProjSubset[timestep, subset] > 1)
-    ops = _type6_torch_ops(self) if self.FPType == 6 else None
     output = torch.zeros(_projection_size(self, timestep, subset), dtype=torch.float32, device='mps')
+    if batch_type6:
+        from .type6_volumes import forward_volumes
+        with torch.no_grad():
+            if self.use_psf:
+                inputs = [self.computeConvolution(image, v) for v, image in enumerate(inputs)]
+            forward_volumes(self, inputs, output, subset, timestep)
+        torch.mps.synchronize()
+        return output
+    ops = _type6_torch_ops(self) if self.FPType == 6 else None
     for volume, image in enumerate(inputs):
         if self.use_psf:
             image = self.computeConvolution(image, volume)
@@ -802,8 +810,7 @@ def forward_projection_mps(self: Any, f: Any, subset: int, timestep: int) -> Any
             from .projfunctions import type6_forward
             with torch.no_grad(): # Disabling GradMode prevents MPS from retaining per-view state across OSEM subsets.
                 type6_forward(self, image, partial, volume, subset, timestep, ops=ops)
-            if not batch_type6:
-                torch.mps.synchronize()
+            torch.mps.synchronize()
         else:
             args = _kernel_args(self, self.d_scalar_params[timestep][subset][volume], image, partial, subset, timestep, 'forward', volume)
             self.knlF(
@@ -812,8 +819,6 @@ def forward_projection_mps(self: Any, f: Any, subset: int, timestep: int) -> Any
                 group_size=tuple(int(value) for value in self.localSizeFP),
             )
         output += partial
-    if batch_type6:
-        torch.mps.synchronize()
     return output
 
 
@@ -829,6 +834,14 @@ def backward_projection_mps(self: Any, y: Any, subset: int, timestep: int) -> An
         raise ValueError(f'Backprojection input has {y.numel()} elements, expected {expected}')
     batch_type6 = (self.BPType == 6 and _type6_view_batch(self)
                    and self.nProjSubset[timestep, subset] > 1)
+    if batch_type6:
+        from .type6_volumes import backward_volumes
+        with torch.no_grad():
+            outputs = backward_volumes(self, y, subset, timestep)
+            if self.use_psf:
+                outputs = [self.computeConvolution(image, v) for v, image in enumerate(outputs)]
+        torch.mps.synchronize()
+        return outputs[0] if self.nMultiVolumes == 0 else outputs
     ops = _type6_torch_ops(self) if self.BPType == 6 else None
     outputs: list[Any] = []
     for volume in range(int(self.nMultiVolumes) + 1):
@@ -837,8 +850,7 @@ def backward_projection_mps(self: Any, y: Any, subset: int, timestep: int) -> An
             from .projfunctions import type6_backward
             with torch.no_grad():
                 type6_backward(self, y, output, volume, subset, timestep, ops=ops)
-            if not batch_type6:
-                torch.mps.synchronize()
+            torch.mps.synchronize()
         else:
             args = _kernel_args(self, self.d_scalar_params[timestep][subset][volume], y, output, subset, timestep, 'backward', volume)
             self.knlB(
@@ -847,6 +859,4 @@ def backward_projection_mps(self: Any, y: Any, subset: int, timestep: int) -> An
                 group_size=tuple(int(value) for value in self.localSizeBP),
             )
         outputs.append(self.computeConvolution(output, volume) if self.use_psf else output)
-    if batch_type6:
-        torch.mps.synchronize()
     return outputs[0] if self.nMultiVolumes == 0 else outputs

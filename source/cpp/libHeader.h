@@ -602,8 +602,8 @@ struct inputStruct {
     float* CDRFCoeffs6 = nullptr;
     // Compute the collimator-detector response separately for every projection
     bool CDRFOnTheFly = false;
-    // The fraction of the available device memory that the attenuation cache of projector type 6 may use
-    float type6AttenuationCache = 0.f;
+    // Type-6 cache limit in MiB. Negative selects automatic sizing.
+    float type6Cache = -1.f;
     // The model of the collimator response of the on-the-fly CDRF of projector type 6: 0 = Gaussian, 1 = square holes
     uint32_t cdrfModel6 = 0U;
     // How the backprojection of projector type 6 rotates a view back into the image: 0 = exact adjoint of the forward rotation, 1 = fast gather
@@ -1179,7 +1179,7 @@ void copyStruct(inputStruct& options, structForScalars& inputScalars, Weighting&
         inputScalars.CDRFOnTheFly = options.CDRFOnTheFly;
         inputScalars.cdrfModel6 = options.cdrfModel6;
         inputScalars.bpRot6 = options.bpRot6;
-        inputScalars.type6AttenuationCache = options.type6AttenuationCache;
+        inputScalars.type6Cache = options.type6Cache;
         w_vec.angles = options.angles;
         w_vec.swivelAngles = options.swivelAngles;
         w_vec.distInt = options.blurPlanes;

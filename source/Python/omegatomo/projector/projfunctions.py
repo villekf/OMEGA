@@ -968,6 +968,9 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
                 dtype=torch.float32,
                 device=inputs[0].device,
             )
+            if _type6_view_batch(self) and self.nProjSubset[timestep, subset] > 1:
+                from .type6_volumes import forward_volumes
+                return forward_volumes(self, inputs, output, subset, timestep)
             for volume, image in enumerate(inputs):
                 partial = torch.zeros_like(output)
                 type6_forward(self, image, partial, volume, subset, timestep, ops=ops)
@@ -1427,6 +1430,12 @@ def _backwardProjectionFlat(self, y, subset = -1, timestep = -1):
             count = y.numel()
             if count != expected:
                 raise ValueError(f'Backprojection input has {count} elements; expected {expected}')
+            if _type6_view_batch(self) and self.nProjSubset[timestep, subset] > 1:
+                from .type6_volumes import backward_volumes
+                outputs = backward_volumes(self, y, subset, timestep)
+                if self.use_psf:
+                    outputs = [self.computeConvolution(image, v) for v, image in enumerate(outputs)]
+                return outputs[0] if int(self.nMultiVolumes) == 0 else outputs
             outputs = []
             for volume in range(int(self.nMultiVolumes) + 1):
                 output = torch.zeros(
@@ -2294,8 +2303,7 @@ def _type6_on_the_fly_cdrf(self: Any, volume: int, view: int) -> np.ndarray:
     coeff = np.asarray(self.CDRFCoeffs6, dtype=np.float64).reshape(-1)
     az, bz, axy, bxy, intrinsic = map(float, coeff[:5])
     sigma_coeff = 1. / (2. * np.sqrt(2. * np.log(2.)))
-    import os
-    if os.environ.get('TYPE6_ROTCOMP', '1') != '0':
+    if getattr(self, 'type6RotationCompensation', True):
         comp = _type6_rotation_variance(self, volume, view, (grid_nx, grid_ny))
     else:
         comp = sigma_coeff * sigma_coeff
@@ -2694,7 +2702,6 @@ def _type6_torch_measurement_weights(self: Any, data: Any, projections: int, tim
     cols = int(getattr(self, 'measurement_nColsD', self.nColsD))
     pixels = rows * cols
     device = data.device
-    detector = _type6_torch_detector_vector(self, timestep, subset, device)
     weights = torch.ones_like(data)
 
     def central_ray_weights():
@@ -2716,6 +2723,13 @@ def _type6_torch_measurement_weights(self: Any, data: Any, projections: int, tim
         if values.numel() == pixels:
             return values.reshape(cols, rows).unsqueeze(0).expand(projections, -1, -1)
         if values.numel() == int(self.nHeads) * pixels:
+            def detector_ids():
+                return _type6_torch_detector_vector(self, timestep, subset, device)
+
+            if getattr(self, '_type6_custom_psf', False):
+                detector = self._type6_psf_cache.get(('detector-ids', timestep, subset), data, detector_ids)
+            else:
+                detector = detector_ids()
             return values.reshape(int(self.nHeads), cols, rows).index_select(0, detector)
         return values.reshape(projections, cols, rows)
 
@@ -2755,6 +2769,14 @@ def _type6_torch_measurement_weights(self: Any, data: Any, projections: int, tim
     if global_factor != 1.:
         weights *= global_factor
     return weights
+
+
+def _type6_attenuation_mode(options):
+    """Select the emission model independently of acquisition geometry."""
+    mode = getattr(options, 'type6AttenuationMode', 2)
+    if isinstance(mode, bool) or not isinstance(mode, (int, np.integer)) or mode not in (0, 1, 2):
+        raise ValueError('type6AttenuationMode must be 0 (whole voxel), 1 (centre) or 2 (average).')
+    return int(mode)
 
 
 def _type6_arrayfire_ops(self: Any):
@@ -3221,13 +3243,7 @@ def _type6_arrayfire_ops(self: Any):
                                         np.clip(ix, 0, src_nx - 1)]
                                 * (wy * wx * valid).astype(np.float32)[None, :, :])
         cumulative = np.cumsum(rotated, axis=2, dtype=np.float32)
-        import os
-        try:
-            attenuation_mode = int(os.environ.get('TYPE6_ATTCONV', '2')[:1])
-        except (TypeError, ValueError):
-            attenuation_mode = 2
-        if attenuation_mode not in (0, 1, 2):
-            attenuation_mode = 2
+        attenuation_mode = _type6_attenuation_mode(self)
         if attenuation_mode == 0:
             factors_group = np.exp(-cumulative * dx)
         else:
@@ -3442,9 +3458,6 @@ def _type6_torch_ops(self: Any):
     from torchvision.transforms.functional import affine, rotate
     attenuation_source_cache = {}
     custom_psf = getattr(self, '_type6_custom_psf', False)
-    if custom_psf:
-        from .type6_psf import Type6PSFCache
-        shared_ct = Type6PSFCache(min(64, self.type6PSFCacheMB / 4))
 
     def shift_kernel(kernel: Any, plane: int, nx: int) -> Any:
         shifted = torch.zeros_like(kernel)
@@ -3545,6 +3558,12 @@ def _type6_torch_ops(self: Any):
         return torch.matmul(torch.matmul(axial.transpose(0, 1), value), trans)
 
     def detector_matrices(like: Any, volume: int, grid: tuple[int, int]) -> tuple[Any, Any]:
+        if custom_psf:
+            key = ('detector-matrices', volume, grid)
+            return self._type6_psf_cache.get(key, like, lambda: build_detector_matrices(like, volume, grid))
+        return build_detector_matrices(like, volume, grid)
+
+    def build_detector_matrices(like, volume, grid):
         rows, cols, trans_a, trans_b, axial_a, axial_b = _type6_detector_map(self, volume, grid)
         det_z = torch.arange(cols, dtype=like.dtype, device=like.device)[:, None]
         src_z = torch.arange(grid[1], dtype=like.dtype, device=like.device)[None, :]
@@ -3624,12 +3643,13 @@ def _type6_torch_ops(self: Any):
 
     def attenuation_transmission(rotated, dx_path):
         accumulated = torch.cumsum(rotated, dim=-1)
+        attenuation_mode = _type6_attenuation_mode(self)
+        if (attenuation_mode == 2 and getattr(self, 'type6PSFUseTriton', False)
+                and accumulated.is_cuda and not torch.version.hip and not torch.is_grad_enabled()
+                and accumulated.dtype == torch.float32 and accumulated.is_contiguous()):
+            from .type6_triton import transmission
+            return transmission(accumulated, dx_path)
         previous = torch.cat((torch.zeros_like(accumulated[..., :1]), accumulated[..., :-1]), dim=-1)
-        from os import environ
-        try:
-            attenuation_mode = int(environ.get('TYPE6_ATTCONV', '2')[:1])
-        except (TypeError, ValueError):
-            attenuation_mode = 2
         if attenuation_mode == 0:
             factors_group = torch.exp(-dx_path * accumulated)
         elif attenuation_mode == 1:
@@ -3647,7 +3667,6 @@ def _type6_torch_ops(self: Any):
         return factors_group
 
     def batched_attenuation_factors(volume, timestep, views, like, axial, trans):
-        from os import environ
 
         cache = self._type6_psf_cache
         group = cache.get_geometry(('ct-group-geometry', volume), lambda: _type6_attenuation_group(self, volume))
@@ -3683,9 +3702,13 @@ def _type6_torch_ops(self: Any):
                  & (x[None, None, :] >= 0) & (x[None, None, :] < att_nx))
         z, y, x = z.clamp(0, src_nz - 1), y.clamp(0, group_rows - 1), x.clamp(0, att_nx - 1)
 
-        # The scan along depth must start at the full group boundary. Only
-        # materialize the detector window after the accumulated path is known.
-        step = max(1, (2**22) // (src_nz * group_rows * att_nx))
+        # Each transverse row is independent, but the attenuation integral
+        # must include the complete depth ray, even outside the image grid.
+        offset = (group_rows - grid_ny) // 2
+        first = max(0, min(group_rows - 1, offset + trans.start))
+        last = max(first + 1, min(group_rows, offset + trans.stop))
+        y = y - first
+        step = max(1, (2**22) // (src_nz * (last - first) * att_nx))
         windows = []
         for start in range(views.start, views.stop, step):
             stop = min(start + step, views.stop)
@@ -3703,13 +3726,19 @@ def _type6_torch_ops(self: Any):
                 grid = functional.affine_grid(
                     like.new_tensor(theta), (stop - start, src_nz, group_rows, att_nx), align_corners=False,
                 )
+                if (getattr(self, 'type6PSFUseTriton', False) and source.is_cuda
+                        and not torch.version.hip and not torch.is_grad_enabled()
+                        and source.dtype == torch.float32 and _type6_attenuation_mode(self) == 2
+                        and att_nx <= 1024 and grid.stride(-2) == 2 and grid.stride(-1) == 1):
+                    from .type6_triton import ct_rays
+                    return ct_rays(source, grid[:, first:last], dx)
                 rotated = functional.grid_sample(
-                    source.unsqueeze(0).expand(stop - start, -1, -1, -1), grid, align_corners=False,
+                    source.unsqueeze(0).expand(stop - start, -1, -1, -1), grid[:, first:last], align_corners=False,
                 )
                 return attenuation_transmission(rotated, dx)
 
-            key = ('ct-group', representative, frame, start, stop, environ.get('TYPE6_ATTCONV', '2'))
-            factors = shared_ct.get(key, like, build_group) if len(members) > 1 else build_group()
+            key = ('ct-group', representative, frame, start, stop, first, last, _type6_attenuation_mode(self))
+            factors = cache.get(key, like, build_group) if len(members) > 1 else build_group()
             window = factors[:, z[:, None, None], y[None, :, None], x[None, None, :]]
             windows.append(torch.where(valid, window, 1.))
         return windows[0] if len(windows) == 1 else torch.cat(windows)
@@ -3769,10 +3798,9 @@ def _type6_torch_ops(self: Any):
     def cached_attenuation_factors(volume: int, timestep: int, subset: int, view: int, like: Any) -> Any:
         if not custom_psf:
             return attenuation_factors(volume, timestep, subset, view, like)
-        from os import environ
         nz = axial_grid(volume)[0]
         ny = _type6_rotation_grid(self, volume)[1]
-        key = ('ct', volume, timestep, view, environ.get('TYPE6_ATTCONV', '2'))
+        key = ('ct', volume, timestep, view, _type6_attenuation_mode(self))
         return self._type6_psf_cache.get(
             key, like,
             lambda: batched_attenuation_factors(
@@ -3858,7 +3886,8 @@ def _type6_torch_ops(self: Any):
 def _type6_view_batch(self):
     return (
         getattr(self, '_type6_custom_psf', False)
-        and self.type6PSFMode in ('dense', 'crop') and self.type6PSFViewBatch > 1
+        and self.type6PSFMode in ('dense', 'crop')
+        and (self.type6PSFViewBatch is None or self.type6PSFViewBatch > 1)
     )
 
 

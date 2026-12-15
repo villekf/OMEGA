@@ -23,11 +23,35 @@ class Type6ViewBatches:
         self.use_attenuation = options.attenuation_correction and options.CTAttenuation
         self.scale = _type6_path_weight(options, volume, start, self.nx)
         # Limit the size of each rotated workspace on large grids.
-        self.batch = min(options.type6PSFViewBatch, max(1, (2**25) // (self.gz * self.gy * self.gx)))
+        requested = options.type6PSFViewBatch
+        self.adaptive = requested is None and bool(getattr(options, 'nMultiVolumes', 0))
+        if requested is None:
+            requested = (96 if volume else 32) if self.adaptive else 8
+        self.batch = min(requested, max(1, (2**25) // (self.gz * self.gy * self.gx)))
 
     def __iter__(self):
         for start in range(self.start, self.stop, self.batch):
             yield range(start, min(start + self.batch, self.stop))
+
+    def _view_key(self, views):
+        # Gates can repeat the same views at different global indices. Both
+        # rotation and CT sampling depend on angle and lateral panel shift.
+        if getattr(self.options, 'Nt', 1) == 1:
+            return views.start, views.stop
+        span = slice(views.start, views.stop)
+        angles = np.asarray(self.options.swivelAngles).ravel()[span]
+        shifts = np.asarray(self.options.blurPlanes2F).ravel()[span]
+        return angles.tobytes(), shifts.tobytes()
+
+    def _ct_frame(self):
+        if getattr(self.options, 'Nt', 1) == 1:
+            return 0
+        from .projfunctions import _type6_attenuation_map_extent
+        cache = self.options._type6_psf_cache
+        frame_size = cache.get_geometry(
+            'ct-frame-size', lambda: int(np.prod(_type6_attenuation_map_extent(self.options)[3:])),
+        )
+        return 0 if np.size(self.options.vaimennus) == frame_size else self.timestep
 
     def _grid(self, views, like):
         def build():
@@ -38,7 +62,7 @@ class Type6ViewBatches:
             ])
             return F.affine_grid(theta, (len(views), self.nz, self.gy, self.gx), align_corners=False)
 
-        key = ('rotation-grid', self.volume, views.start, views.stop)
+        key = ('rotation-grid', self.volume, self._view_key(views))
         return self.options._type6_psf_cache.get(key, like, build)
 
     def _filters(self, views, like):
@@ -60,14 +84,17 @@ class Type6ViewBatches:
         return self.options._type6_psf_cache.get(key, like, build)
 
     def _attenuation(self, views, like, axial, trans):
-        from os import environ
+        from .projfunctions import _type6_attenuation_mode
 
-        key = ('packed-ct', self.volume, self.timestep, views.start, views.stop,
-               axial.start, axial.stop, trans.start, trans.stop, environ.get('TYPE6_ATTCONV', '2'))
-        return self.options._type6_psf_cache.get(
-            key, like,
-            lambda: self.ops.batched_attenuation_factors(self.volume, self.timestep, views, like, axial, trans),
-        )
+        half = getattr(self.options, 'type6PSFHalfCT', False) and like.dtype == torch.float32
+        key = ('packed-ct', self.volume, self._ct_frame(), self._view_key(views), half,
+               axial.start, axial.stop, trans.start, trans.stop, _type6_attenuation_mode(self.options))
+
+        def build():
+            factors = self.ops.batched_attenuation_factors(self.volume, self.timestep, views, like, axial, trans)
+            return factors.half() if half else factors
+
+        return self.options._type6_psf_cache.get(key, like, build)
 
     @staticmethod
     def _blur(images, weights):
@@ -77,7 +104,128 @@ class Type6ViewBatches:
                            padding=(weights.shape[2] // 2, weights.shape[3] // 2))
         return outputs.reshape(views, nx, ny, nz).permute(0, 3, 2, 1)
 
-    def _detector_window(self, weights, like):
+    def _fft_plan(self, like):
+        from .type6_psf import type6_psf_lattice
+
+        if not (like.device.type in ('cuda', 'mps') and like.dtype == torch.float32 and self.options.type6PSFMode == 'dense'
+                and getattr(self.options, 'type6PSFUseFFT', True)):
+            return None
+        lattice = type6_psf_lattice(self.options, self.volume)
+        ky, kz = lattice.shape[1:]
+        # Coarse multiresolution volumes can amortize a smaller FFT
+        # across many views when fused frequency products are available.
+        coarse = self.volume > 0 and self._fused(like)
+        if ky * kz < (128 if coarse else 512):
+            return None
+        axial, trans = self._detector_window((ky, kz), like)
+        ny, nz = trans.stop - trans.start, axial.stop - axial.start
+        # The central "same" output only needs one radius of zero padding.
+        sy = ((max(ny + ky // 2, ky) + 7) // 8) * 8
+        # For batched multiresolution cuFFT, 44 rows avoids the workspace
+        # and batch-size penalty of padding a 41–44 row transform to 48.
+        if self.adaptive and like.is_cuda and self._fused(like) and sy == 48 and max(ny + ky // 2, ky) <= 44:
+            sy = 44
+        sz = ((max(nz + kz // 2, kz) + 7) // 8) * 8
+        if like.device.type == 'mps':
+            from .type6_metal import supports_fft
+            if not supports_fft((sy, sz)):
+                return None
+        return lattice, axial, trans, (sy, sz)
+
+    def _fused(self, like):
+        if torch.is_grad_enabled():
+            return False
+        if like.device.type == 'mps':
+            return getattr(self.options, 'type6PSFUseMetalKernels', False)
+        return like.is_cuda and not torch.version.hip and getattr(self.options, 'type6PSFUseTriton', False)
+
+    def _plans(self, like):
+        plan = self._fft_plan(like)
+        if plan:
+            lattice, axial, trans, size = plan
+            limit = (2**25) // (self.gx * size[0] * size[1])
+            if self.adaptive and limit:
+                self.batch = min(self.batch, limit)
+        for views in self:
+            if plan and len(views) <= limit:
+                weights = self._spectrum(views, like, lattice, size)
+                yield views, axial, trans, weights, size
+            else:
+                weights = self._filters(views, like)
+                az, tr = self._detector_window(weights.shape[-2:], like)
+                yield views, az, tr, weights, None
+
+    def _spectrum(self, views, like, lattice, size):
+        from .type6_psf import type6_depth_coordinates
+
+        cache = self.options._type6_psf_cache
+
+        def build():
+            # The FFT is linear. Transform the small depth table once instead
+            # of transforming a full bank of interpolated kernels per view.
+            table = torch.as_tensor(np.asarray(lattice, dtype=np.float32), device=like.device)
+            ky, kz = lattice.shape[1:]
+            padded = F.pad(table, (0, size[1] - kz, 0, size[0] - ky))
+            # Normalize the cached table once so both inverse FFTs can skip scaling.
+            return torch.fft.rfft2(padded.roll((-(ky // 2), -(kz // 2)), (-2, -1)), norm='forward')
+
+        table = cache.get(('psf-frequency-table', self.volume, size), like, build)
+
+        def depth_lookup():
+            positions = type6_depth_coordinates(self.options, self.volume, slice(views.start, views.stop),
+                                                self.gx, len(lattice)).ravel()
+            # Split double precision coordinates on the host, including on MPS.
+            lower = positions.astype(np.int32)
+            fractions = (positions - lower).astype(np.float32)
+            return (torch.as_tensor(lower, device=like.device),
+                    torch.as_tensor(fractions, device=like.device))
+
+        # Depth depends on collimator distance, not just angle and panel shift.
+        key = ('psf-depth', self.volume, views.start, views.stop, self.gx, len(lattice))
+        indices, fractions = cache.get(key, like, depth_lookup)
+        if (self._fused(like) and self.gx <= 512 and table.numel() < 2**30
+                and len(views) <= 65535):
+            return table, indices, fractions
+        if like.device.type == 'mps':
+            from .type6_metal import interpolate
+            return interpolate(table, indices, fractions).view(len(views), self.gx, size[0], -1)
+        lower = indices.long()
+        fraction = fractions.to(table.dtype)[:, None, None]
+        spectrum = torch.lerp(table.index_select(0, lower), table.index_select(0, lower + 1), fraction)
+        return spectrum.view(len(views), self.gx, size[0], -1)
+
+    @staticmethod
+    def _fft_forward(images, spectrum, size):
+        _, nz, ny, _ = images.shape
+        transformed = torch.fft.rfft2(images.permute(0, 3, 2, 1), s=size)
+        # Sum over depth before the inverse transform. FP is cross-correlation.
+        if isinstance(spectrum, tuple):
+            if transformed.device.type == 'mps':
+                from .type6_metal import frequency_product
+            else:
+                from .type6_triton import frequency_product
+            product = frequency_product(transformed, *spectrum, adjoint=False)
+        else:
+            product = (transformed * spectrum.conj()).sum(1)
+        planes = torch.fft.irfft2(product, s=size, norm='forward')
+        return planes[:, :ny, :nz].transpose(1, 2)
+
+    @staticmethod
+    def _fft_adjoint(planes, spectrum, size):
+        _, nz, ny = planes.shape
+        transformed = torch.fft.rfft2(planes.transpose(1, 2), s=size)
+        if isinstance(spectrum, tuple):
+            if transformed.device.type == 'mps':
+                from .type6_metal import frequency_product
+            else:
+                from .type6_triton import frequency_product
+            product = frequency_product(transformed, *spectrum, adjoint=True)
+        else:
+            product = transformed[:, None] * spectrum
+        images = torch.fft.irfft2(product, s=size, norm='forward')
+        return images[:, :, :ny, :nz].permute(0, 3, 2, 1)
+
+    def _detector_window(self, kernel_shape, like):
         def build():
             axial, trans = self.ops.detector_matrices(like, self.volume, (self.gy, self.gz))
             bounds = []
@@ -96,15 +244,13 @@ class Type6ViewBatches:
 
         # The tent interpolation reads only its occupied rows. The convolution
         # can bring neighboring voxels into those rows within the PSF halo.
-        axial = with_halo(*bounds[0], weights.shape[3] // 2, self.gz)
-        trans = with_halo(*bounds[1], weights.shape[2] // 2, self.gy)
+        axial = with_halo(*bounds[0], kernel_shape[1] // 2, self.gz)
+        trans = with_halo(*bounds[1], kernel_shape[0] // 2, self.gy)
         return axial, trans
 
     def forward(self, image):
         projections = []
-        for views in self:
-            weights = self._filters(views, image)
-            axial, trans = self._detector_window(weights, image)
+        for views, axial, trans, weights, size in self._plans(image):
             if axial.start == axial.stop or trans.start == trans.stop:
                 projections.append(image.new_zeros((len(views), self.gz, self.gy)))
                 continue
@@ -116,7 +262,8 @@ class Type6ViewBatches:
             rotated = rotated[:, axial]
             if self.use_attenuation:
                 rotated = rotated * self._attenuation(views, image, axial, trans)
-            projection = self._blur(rotated, weights).sum(dim=3) * self.scale
+            projection = (self._fft_forward(rotated, weights, size) if size else
+                          self._blur(rotated, weights).sum(dim=3)) * self.scale
             if axial.start or axial.stop != self.gz or trans.start or trans.stop != self.gy:
                 projection = F.pad(projection, (trans.start, self.gy - trans.stop,
                                                 axial.start, self.gz - axial.stop))
@@ -125,19 +272,35 @@ class Type6ViewBatches:
 
     def backward(self, data):
         result = data.new_zeros((self.nz, self.ny, self.nx))
-        for views in self:
-            weights = self._filters(views, data)
-            axial, trans = self._detector_window(weights, data)
+        for views, axial, trans, weights, size in self._plans(data):
             if axial.start == axial.stop or trans.start == trans.stop:
                 continue
             planes = data[views.start - self.start:views.stop - self.start, axial, trans]
-            smeared = (planes * self.scale).unsqueeze(3).expand(-1, -1, -1, self.gx)
-            blurred = self._blur(smeared, weights.flip((-2, -1)))
+            if size:
+                blurred = self._fft_adjoint(planes * self.scale, weights, size)
+            else:
+                smeared = (planes * self.scale).unsqueeze(3).expand(-1, -1, -1, self.gx)
+                blurred = self._blur(smeared, weights.flip((-2, -1)))
+            grid = self._grid(views, data)[:, trans]
             if self.use_attenuation:
-                blurred = blurred * self._attenuation(views, data, axial, trans)
+                factors = self._attenuation(views, data, axial, trans)
+                # The fused transpose writes directly into the unpadded image.
+                # Discard axial padding only after the transpose convolution.
+                if (size and self._fused(data)
+                        and axial.start <= self.pad_lo and axial.stop >= self.pad_lo + self.nz
+                        and grid.stride(-1) == 1 and grid.stride(-2) == 2
+                        and result.numel() < 2**31):
+                    if data.device.type == 'mps':
+                        from .type6_metal import scatter_add
+                    else:
+                        from .type6_triton import scatter_add
+                    region = slice(self.pad_lo - axial.start, self.pad_lo - axial.start + self.nz)
+                    scatter_add(blurred[:, region], factors[:, region], grid, result)
+                    continue
+                blurred = blurred * factors
             if axial.start or axial.stop != self.gz:
                 blurred = F.pad(blurred, (0, 0, 0, 0, axial.start, self.gz - axial.stop))
-            grid = self._grid(views, data)[:, trans].contiguous()
+            grid = grid.contiguous()
             cropped = blurred[:, self.pad_lo:self.pad_lo + self.nz]
             # Input values are unused when only the transpose into the image is requested.
             source = data.new_empty((len(views), self.nz, self.ny, self.nx))

@@ -1282,10 +1282,11 @@ end
 if ~isfield(options, 'type6BPRotation')
     options.type6BPRotation = 'adjoint';
 end
-% Projector type 6: the fraction of the available GPU memory that the attenuation cache may use to keep the attenuation of the
-% forward projection of a subset for its backprojection (clamped to [0, 0.9]). 0 keeps nothing, i.e. the backprojection recomputes it.
-if ~isfield(options, 'type6AttenuationCache')
-    options.type6AttenuationCache = 0.4;
+% Type-6 device cache limit in MiB. Empty selects automatic sizing.
+if ~isfield(options, 'type6Cache')
+    options.type6Cache = [];
+elseif ~isempty(options.type6Cache)
+    validateattributes(options.type6Cache, {'numeric'}, {'real','scalar','finite','nonnegative'});
 end
 if ~isfield(options, 'useHalf') % When true, computations are performed with FP16 precision instead of FP32
     options.useHalf = 0;

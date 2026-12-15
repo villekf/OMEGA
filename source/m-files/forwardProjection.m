@@ -764,7 +764,15 @@ offX=-sind(swivel)*panel; offY=cosd(swivel)*panel;
 geom=struct('inputSize',[attNx,srcNy],'outputSize',[attNx,gridNy]);
 rotated=rotateType6Forward(source,-swivel,offX,offY,geom);
 cumulative=cumsum(rotated,1); previous=zeros(size(cumulative),'like',cumulative); previous(2:end,:,:)=cumulative(1:end-1,:,:);
-mode=2; envMode=getenv('TYPE6_ATTCONV'); if ~isempty(envMode), parsed=str2double(envMode(1)); if isfinite(parsed)&&ismember(parsed,[0,1,2]), mode=parsed; end, end
+% Match the Python type-6 convention. Average over the voxel by default.
+mode = 2;
+if isfield(options, 'type6AttenuationMode')
+    mode = options.type6AttenuationMode;
+    if ~isnumeric(mode) || ~isreal(mode) || ~isscalar(mode) || ~ismember(mode, [0 1 2])
+        error('type6AttenuationFactors:InvalidMode', ...
+            'type6AttenuationMode must be 0 (whole voxel), 1 (centre) or 2 (average).');
+    end
+end
 if mode==0
     factorsGrid=exp(-dx(volume).*cumulative);
 elseif mode==1

@@ -445,7 +445,10 @@ def transferData(options):
     # Scalar struct fields with bespoke values (array sizes, conditional
     # selection, explicit type coercion, etc.) rather than a plain
     # options.<field name> (or renamed) lookup.
+    from omegatomo.projector.type6_psf import type6_cache_mib
+    cache_mib = type6_cache_mib(options)
     scalarValueOverrides = {
+        'type6Cache': -1. if cache_mib is None else cache_mib,
         'CTAttenuation': options.CT_attenuation,
         'localSizeX': int(localSize[0]),
         'localSizeY': int(localSize[1]),

@@ -1,7 +1,7 @@
 """Sample a physical SPECT PSF table for the PyTorch type-6 projector."""
 
 from collections import OrderedDict
-from numbers import Integral
+from numbers import Integral, Real
 from threading import RLock
 
 import numpy as np
@@ -26,27 +26,48 @@ def has_type6_psf_table(options):
 def validate_type6_psf_options(options):
     if not options.useTorch or options.useAF or not (options.useMetal or (options.useCUDA and options.useCuPy)):
         raise ValueError('A custom type-6 PSF table requires PyTorch MPS or CUDA.')
-    if not isinstance(options.type6PSFViewBatch, Integral) or options.type6PSFViewBatch < 1:
-        raise ValueError('type6PSFViewBatch must be a positive integer.')
+    if options.type6PSFViewBatch is not None and (
+        not isinstance(options.type6PSFViewBatch, Integral) or options.type6PSFViewBatch < 1
+    ):
+        raise ValueError('type6PSFViewBatch must be None or a positive integer.')
     if options.type6PSFMode not in ('dense', 'crop', 'rank1'):
         raise ValueError("type6PSFMode must be 'dense', 'crop', or 'rank1'.")
-    if not np.isfinite(options.type6PSFCacheMB) or options.type6PSFCacheMB < 0:
-        raise ValueError('type6PSFCacheMB must be non-negative and finite.')
+    type6_cache_mib(options)
     if options.type6PSFMode == 'crop' and (
         not np.isfinite(options.type6PSFAxialRadiusMM) or options.type6PSFAxialRadiusMM < 0
     ):
         raise ValueError('type6PSFAxialRadiusMM must be non-negative and finite.')
 
 
+def type6_cache_mib(options):
+    budget = getattr(options, 'type6Cache', None)
+    if budget is not None and (not isinstance(budget, Real) or not np.isfinite(budget) or budget < 0):
+        raise ValueError('type6Cache must be None or a non-negative finite size in MiB.')
+    return budget
+
+
 class Type6PSFCache:
     """Bound device storage for view kernels, rotation grids, and CT factors."""
 
-    def __init__(self, budget_mib):
-        self.budget = int(budget_mib * 2**20)
+    def __init__(self, budget_mib=None):
+        self.budget = None if budget_mib is None else int(budget_mib * 2**20)
         self.bytes = 0
-        self.entries = OrderedDict()
+        self.queues = [OrderedDict() for _ in range(3)]
+        self.usage = [0, 0, 0]
         self.geometry = {}
         self.lock = RLock()
+
+    @staticmethod
+    def _auto_budget(like):
+        import torch
+
+        if like.is_cuda:
+            free, _ = torch.cuda.mem_get_info(like.device)
+        elif like.device.type == 'mps' and hasattr(torch.mps, 'recommended_max_memory'):
+            free = torch.mps.recommended_max_memory() - torch.mps.driver_allocated_memory()
+        else:
+            return 2048 * 2**20
+        return max(0, min(13 * 2**30, free // 2))
 
     def get_geometry(self, key, build):
         with self.lock:
@@ -55,39 +76,58 @@ class Type6PSFCache:
             return self.geometry[key]
 
     def get(self, key, like, build):
-        if not self.budget:
-            return build()
         import torch
 
-        # Device work that prepares CT factors is ordered on the launch stream.
-        stream = torch.cuda.current_stream(like.device).cuda_stream if like.is_cuda else None
-        key = (key, like.device, like.dtype, stream)
         with self.lock:
-            if key in self.entries:
-                self.entries.move_to_end(key)
-                return self.entries[key][0]
+            if self.budget is None:
+                self.budget = self._auto_budget(like)
+            if not self.budget:
+                return build()
+            stream = torch.cuda.current_stream(like.device).cuda_stream if like.is_cuda else None
+            kind = key[0]
+            key = (key, like.device, like.dtype, stream)
+            for queue in self.queues:
+                if key in queue:
+                    queue.move_to_end(key)
+                    return queue[key][0]
+
             value = build()
             tensors = value if isinstance(value, tuple) else (value,)
-            size = sum(tensor.numel() * tensor.element_size() for tensor in tensors)
-            if size > self.budget:
+            size = sum(t.numel() * t.element_size() for t in tensors)
+            if kind in ('psf-depth', 'psf-frequency-table', 'detector-ids', 'detector-matrices'):
+                priority = 2
+            elif kind in ('rotation-grid', 'ct-source') and self.usage[1] + size <= self.budget // 2:
+                priority = 1
+            elif kind in ('packed-ct', 'ct') and self.usage[1] + size <= self.budget // 3:
+                # Keep a stable set across cyclic sweeps while leaving room for
+                # the current subset's forward and backward passes.
+                priority = 1
+            else:
+                priority = 0
+            if size + sum(self.usage[priority + 1:]) > self.budget:
                 return value
-            while self.bytes + size > self.budget:
-                _, (_, old_size) = self.entries.popitem(last=False)
-                self.bytes -= old_size
-            self.entries[key] = (value, size)
+            for level in range(priority + 1):
+                queue = self.queues[level]
+                while queue and self.bytes + size > self.budget:
+                    _, (_, removed) = queue.popitem(last=False)
+                    self.usage[level] -= removed
+                    self.bytes -= removed
+            self.queues[priority][key] = (value, size)
+            self.usage[priority] += size
             self.bytes += size
             return value
 
 
-def type6_psf_weights(options, volume, view, nx):
+def type6_psf_lattice(options, volume):
     """Reuse the in-plane interpolation, then sample each view's depth planes."""
-    from scipy.ndimage import map_coordinates
 
     table = options.gFilter
-    du, dv, dd = map(float, options.gFilterSpacing)
-    dx, dy, dz = (float(pitch[volume]) for pitch in (options.dx, options.dy, options.dz))
+    du, dv, _ = map(float, options.gFilterSpacing)
+    dy, dz = float(options.dy[volume]), float(options.dz[volume])
 
     def build_lattice():
+        from scipy.ndimage import map_coordinates
+
         ry = int(np.ceil((table.shape[0] + 1) * du / (2 * dy)))
         rz = int(np.ceil((table.shape[1] + 1) * dv / (2 * dz)))
         trans = np.arange(-ry, ry + 1) * dy / du + (table.shape[0] - 1) / 2
@@ -97,20 +137,32 @@ def type6_psf_weights(options, volume, view, nx):
                                  output=np.float64).transpose(2, 0, 1)
         return np.ascontiguousarray(np.pad(values, ((1, 1), (0, 0), (0, 0))))
 
-    lattice = options._type6_psf_cache.get_geometry(('psf-lattice', dy, dz), build_lattice)
+    return options._type6_psf_cache.get_geometry(('psf-lattice', dy, dz), build_lattice)
+
+
+def type6_depth_coordinates(options, volume, views, nx, planes):
+    """Fractional table indices. Invalid depths select the zero padding plane."""
+    dx = float(options.dx[volume])
+    front = (options.blurPlanesF.ravel()[views].astype(np.float64) - int(options.Nx[0]) / 2) * float(options.dx[0])
+    depth = (np.arange(nx) + .5 - nx / 2) * dx - front[..., None]
+    # The table starts midway through the collimator.
+    coordinates = (depth + float(options.colLxy) / 2) / float(options.gFilterSpacing[2]) + 1
+    valid = (depth > 0) & (coordinates > 0) & (coordinates < planes - 1)
+    return np.where(valid, coordinates, 0.)
+
+
+def type6_psf_weights(options, volume, view, nx):
+    lattice = type6_psf_lattice(options, volume)
     ry, rz = (size // 2 for size in lattice.shape[1:])
-    front = (float(options.blurPlanesF.ravel()[view]) - options.Nx[0] / 2) * float(options.dx[0])
-    depth = (np.arange(nx) + .5 - nx / 2) * dx - front
-    # The table's depth origin is the ODRT ray start, midway through the collimator.
-    coordinates = (depth + float(options.colLxy) / 2) / dd + 1
-    valid = (depth > 0) & (coordinates > 0) & (coordinates < lattice.shape[0] - 1)
+    coordinates = type6_depth_coordinates(options, volume, view, nx, len(lattice))
+    valid = coordinates > 0
     weights = np.zeros((nx, *lattice.shape[1:]), dtype=lattice.dtype)
     positions = coordinates[valid]
     lower = np.floor(positions).astype(np.intp)
     fraction = (positions - lower)[:, None, None]
     weights[valid] = lattice[lower] * (1 - fraction) + lattice[lower + 1] * fraction
     if options.type6PSFMode == 'crop':
-        radius = min(rz, int(np.ceil(options.type6PSFAxialRadiusMM / dz)))
+        radius = min(rz, int(np.ceil(options.type6PSFAxialRadiusMM / float(options.dz[volume]))))
         cropped = weights[:, :, rz - radius:rz + radius + 1]
         total = weights.sum(axis=(1, 2), keepdims=True)
         kept = cropped.sum(axis=(1, 2), keepdims=True)
