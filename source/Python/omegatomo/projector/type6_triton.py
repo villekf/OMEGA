@@ -158,3 +158,30 @@ def ct_rays(source, grid, dx):
             *grid.stride()[:2], BLOCK=triton.next_power_of_2(depth),
         )
     return output
+
+
+@triton.jit
+def _pack(src, ct, out, nz: tl.constexpr, ny: tl.constexpr, nx: tl.constexpr,
+          h: tl.constexpr, w: tl.constexpr, sv, sz, sy, sx, av, az, ay, ax,
+          X: tl.constexpr, Z: tl.constexpr):
+    x = tl.program_id(0) * X + tl.arange(0, X)
+    z = tl.program_id(1) * Z + tl.arange(0, Z)
+    v = tl.program_id(2) // h
+    y = tl.program_id(2) % h
+    mask = (z[:, None] < nz) & (x[None, :] < nx) & (y < ny)
+    a = tl.load(src + v * sv + y * sy + z[:, None] * sz + x[None, :] * sx, mask, 0.)
+    b = tl.load(ct + v * av + y * ay + z[:, None] * az + x[None, :] * ax, mask, 0.)
+    dest = ((v * nx + x[:, None]) * h + y) * w + z[None, :]
+    tl.store(out + dest, tl.trans(a * b), (x[:, None] < nx) & (z[None, :] < w))
+
+
+def pack(src, ct, size):
+    """Multiply by transmission and write zero-padded contiguous FFT planes."""
+    views, nz, ny, nx = src.shape
+    h, w = size
+    out = src.new_empty((views, nx, h, w))
+    with torch.cuda.device(src.device):
+        _pack[(triton.cdiv(nx, 32), triton.cdiv(w, 32), views * h)](
+            src, ct, out, nz, ny, nx, h, w, *src.stride(), *ct.stride(), X=32, Z=32,
+        )
+    return out.permute(0, 3, 2, 1)

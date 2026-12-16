@@ -790,8 +790,7 @@ def forward_projection_mps(self: Any, f: Any, subset: int, timestep: int) -> Any
         if image.numel() != self.N[volume]:
             raise ValueError(f'Volume {volume} has {image.numel()} elements, expected {self.N[volume]}')
         inputs[volume] = image
-    batch_type6 = (self.FPType == 6 and _type6_view_batch(self)
-                   and self.nProjSubset[timestep, subset] > 1)
+    batch_type6 = (self.FPType == 6 and _type6_view_batch(self, self.nProjSubset[timestep, subset]))
     output = torch.zeros(_projection_size(self, timestep, subset), dtype=torch.float32, device='mps')
     if batch_type6:
         from .type6_volumes import forward_volumes
@@ -832,8 +831,7 @@ def backward_projection_mps(self: Any, y: Any, subset: int, timestep: int) -> An
     expected = _projection_size(self, timestep, subset)
     if y.numel() != expected:
         raise ValueError(f'Backprojection input has {y.numel()} elements, expected {expected}')
-    batch_type6 = (self.BPType == 6 and _type6_view_batch(self)
-                   and self.nProjSubset[timestep, subset] > 1)
+    batch_type6 = (self.BPType == 6 and _type6_view_batch(self, self.nProjSubset[timestep, subset]))
     if batch_type6:
         from .type6_volumes import backward_volumes
         with torch.no_grad():

@@ -32,6 +32,12 @@ def validate_type6_psf_options(options):
         raise ValueError('type6PSFViewBatch must be None or a positive integer.')
     if options.type6PSFMode not in ('dense', 'crop', 'rank1'):
         raise ValueError("type6PSFMode must be 'dense', 'crop', or 'rank1'.")
+    rank = getattr(options, 'type6PSFRank', np.inf)
+    if (isinstance(rank, bool) or not isinstance(rank, Real) or not rank > 0
+            or (rank != np.inf and rank != int(rank))):
+        raise ValueError('type6PSFRank must be a positive integer or positive infinity.')
+    if rank != np.inf and (options.type6PSFMode != 'dense' or not getattr(options, 'type6PSFUseFFT', True)):
+        raise ValueError("Finite type6PSFRank requires type6PSFMode='dense' and FFT enabled.")
     type6_cache_mib(options)
     if options.type6PSFMode == 'crop' and (
         not np.isfinite(options.type6PSFAxialRadiusMM) or options.type6PSFAxialRadiusMM < 0

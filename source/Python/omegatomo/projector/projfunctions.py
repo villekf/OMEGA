@@ -968,7 +968,7 @@ def _forwardProjectionFlat(self, f, subset: int = -1, timestep: int = -1):
                 dtype=torch.float32,
                 device=inputs[0].device,
             )
-            if _type6_view_batch(self) and self.nProjSubset[timestep, subset] > 1:
+            if _type6_view_batch(self, self.nProjSubset[timestep, subset]):
                 from .type6_volumes import forward_volumes
                 return forward_volumes(self, inputs, output, subset, timestep)
             for volume, image in enumerate(inputs):
@@ -1430,7 +1430,7 @@ def _backwardProjectionFlat(self, y, subset = -1, timestep = -1):
             count = y.numel()
             if count != expected:
                 raise ValueError(f'Backprojection input has {count} elements; expected {expected}')
-            if _type6_view_batch(self) and self.nProjSubset[timestep, subset] > 1:
+            if _type6_view_batch(self, self.nProjSubset[timestep, subset]):
                 from .type6_volumes import backward_volumes
                 outputs = backward_volumes(self, y, subset, timestep)
                 if self.use_psf:
@@ -3883,11 +3883,12 @@ def _type6_torch_ops(self: Any):
     )
 
 
-def _type6_view_batch(self):
+def _type6_view_batch(self, count):
     return (
         getattr(self, '_type6_custom_psf', False)
         and self.type6PSFMode in ('dense', 'crop')
-        and (self.type6PSFViewBatch is None or self.type6PSFViewBatch > 1)
+        and (getattr(self, 'type6PSFRank', np.inf) != np.inf
+             or (count > 1 and (self.type6PSFViewBatch is None or self.type6PSFViewBatch > 1)))
     )
 
 
@@ -3901,7 +3902,7 @@ def type6_forward(self: Any, image: Any, output: Any, volume: int, subset: int, 
     grid_nz, _, _ = ops.axial_grid(volume)
     source = ops.reshape_image(image, (nz, ny, nx))
     use_attenuation = bool(self.attenuation_correction and self.CTAttenuation)
-    if _type6_view_batch(self) and projections > 1:
+    if _type6_view_batch(self, projections):
         from .type6_batch import Type6ViewBatches
         batches = Type6ViewBatches(self, ops, volume, timestep, subset, start, projections)
         image_views = batches.forward(source)
@@ -3955,7 +3956,7 @@ def type6_backward(self: Any, y: Any, output: Any, volume: int, subset: int, tim
     grid_nz, _, _ = ops.axial_grid(volume)
     data = ops.resample_adjoint(data, volume, grid=(grid_ny, grid_nz))
     use_attenuation = bool(self.attenuation_correction and self.CTAttenuation)
-    if _type6_view_batch(self) and projections > 1:
+    if _type6_view_batch(self, projections):
         from .type6_batch import Type6ViewBatches
         batches = Type6ViewBatches(self, ops, volume, timestep, subset, start, projections)
         image = batches.backward(data)
