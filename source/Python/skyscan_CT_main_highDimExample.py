@@ -186,6 +186,36 @@ options.projector_type = 4
 # centerY = options.Ny / 2
 # radius = options.Nx / 2
 # options.maskBP = ((rows_in_image - centerY)**2 + (columns_in_image - centerX)**2 <= radius**2).astype(np.uint8)
+
+### Automatic mask
+# The backprojection mask (and the forward projection mask) can also be
+# computed automatically from the projections: air is detected in the
+# projections and the object is carved as a visual hull from the detected air.
+# maskBP is a voxel mask: only the voxels inside it are reconstructed.
+# maskFP is a measurement mask: only the measurements (rays) that pass
+# through the mask are used.
+# maskFP is not used with FDK, since FDK has no forward projection.
+# The mask is computed just before the reconstruction and it replaces any
+# manual maskBP/maskFP set above. If autoMaskCacheFile is set, the mask is
+# saved to that file and loaded from it on later runs, as long as the data
+# and the geometry are unchanged. With largeDim only a transaxial (2D) voxel
+# mask is supported and it is returned automatically.
+# The initial value x0 is set to zero outside the mask (not with largeDim).
+# NOTE: It's not guaranteed that this method can always correctly detect air,
+# so it's recommended to test this with FDK reconstruction first.
+useAutoMask = True
+# Optional file for saving and loading the mask
+autoMaskCacheFile = None
+# The reconstruction can also be restricted to the box around the object: the
+# bounding box of the automatic mask plus autoCropPad voxels on every side. The
+# voxel size is unchanged. This is the main speed-up with largeDim, since only
+# the voxels (and subvolumes) of the box are processed. After the
+# reconstruction the image is padded back to the original grid with zeros (air),
+# so the output has the same size as without the crop. Only used if useAutoMask
+# is on. A reconstruction that uses x0 or a manual maskBP of the full grid has
+# to be adapted to the cropped grid (x0 is cropped below, largeDim ignores it).
+useAutoCrop = True
+autoCropPad = 4
 ######################### RECONSTRUCTION SETTINGS #########################
 ### Number of iterations (all reconstruction methods except FDK)
 # Note that using FDK automatically sets this to 1
@@ -430,11 +460,40 @@ options.GGMRF_c = 5
 
 
 
+# Automatic mask
+if useAutoMask:
+    from omegatomo.util.automask import autoMaskCT, cropToMask, uncropImage
+    # The measurement (ray) mask maskFP is only needed by the iterative algorithms: it is not computed with FDK
+    res = autoMaskCT(options, computeMaskFP=not options.FDK, cacheFile=autoMaskCacheFile)
+    options.maskBP = res['maskBP']
+    if not options.FDK:
+        options.maskFP = res['maskFP']
+    if not options.largeDim:
+        # x0 to zero outside the mask (a 2D mask is applied to every slice)
+        mask = np.asarray(res['maskBP'])
+        if mask.ndim == 2:
+            mask = mask[:, :, None]
+        x0 = np.reshape(options.x0, (options.Nx, options.Ny, options.Nz, -1), order='F')
+        x0 = x0 * mask[:, :, :, None].astype(x0.dtype)
+        options.x0 = np.ascontiguousarray(np.reshape(x0, np.shape(options.x0), order='F'))
+    if useAutoCrop:
+        # Reconstruct only the box around the object (the output is padded back to the original grid below)
+        crop = cropToMask(options, res, autoCropPad)
+        if not options.largeDim:
+            x0 = np.reshape(options.x0, crop['fullN'] + (-1,), order='F')[crop['slices'] + (slice(None),)]
+            options.x0 = np.ascontiguousarray(np.reshape(x0, (crop['Nx'], crop['Ny'], crop['Nz']), order='F'))
+        for name in ('Nx', 'Ny', 'Nz', 'FOVa_x', 'FOVa_y', 'axial_fov', 'oOffsetX', 'oOffsetY', 'oOffsetZ'):
+            setattr(options, name, crop[name])
+        options.maskBP = crop['maskBP']
+
 import time
 tic = time.perf_counter()
 pz, fp = reconstructions_mainCT(options)
 toc = time.perf_counter()
 print(f"{toc - tic:0.4f} seconds")
+if useAutoMask and useAutoCrop:
+    # Pad the image back to the original grid (zeros outside the box)
+    pz = uncropImage(pz, crop)
 plt.pyplot.imshow(pz[:,:,500], vmin=0)
 
 from omegatomo.util.volume3Dviewer import volume3Dviewer
