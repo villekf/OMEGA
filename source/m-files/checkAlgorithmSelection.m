@@ -140,6 +140,28 @@ for kk = 1 : numel(varPrior)
         options.(varPrior{kk}) = false;
     end
 end
+if MAP
+    if (isfield(options, 'GGMRF') && options.GGMRF) || (isfield(options, 'NLM') && options.NLM && isfield(options, 'NLGGMRF') && options.NLGGMRF)
+        p = options.GGMRF_p;
+        q = options.GGMRF_q;
+        c = options.GGMRF_c;
+        if ~(isfinite(p) && isfinite(q) && isfinite(c)) || p <= 0 || c <= 0 || q < 0
+            error(['GGMRF/NLGGMRF requires options.GGMRF_p > 0, options.GGMRF_q >= 0 and options.GGMRF_c > 0 (e.g. p = 1.5, q = 1 and c in the units of the image, see the examples), but p = ' num2str(p) ', q = ' num2str(q) ' and c = ' num2str(c) '!'])
+        end
+    end
+    if isfield(options, 'NLM') && ~options.NLM
+        nlNames = {'NLTV','NLRD','NLM_MRP','NLLange','NLGGMRF','NLGM'};
+        nlVariants = {};
+        for kk = 1 : numel(nlNames)
+            if isfield(options, nlNames{kk}) && options.(nlNames{kk})
+                nlVariants = [nlVariants;nlNames(kk)];
+            end
+        end
+        if ~isempty(nlVariants)
+            warning([strjoin(nlVariants', ', ') ' selected, but options.NLM is false. These are variants of the NLM prior and are used only when options.NLM = true.'])
+        end
+    end
+end
 if ~OS && ~MAP && ~options.MLEM && ~(options.only_sinos || options.compute_normalization)
     error('No reconstruction algorithm selected.')
 end
