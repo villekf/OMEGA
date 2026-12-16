@@ -3644,7 +3644,7 @@ def _type6_torch_ops(self: Any):
     def attenuation_transmission(rotated, dx_path):
         accumulated = torch.cumsum(rotated, dim=-1)
         attenuation_mode = _type6_attenuation_mode(self)
-        if (attenuation_mode == 2 and getattr(self, 'type6PSFUseTriton', False)
+        if (attenuation_mode == 2 and getattr(self, 'type6UseTriton', False)
                 and accumulated.is_cuda and not torch.version.hip and not torch.is_grad_enabled()
                 and accumulated.dtype == torch.float32 and accumulated.is_contiguous()):
             from .type6_triton import transmission
@@ -3726,7 +3726,7 @@ def _type6_torch_ops(self: Any):
                 grid = functional.affine_grid(
                     like.new_tensor(theta), (stop - start, src_nz, group_rows, att_nx), align_corners=False,
                 )
-                if (getattr(self, 'type6PSFUseTriton', False) and source.is_cuda
+                if (getattr(self, 'type6UseTriton', False) and source.is_cuda
                         and not torch.version.hip and not torch.is_grad_enabled()
                         and source.dtype == torch.float32 and _type6_attenuation_mode(self) == 2
                         and att_nx <= 1024 and grid.stride(-2) == 2 and grid.stride(-1) == 1):
@@ -3888,7 +3888,7 @@ def _type6_view_batch(self, count):
         getattr(self, '_type6_custom_psf', False)
         and self.type6PSFMode in ('dense', 'crop')
         and (getattr(self, 'type6PSFRank', np.inf) != np.inf
-             or (count > 1 and (self.type6PSFViewBatch is None or self.type6PSFViewBatch > 1)))
+             or (count > 1 and (self.type6ViewBatch is None or self.type6ViewBatch > 1)))
     )
 
 

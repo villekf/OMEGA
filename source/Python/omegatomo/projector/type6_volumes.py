@@ -75,7 +75,7 @@ def _geometry(options, shape, origin):
 
 def _layout(options):
     if (options.nMultiVolumes != 6 or options.type6PSFMode != 'dense'
-            or not getattr(options, 'type6PSFMergeSides', True)):
+            or not getattr(options, 'type6MergeSides', True)):
         return options, None
     layout = options._type6_psf_cache.get_geometry('side-layout', lambda: _side_layout(options))
     if layout is None:

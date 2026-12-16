@@ -87,6 +87,12 @@ def bpRotationIndex(mode) -> int:
         raise ValueError("Unknown options.type6BPRotation %r. The supported values are: %s" % (mode, ", ".join("'%s'" % k for k in BP_ROTATIONS)))
     return BP_ROTATIONS[mode.strip().lower()]
 
+def _type6_alias(name):
+    """Keep earlier projector scripts from silently setting an unused attribute."""
+    return property(lambda self: getattr(self, name),
+                    lambda self, value: setattr(self, name, value))
+
+
 class projectorClass:
     # These parameters are either NumPy arrays or variables that are not needed in the C++ code
     x = np.empty(0, dtype = np.float32)
@@ -136,14 +142,25 @@ class projectorClass:
     type6PSFAxialRadiusMM: float = 59.04
     # Device tensor budget in MiB. None sizes it at first use, zero disables storage.
     type6Cache: Optional[float] = None
-    type6PSFUseFFT: bool = True  # CUDA/MPS dense PSFs with large kernels. False keeps spatial convolution.
-    type6PSFAutoTune: bool = False  # Benchmark CUDA FFT sizes and view batches with Triton.
-    type6PSFUseCuFFT: bool = False  # Allow destructive inverse cuFFT on temporary CUDA products.
-    type6PSFUseTriton: bool = False  # Fuse CUDA Fourier products and CT-weighted BP scatter.
-    type6PSFUseMetalKernels: bool = False  # MPS equivalent, requires torch.mps.compile_shader.
-    type6PSFHalfCT: bool = False  # Store batched transmission factors in FP16 (approximate).
-    type6PSFViewBatch: Optional[int] = None  # None selects automatically. One processes a single view at a time.
-    type6PSFMergeSides: bool = True  # Combine compatible dense transverse slabs on the coarse grid.
+    type6UseFFT: bool = True  # CUDA/MPS dense PSFs with large kernels. False keeps spatial convolution.
+    type6AutoTune: bool = False  # Benchmark CUDA FFT sizes and view batches with Triton.
+    type6UseCuFFT: bool = False  # Allow destructive inverse cuFFT on temporary CUDA products.
+    type6UseTriton: bool = False  # Fuse CUDA Fourier products and CT-weighted BP scatter.
+    type6UseMetalKernels: bool = False  # MPS equivalent, requires torch.mps.compile_shader.
+    type6HalfCT: bool = False  # Store batched transmission factors in FP16 (approximate).
+    type6ViewBatch: Optional[int] = None  # None selects automatically. One processes a single view at a time.
+    type6MergeSides: bool = True  # Combine compatible dense transverse slabs on the coarse grid.
+
+    # Compatibility aliases for the original PyTorch execution options.
+    type6PSFUseFFT = _type6_alias('type6UseFFT')
+    type6PSFAutoTune = _type6_alias('type6AutoTune')
+    type6PSFUseCuFFT = _type6_alias('type6UseCuFFT')
+    type6PSFUseTriton = _type6_alias('type6UseTriton')
+    type6PSFUseMetalKernels = _type6_alias('type6UseMetalKernels')
+    type6PSFHalfCT = _type6_alias('type6HalfCT')
+    type6PSFViewBatch = _type6_alias('type6ViewBatch')
+    type6PSFMergeSides = _type6_alias('type6MergeSides')
+
     CDRFModel: str = 'gaussian' # Projector type 6: the model of the collimator response of the on-the-fly CDRF, 'gaussian' (default) or 'square' (square holes: a triangle convolved with the intrinsic Gaussian)
     cropProjections: Optional[bool] = None # Type-6 SPECT detector-window crop; automatic by default, forced on for an off-centre FOV
     radiusPerProj: npt.NDArray[np.float32] = np.empty(0, dtype = np.float32)

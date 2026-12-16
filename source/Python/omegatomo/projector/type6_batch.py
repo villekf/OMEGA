@@ -45,7 +45,7 @@ class Type6ViewBatches:
 
         self.options = options
         self.ops = ops
-        self.direct = getattr(options, 'type6PSFUseCuFFT', False)
+        self.direct = getattr(options, 'type6UseCuFFT', False)
         rank = getattr(options, 'type6PSFRank', np.inf)
         self.rank = int(rank) if volume == 0 and rank != np.inf else None
         self.volume = volume
@@ -59,7 +59,7 @@ class Type6ViewBatches:
         self.use_attenuation = options.attenuation_correction and options.CTAttenuation
         self.scale = _type6_path_weight(options, volume, start, self.nx)
         # Limit the size of each rotated workspace on large grids.
-        requested = options.type6PSFViewBatch
+        requested = options.type6ViewBatch
         self.adaptive = requested is None and bool(getattr(options, 'nMultiVolumes', 0))
         if requested is None:
             if self.rank:
@@ -126,7 +126,7 @@ class Type6ViewBatches:
     def _attenuation(self, views, like, axial, trans):
         from .projfunctions import _type6_attenuation_mode
 
-        half = getattr(self.options, 'type6PSFHalfCT', False) and like.dtype == torch.float32
+        half = getattr(self.options, 'type6HalfCT', False) and like.dtype == torch.float32
         key = ('packed-ct', self.volume, self._ct_frame(), self._view_key(views), half,
                axial.start, axial.stop, trans.start, trans.stop, _type6_attenuation_mode(self.options))
 
@@ -148,7 +148,7 @@ class Type6ViewBatches:
         from .type6_psf import type6_psf_lattice
 
         dense_fft = (like.device.type in ('cuda', 'mps') and like.dtype == torch.float32
-                     and self.options.type6PSFMode == 'dense' and getattr(self.options, 'type6PSFUseFFT', True))
+                     and self.options.type6PSFMode == 'dense' and getattr(self.options, 'type6UseFFT', True))
         if not (self.rank or dense_fft):
             return None
         lattice = type6_psf_lattice(self.options, self.volume)
@@ -181,8 +181,8 @@ class Type6ViewBatches:
                 if self.rank:
                     raise ValueError('MPS does not support this FFT size for finite type6PSFRank.')
                 return None
-        if not self.rank and (like.is_cuda and self._fused(like) and self.options.type6PSFViewBatch is None
-                and getattr(self.options, 'type6PSFAutoTune', False) and ny and nz
+        if not self.rank and (like.is_cuda and self._fused(like) and self.options.type6ViewBatch is None
+                and getattr(self.options, 'type6AutoTune', False) and ny and nz
                 and self.gx <= 512 and len(lattice) * sy * (sz // 2 + 1) < 2**30):
             from .type6_tuning import tune
             key = ('fft-plan', like.device, self.volume, self.gx, self.gy, self.gz, ny, nz,
@@ -195,8 +195,8 @@ class Type6ViewBatches:
         if torch.is_grad_enabled():
             return False
         if like.device.type == 'mps':
-            return getattr(self.options, 'type6PSFUseMetalKernels', False)
-        return like.is_cuda and not torch.version.hip and getattr(self.options, 'type6PSFUseTriton', False)
+            return getattr(self.options, 'type6UseMetalKernels', False)
+        return like.is_cuda and not torch.version.hip and getattr(self.options, 'type6UseTriton', False)
 
     def _plans(self, like):
         plan = self._fft_plan(like)

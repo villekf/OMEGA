@@ -32,7 +32,7 @@ def _library(source, **constants):
     from .mps_backend import _compile_shader_cached
 
     if not hasattr(torch.mps, 'compile_shader'):
-        raise RuntimeError('type6PSFUseMetalKernels requires torch.mps.compile_shader. '
+        raise RuntimeError('type6UseMetalKernels requires torch.mps.compile_shader. '
                            'Disable it to use the PyTorch MPS path.')
     defines = ''.join(f'#define {name} {value}\n' for name, value in constants.items())
     return _compile_shader_cached(torch, '#include <metal_stdlib>\nusing namespace metal;\n' + defines + source,
