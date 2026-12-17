@@ -247,7 +247,9 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
 	}
 
 	RecMethods MethodList;
-	get_rec_methods(options, MethodList);
+	// The SSS runs no reconstruction algorithm, so MethodList stays default-constructed (all flags false). The algorithm-specific arrays
+	// of the options (lambda, alpha_PKMA, the PDHG step sizes, ...) only exist after prepass_phase, which the options given here have not
+	// gone through. Reading them for PKMA and other algorithms overran the arrays.
 	Weighting w_vec;
 	form_data_variables(w_vec, options, inputScalars, MethodList);
 
