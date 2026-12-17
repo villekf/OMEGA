@@ -79,41 +79,18 @@ if tt == 1
 else
     im_vectors = varargin{3};
 end
-if options.save_iter
-    if options.nMultiVolumes > 0
-        im_vectors.recImage{1}(:,1,tt) = cast(options.x0(:), type);
-        if options.nMultiVolumes >= 2
-            im_vectors.recImage{2}(:,1,tt) = cast(options.x1(:), type);
-            im_vectors.recImage{3}(:,1,tt) = cast(options.x2(:), type);
-        end
-        if options.nMultiVolumes >= 4
-            im_vectors.recImage{4}(:,1,tt) = cast(options.x3(:), type);
-            im_vectors.recImage{5}(:,1,tt) = cast(options.x4(:), type);
-        end
-        if options.nMultiVolumes == 6
-            im_vectors.recImage{6}(:,1,tt) = cast(options.x5(:), type);
-            im_vectors.recImage{7}(:,1,tt) = cast(options.x6(:), type);
-        end
-    else
-        im_vectors.recImage(:,1,tt) = cast(options.x0(:), type);
-    end
-end
 if options.nMultiVolumes > 0
-    im_vectors.recApu{1} = cast(options.x0(:), type);
-    if options.nMultiVolumes >= 2
-        im_vectors.recApu{2} = cast(options.x1(:), type);
-        im_vectors.recApu{3} = cast(options.x2(:), type);
-    end
-    if options.nMultiVolumes >= 4
-        im_vectors.recApu{4} = cast(options.x3(:), type);
-        im_vectors.recApu{5} = cast(options.x4(:), type);
-    end
-    if options.nMultiVolumes == 6
-        im_vectors.recApu{6} = cast(options.x5(:), type);
-        im_vectors.recApu{7} = cast(options.x6(:), type);
+    im_vectors.recApu = mat2cell(cast(options.x0(:), type), double(N(:)), 1);
+    if options.save_iter
+        for kk = 1:numel(N)
+            im_vectors.recImage{kk}(:,1,tt) = im_vectors.recApu{kk};
+        end
     end
 else
     im_vectors.recApu = cast(options.x0(:), type);
+    if options.save_iter
+        im_vectors.recImage(:,1,tt) = im_vectors.recApu;
+    end
 end
 % Special ECOSEM case guarantees that OSEM and COSEM are initialized even
 % if they haven't been selected

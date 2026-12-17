@@ -105,7 +105,9 @@ if ((options.param.ACOSEM || options.param.OSL_COSEM == 1) && ~options.param.CT 
 end
 
 for ii = 1 : options.param.nMultiVolumes + 1
-    if iscell(im_vectors.Sens)
+    if ~isfield(im_vectors, 'Sens')
+        Sens = [];
+    elseif iscell(im_vectors.Sens)
         if size(im_vectors.Sens{ii},2) > 1
             Sens = im_vectors.Sens{ii}(:, osa_iter);
         else
