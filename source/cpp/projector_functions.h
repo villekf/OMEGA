@@ -34,8 +34,8 @@
 #include <chrono>
 #ifdef _OPENMP
 #include <omp.h>
-#ifndef nChunks
-#define nChunks 1000
+#ifndef OMP_CHUNK_SIZE
+#define OMP_CHUNK_SIZE 1000
 #endif
 #endif
 #ifdef MATLAB
@@ -1642,9 +1642,9 @@ void projectorType123Implementation4(paramStruct<T>& param, const int64_t nMeas,
 		// TOF weights of the current voxel and the cached H terms (see TOFLoop)
 		std::vector<T> TOFWeights(param.nBins), TOFF(param.nBins);
 #if _OPENMP >= 201511 && defined(MATLAB)
-#pragma omp for schedule(monotonic:dynamic, nChunks)
+#pragma omp for schedule(monotonic:dynamic, OMP_CHUNK_SIZE)
 #else
-#pragma omp for schedule(dynamic, nChunks)
+#pragma omp for schedule(dynamic, OMP_CHUNK_SIZE)
 #endif
 #else
 	std::vector<T> ax(param.nBins);

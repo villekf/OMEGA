@@ -1001,6 +1001,29 @@ options.projector_type = 1;
 % mask (requires options.maskBP)
 % options.usePriorMask = true;
 
+%%% Automatic mask
+% The backprojection mask (and the measurement mask) can also be computed
+% automatically from the attenuation image. The attenuation must be an image
+% (options.vaimennus or an attenuation file), a margin is added around the body.
+% maskBP is a voxel mask: only the voxels inside it are reconstructed.
+% maskFP is a measurement mask: only the measurements (rays) that pass
+% through the mask are used.
+% The mask is computed just before the reconstruction and it replaces any
+% manual maskBP/maskFP set above. If autoMaskCacheFile is set, the mask is
+% saved to that file and loaded from it on later runs, as long as the data
+% and the geometry are unchanged. With largeDim only a transaxial (2D) voxel
+% mask is supported and it is returned automatically.
+% The initial value x0 is set to zero outside the mask (not with largeDim).
+% Note that the automatic PDHG step sizes become larger with a mask (smaller
+% largest eigenvalue), so to compare masked and unmasked runs use the same
+% explicit tauCP/tauCPFilt in both.
+% NOTE: It's not guaranteed that this method can always correctly detect only
+% air surrounding the target and the benefits are also much less with PET data,
+% so this should be tested only for large dimensional PET cases.
+useAutoMask = false;
+% Optional file for saving and loading the mask
+autoMaskCacheFile = '';
+
 %%% Interpolation length (projector type = 4 only)
 % This specifies the length after which the interpolation takes place. This
 % value will be multiplied by the voxel size which means that 1 is
@@ -2048,6 +2071,21 @@ end
 
 if ~options.only_sinos && ~options.compute_normalization
    
+    % Automatic mask
+    if useAutoMask
+        res = autoMaskAttenuation(options, 'cacheFile', autoMaskCacheFile);
+        options.maskBP = res.maskBP;
+        if ~isempty(res.maskFP)
+            options.maskFP = res.maskFP;
+        end
+        if ~options.largeDim
+            % x0 to zero outside the mask (a 2D mask is applied to every slice)
+            x0 = reshape(options.x0, options.Nx, options.Ny, options.Nz, []);
+            x0 = x0 .* cast(res.maskBP, 'like', x0);
+            options.x0 = reshape(x0, size(options.x0));
+        end
+    end
+
     tStart = tic;
     % pz contains the 3D or 4D image
     % recPar is a short list of various reconstruction parameters used,

@@ -6,8 +6,8 @@
 #include <thread>
 #ifdef _OPENMP
 #include <omp.h>
-#ifndef nChunks
-#define nChunks 100
+#ifndef OMP_CHUNK_SIZE
+#define OMP_CHUNK_SIZE 100
 #endif
 #endif
 #include "projector_functions.h"
@@ -42,9 +42,9 @@ void NLMFunc(T* grad, const T* u_ref, const T* u, const T* gaussian, const int32
 
 #ifdef _OPENMP
 #if _OPENMP >= 201511
-#pragma omp parallel for schedule(monotonic:dynamic, nChunks)
+#pragma omp parallel for schedule(monotonic:dynamic, OMP_CHUNK_SIZE)
 #else
-#pragma omp parallel for schedule(dynamic, nChunks)
+#pragma omp parallel for schedule(dynamic, OMP_CHUNK_SIZE)
 #endif
 #endif
 	for (int64_t n = start; n < end; n++) {

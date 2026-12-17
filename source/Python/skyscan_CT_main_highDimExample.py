@@ -10,13 +10,16 @@ Certain regularization methods are supported, such as RDP, hyperbolic,
 GGMRF, gradient-based TV, and all non-local methods
 Furthermore, only filtering-based preconditioner, diagonal and EM 
 preconditioners are supported.
-Multi-resolution reconstruction is not supported. The data and image are
-divided into options.subsets number of segments where only one segment is
-present at the GPU at a time. This means that the more subsets you use,
-the less memory will be used on the GPU side. The intermediate data will
-be stored in host (CPU) so high physical memory amount is recommended.
-Only subset types 1 and 8 are supported, though 8 should be used with CT
-data. Furthermore, only projector_type = 4 is supported. 
+Multi-resolution reconstruction is not supported. The image is divided
+into options.nChunks number of subvolumes (default 32) where only one
+subvolume is present at the GPU at a time. This means that the more
+subvolumes you use, the less memory will be used on the GPU side.
+Likewise, the measurement data is divided into options.subsets number of
+subsets and only one subset is present at the GPU at a time. The
+intermediate data will be stored in host (CPU) so high physical memory
+amount is recommended. Only subset types 0 and 8 are supported, though 8
+should be used with CT data. Furthermore, only projector_type = 4 is
+supported. 
 
 You can use https://doi.org/10.5281/zenodo.12744181 as example data
 """
@@ -41,9 +44,14 @@ options = proj.projectorClass()
 # This setting determines whether the high-dimensional scalable
 # reconstruction is used (if set as True). Otherwise, the regular
 # reconstruction is performed.
-# NOTE: Currently the high-dimensional reconstructions are scaled
-# differently than the regular ones
+# NOTE: The high-dimensional reconstruction does not use the initial value
+# options.x0. The iterative algorithms always start from a constant image
+# of 1e-4, the same value as the regular reconstruction in this example.
 options.largeDim = True
+# Number of z-subvolumes. With largeDim 32 is also the default. Values above 1
+# can also speed up non-largeDim reconstructions with projector types 4 and 5
+# (CT, CUDA and HIP), where the forward projection is divided into this many z-slabs
+options.nChunks = 32
 
 ### Binning
 # The level of binning used for the raw data. For example binning of 2
@@ -63,14 +71,14 @@ options.verbose = 1
 
 ### Transaxial FOV size (mm), this is the length of the x (vertical/row) side
 # of the FOV
-options.FOVa_x = 13
+options.FOVa_x = 26
 
 ### Transaxial FOV size (mm), this is the length of the y (horizontal/column) side
 # of the FOV
 options.FOVa_y = options.FOVa_x
 
 ### Axial FOV (mm)
-options.axial_fov = 7.5
+options.axial_fov = 15
 
 
 ###########################################################################
@@ -120,7 +128,7 @@ options.flip_image = False
 # The angle (in radians) on how much the image is rotated BEFORE
 # reconstruction, i.e. the rotation is performed in the detector space.
 # Positive values perform the rotation in counter-clockwise direction
-options.offangle = (0*np.pi)/2
+options.offangle = (3*np.pi)/2
 
 ###########################################################################
 ###########################################################################
@@ -149,7 +157,7 @@ options.use_device = 0
 # Selecting this to True will use CUDA kernels/code instead of OpenCL. This
 # only works if the CUDA code was successfully built. This is recommended
 # if you have CUDA-capable device.
-options.useCUDA = False
+options.useCUDA = True
 
 
 ############################### PROJECTOR #################################
@@ -178,6 +186,36 @@ options.projector_type = 4
 # centerY = options.Ny / 2
 # radius = options.Nx / 2
 # options.maskBP = ((rows_in_image - centerY)**2 + (columns_in_image - centerX)**2 <= radius**2).astype(np.uint8)
+
+### Automatic mask
+# The backprojection mask (and the forward projection mask) can also be
+# computed automatically from the projections: air is detected in the
+# projections and the object is carved as a visual hull from the detected air.
+# maskBP is a voxel mask: only the voxels inside it are reconstructed.
+# maskFP is a measurement mask: only the measurements (rays) that pass
+# through the mask are used.
+# maskFP is not used with FDK, since FDK has no forward projection.
+# The mask is computed just before the reconstruction and it replaces any
+# manual maskBP/maskFP set above. If autoMaskCacheFile is set, the mask is
+# saved to that file and loaded from it on later runs, as long as the data
+# and the geometry are unchanged. With largeDim only a transaxial (2D) voxel
+# mask is supported and it is returned automatically.
+# The initial value x0 is set to zero outside the mask (not with largeDim).
+# NOTE: It's not guaranteed that this method can always correctly detect air,
+# so it's recommended to test this with FDK reconstruction first.
+useAutoMask = True
+# Optional file for saving and loading the mask
+autoMaskCacheFile = None
+# The reconstruction can also be restricted to the box around the object: the
+# bounding box of the automatic mask plus autoCropPad voxels on every side. The
+# voxel size is unchanged. This is the main speed-up with largeDim, since only
+# the voxels (and subvolumes) of the box are processed. After the
+# reconstruction the image is padded back to the original grid with zeros (air),
+# so the output has the same size as without the crop. Only used if useAutoMask
+# is on. A reconstruction that uses x0 or a manual maskBP of the full grid has
+# to be adapted to the cropped grid (x0 is cropped below, largeDim ignores it).
+useAutoCrop = True
+autoCropPad = 4
 ######################### RECONSTRUCTION SETTINGS #########################
 ### Number of iterations (all reconstruction methods except FDK)
 # Note that using FDK automatically sets this to 1
@@ -186,8 +224,9 @@ options.Niter = 4
 ### Number of subsets
 # Note that with high-dimensional data this is required for FDK as well.
 # As mentioned above, for high-dimensional data this controls the amount of
-# memory required by the GPU. More subsets, less memory, but using too many
-# subsets can lead to reduced performance.
+# memory required by the measurement data on the GPU. More subsets, less
+# memory, but using too many subsets can lead to reduced performance. The
+# image is divided into options.nChunks subvolumes instead.
 options.subsets = 20
 
 ### Subset type (n = subsets)
@@ -229,9 +268,9 @@ options.PDHGL1 = False
 
 ################################# PRIORS ##################################
 # These priors do not work with FDK!
-# Note that currently regularization will not work optimally with
-# high-dimensional data. What this means is that you'll get a "flashing
-# effect" in certain slices.
+# With high-dimensional data, the neighborhood of the prior (e.g. Ndz, and
+# Nlz with NLM) has to fit inside one subvolume (options.nChunks), otherwise
+# an error is given.
 ### Proximal TV
 options.ProxTV = False
 
@@ -421,11 +460,40 @@ options.GGMRF_c = 5
 
 
 
+# Automatic mask
+if useAutoMask:
+    from omegatomo.util.automask import autoMaskCT, cropToMask, uncropImage
+    # The measurement (ray) mask maskFP is only needed by the iterative algorithms: it is not computed with FDK
+    res = autoMaskCT(options, computeMaskFP=not options.FDK, cacheFile=autoMaskCacheFile)
+    options.maskBP = res['maskBP']
+    if not options.FDK:
+        options.maskFP = res['maskFP']
+    if not options.largeDim:
+        # x0 to zero outside the mask (a 2D mask is applied to every slice)
+        mask = np.asarray(res['maskBP'])
+        if mask.ndim == 2:
+            mask = mask[:, :, None]
+        x0 = np.reshape(options.x0, (options.Nx, options.Ny, options.Nz, -1), order='F')
+        x0 = x0 * mask[:, :, :, None].astype(x0.dtype)
+        options.x0 = np.ascontiguousarray(np.reshape(x0, np.shape(options.x0), order='F'))
+    if useAutoCrop:
+        # Reconstruct only the box around the object (the output is padded back to the original grid below)
+        crop = cropToMask(options, res, autoCropPad)
+        if not options.largeDim:
+            x0 = np.reshape(options.x0, crop['fullN'] + (-1,), order='F')[crop['slices'] + (slice(None),)]
+            options.x0 = np.ascontiguousarray(np.reshape(x0, (crop['Nx'], crop['Ny'], crop['Nz']), order='F'))
+        for name in ('Nx', 'Ny', 'Nz', 'FOVa_x', 'FOVa_y', 'axial_fov', 'oOffsetX', 'oOffsetY', 'oOffsetZ'):
+            setattr(options, name, crop[name])
+        options.maskBP = crop['maskBP']
+
 import time
 tic = time.perf_counter()
 pz, fp = reconstructions_mainCT(options)
 toc = time.perf_counter()
 print(f"{toc - tic:0.4f} seconds")
+if useAutoMask and useAutoCrop:
+    # Pad the image back to the original grid (zeros outside the box)
+    pz = uncropImage(pz, crop)
 plt.pyplot.imshow(pz[:,:,500], vmin=0)
 
 from omegatomo.util.volume3Dviewer import volume3Dviewer

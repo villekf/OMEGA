@@ -107,6 +107,25 @@ CONSTANT sampler_t sampler2 =
 
 // Forward projection for the branchless distance-driven ray tracer
 #ifdef FP
+#ifdef SLABFP5
+// True if the footprints of all the voxels of the thread miss the z-slab [zMin, zMax], in the coordinates of zUD (before the scaling).
+// vA and vB are the positions of the first and last voxel centers along the slice. The footprints of the next zExt columns of the thread
+// continue upwards or downwards by one footprint height per column
+DEVICE bool slabRayOutside(const float vA, const float vB, const float2 Z, const float apuZ, const float zExt, const float zMin, const float zMax) {
+  const float2 zA = vA * Z - apuZ;
+  const float2 zB = vB * Z - apuZ;
+  const float loA = FMIN(zA.x, zA.y);
+  const float hiA = FMAX(zA.x, zA.y);
+  const float loB = FMIN(zB.x, zB.y);
+  const float hiB = FMAX(zB.x, zB.y);
+  return FMAX(hiA + zExt * (hiA - loA), hiB + zExt * (hiB - loB)) <= zMin || FMIN(loA - zExt * (hiA - loA), loB - zExt * (hiB - loB)) >= zMax;
+}
+
+// True if the footprint zUD and those of the next zExt columns of the thread (upwards if stepUp, downwards otherwise) miss the z-slab [zMin, zMax]
+DEVICE bool slabColumnOutside(const float2 zUD, const bool stepUp, const float zExt, const float zMin, const float zMax) {
+  return (stepUp ? zUD.y + zExt * (zUD.y - zUD.x) : zUD.y) <= zMin || (stepUp ? zUD.x : zUD.x - zExt * (zUD.y - zUD.x)) >= zMax;
+}
+#endif
 #ifdef OPENCL
 __kernel
     __attribute__((vec_type_hint(float)))
@@ -238,6 +257,15 @@ void projectorType5Forward(
     const float texWidthZ = CFLOAT(d_N.z + 1);
 #endif
 #endif
+#ifdef SLABFP5
+    // The image is a z-slab: the footprints are in the slab if and only if their z-extent overlaps [zValidMin, zValidMax]. Outside of it
+    // the integral image differences are zero, so the ray or the slice is skipped
+    const float zValidMin = d_d.z * 0.5f;
+    const float zValidMax = (CFLOAT(d_N.z) + 0.5f) * d_d.z;
+    const float zExt = CFLOAT(maxZZ - 1);
+    if (slabRayOutside(d_d.y * 0.5f + apuV, d_d.y * (CFLOAT(d_N.y) - 0.5f) + apuV, Z, apuZ, zExt, zValidMin, zValidMax))
+      return;
+#endif
     for (uint jj = 0; jj < d_N.y; jj++) {
       // Compute the slice position directly: a running sum accumulates rounding error over the slices
       // and moves the texture coordinate off the texel centre
@@ -255,6 +283,11 @@ void projectorType5Forward(
       // from the low edge otherwise
       const bool stepUp = zUD0.x > zUD0.y;
       float2 zUD = MFLOAT2(FMIN(zUD0.x, zUD0.y), FMAX(zUD0.x, zUD0.y));
+#ifdef SLABFP5
+      // The footprints of the next columns continue upwards (stepUp) or downwards from this one
+      if (slabColumnOutside(zUD, stepUp, zExt, zValidMin, zValidMax))
+        continue;
+#endif
       const float area = FABS((xLR.x - xLR.y) * (zUD.x - zUD.y));
       const float invArea = FLOAT_ONE / area;
       // Scale between 0 and 1
@@ -349,6 +382,15 @@ void projectorType5Forward(
     const float texWidthZ = CFLOAT(d_N.z + 1);
 #endif
 #endif
+#ifdef SLABFP5
+    // The image is a z-slab: the footprints are in the slab if and only if their z-extent overlaps [zValidMin, zValidMax]. Outside of it
+    // the integral image differences are zero, so the ray or the slice is skipped
+    const float zValidMin = d_d.z * 0.5f;
+    const float zValidMax = (CFLOAT(d_N.z) + 0.5f) * d_d.z;
+    const float zExt = CFLOAT(maxZZ - 1);
+    if (slabRayOutside(d_d.x * 0.5f + apuV, d_d.x * (CFLOAT(d_N.x) - 0.5f) + apuV, Z, apuZ, zExt, zValidMin, zValidMax))
+      return;
+#endif
     for (uint ii = 0; ii < d_N.x; ii++) {
       const float dxBase = CFLOAT(ii) * d_d.x + d_d.x / 2.f;
       const float v = dxBase + apuV;
@@ -363,6 +405,11 @@ void projectorType5Forward(
       // from the low edge otherwise
       const bool stepUp = zUD0.x > zUD0.y;
       float2 zUD = MFLOAT2(FMIN(zUD0.x, zUD0.y), FMAX(zUD0.x, zUD0.y));
+#ifdef SLABFP5
+      // The footprints of the next columns continue upwards (stepUp) or downwards from this one
+      if (slabColumnOutside(zUD, stepUp, zExt, zValidMin, zValidMax))
+        continue;
+#endif
       const float area = FABS((yLR.x - yLR.y) * (zUD.x - zUD.y));
       const float invArea = 1.f / area;
       yLR *= d_scale.y;

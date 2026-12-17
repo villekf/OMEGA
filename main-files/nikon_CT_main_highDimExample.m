@@ -9,13 +9,16 @@
 % GGMRF, gradient-based TV, and all non-local methods
 % Furthermore, only filtering-based preconditioner, diagonal and EM 
 % preconditioners are supported.
-% Multi-resolution reconstruction is not supported. The data and image are
-% divided into options.subsets number of segments where only one segment is
-% present at the GPU at a time. This means that the more subsets you use,
-% the less memory will be used on the GPU side. The intermediate data will
-% be stored in host (CPU) so high physical memory amount is recommended.
-% Only subset types 1 and 8 are supported, though 8 should be used with CT
-% data. Furthermore, only projector_type = 4 is supported. 
+% Multi-resolution reconstruction is not supported. The image is divided
+% into options.nChunks number of subvolumes (default 32) where only one
+% subvolume is present at the GPU at a time. This means that the more
+% subvolumes you use, the less memory will be used on the GPU side.
+% Likewise, the measurement data is divided into options.subsets number of
+% subsets and only one subset is present at the GPU at a time. The
+% intermediate data will be stored in host (CPU) so high physical memory
+% amount is recommended. Only subset types 0 and 8 are supported, though 8
+% should be used with CT data. Furthermore, only projector_type = 4 is
+% supported. 
 
 clear
 
@@ -30,9 +33,14 @@ clear
 % This setting determines whether the high-dimensional scalable
 % reconstruction is used (if set as true). Otherwise, the regular
 % reconstruction is performed.
-% NOTE: Currently the high-dimensional reconstructions are scaled
-% differently than the regular ones
+% NOTE: The high-dimensional reconstruction does not use the initial value
+% options.x0. The iterative algorithms always start from a constant image
+% of 1e-4, the same value as the regular reconstruction in this example.
 options.largeDim = true;
+% Number of z-subvolumes. With largeDim 32 is also the default. Values above 1
+% can also speed up non-largeDim reconstructions with projector types 4 and 5
+% (CT, CUDA and HIP), where the forward projection is divided into this many z-slabs
+options.nChunks = 32;
 
 %%% Binning
 % The level of binning used for the raw data. For example binning of 2
@@ -153,7 +161,7 @@ options.use_device = 0;
 % Selecting this to true will use CUDA kernels/code instead of OpenCL. This
 % only works if the CUDA code was successfully built. This is recommended
 % if you have CUDA-capable device.
-options.use_CUDA = false;
+options.use_CUDA = true;
 
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%% PROJECTOR %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -180,12 +188,43 @@ options.projector_type = 4;
 % If nonempty, the mask will be applied. If empty, or completely omitted, no
 % mask will be considered.
 % The default mask uses the mask radius parameter from the Nikon xtekct-file
+% Note: with useAutoMask = true the automatic mask replaces this mask
 [columnsInImage, rowsInImage] = meshgrid(1:options.Nx, 1:options.Ny);
 centerX = options.Nx/2;
 centerY = options.Ny/2;
 radius = round((options.MaskRadius / (options.FOVa_x / options.Nx)));
 options.maskBP = uint8((rowsInImage - centerY).^2 ...
     + (columnsInImage - centerX).^2 <= radius.^2);
+
+%%% Automatic mask
+% The backprojection mask (and the forward projection mask) can also be
+% computed automatically from the projections: air is detected in the
+% projections and the object is carved as a visual hull from the detected air.
+% maskBP is a voxel mask: only the voxels inside it are reconstructed.
+% maskFP is a measurement mask: only the measurements (rays) that pass
+% through the mask are used.
+% maskFP is not used with FDK, since FDK has no forward projection.
+% The mask is computed just before the reconstruction and it replaces any
+% manual maskBP/maskFP set above. If autoMaskCacheFile is set, the mask is
+% saved to that file and loaded from it on later runs, as long as the data
+% and the geometry are unchanged. With largeDim only a transaxial (2D) voxel
+% mask is supported and it is returned automatically.
+% The initial value x0 is set to zero outside the mask (not with largeDim).
+% NOTE: It's not guaranteed that this method can always correctly detect air,
+% so it's recommended to test this with FDK reconstruction first.
+useAutoMask = true;
+% Optional file for saving and loading the mask
+autoMaskCacheFile = '';
+% The reconstruction can also be restricted to the box around the object: the
+% bounding box of the automatic mask plus autoCropPad voxels on every side. The
+% voxel size is unchanged. This is the main speed-up with largeDim, since only
+% the voxels (and subvolumes) of the box are processed. After the
+% reconstruction the image is padded back to the original grid with zeros (air),
+% so the output has the same size as without the crop. Only used if useAutoMask
+% is on. A reconstruction that uses x0 or a manual maskBP of the full grid has
+% to be adapted to the cropped grid (x0 is cropped below, largeDim ignores it).
+useAutoCrop = true;
+autoCropPad = 4;
 
 %%%%%%%%%%%%%%%%%%%%%%%%% RECONSTRUCTION SETTINGS %%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Number of iterations (all reconstruction methods except FDK)
@@ -195,8 +234,9 @@ options.Niter = 4;
 %%% Number of subsets
 % Note that with high-dimensional data this is required for FDK as well.
 % As mentioned above, for high-dimensional data this controls the amount of
-% memory required by the GPU. More subsets, less memory, but using too many
-% subsets can lead to reduced performance.
+% memory required by the measurement data on the GPU. More subsets, less
+% memory, but using too many subsets can lead to reduced performance. The
+% image is divided into options.nChunks subvolumes instead.
 options.subsets = 20;
 
 %%% Subset type (n = subsets)
@@ -430,10 +470,42 @@ options.GGMRF_c = 5;
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
 
+% Automatic mask
+if useAutoMask
+    % The measurement (ray) mask maskFP is only needed by the iterative algorithms: it is not computed with FDK
+    res = autoMaskCT(options, 'computeMaskFP', ~options.FDK, 'cacheFile', autoMaskCacheFile);
+    options.maskBP = res.maskBP;
+    if ~options.FDK
+        options.maskFP = res.maskFP;
+    end
+    if ~options.largeDim
+        % x0 to zero outside the mask (a 2D mask is applied to every slice)
+        x0 = reshape(options.x0, options.Nx, options.Ny, options.Nz, []);
+        x0 = x0 .* cast(res.maskBP, 'like', x0);
+        options.x0 = reshape(x0, size(options.x0));
+    end
+    if useAutoCrop
+        % Reconstruct only the box around the object (the output is padded back to the original grid below)
+        crop = cropToMask(options, res, autoCropPad);
+        if ~options.largeDim
+            x0 = reshape(options.x0, crop.fullN(1), crop.fullN(2), crop.fullN(3), []);
+            options.x0 = x0(crop.ix, crop.iy, crop.iz, :);
+        end
+        options.Nx = crop.Nx; options.Ny = crop.Ny; options.Nz = crop.Nz;
+        options.FOVa_x = crop.FOVa_x; options.FOVa_y = crop.FOVa_y; options.axial_fov = crop.axial_fov;
+        options.oOffsetX = crop.oOffsetX; options.oOffsetY = crop.oOffsetY; options.oOffsetZ = crop.oOffsetZ;
+        options.maskBP = crop.maskBP;
+    end
+end
+
 %%
 
 % Reconstruction itself
 pz = reconstructions_mainCT(options);
+if useAutoMask && useAutoCrop
+    % Pad the image back to the original grid (zeros outside the box)
+    pz = uncropImage(pz, crop);
+end
 % Visualization
 if options.FDK
     volume3Dviewer(pz, [0 2e-2], [0 0 1])

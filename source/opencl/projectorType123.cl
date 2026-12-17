@@ -1307,6 +1307,11 @@ void projectorType123(
 				if (ii == iiEnd)
 					break;
 			}
+#if defined(LINEINT) && defined(FP) && !defined(CT) && !defined(ORTH) && !defined(N_RAYS)
+			// The forward projection is then sum(f * intersection length), i.e. the line integral inside the (sub)volume. This overrides
+			// the 1 / L scaling and all the corrections. Used for the attenuation factors of largeDim, see reconstructionAF
+			temp = FLOAT_ONE;
+#endif
 #if defined(FP) && !defined(N_RAYS) //////////////// FORWARD PROJECTION ////////////////
 #if defined(CT) && defined(NORM)
 		ax[0] *= local_norm;
@@ -2043,6 +2048,10 @@ void projectorType123(
 #endif
 #if defined(ATN) && defined(FP) && !defined(SPECT)
 		temp *= EXP(jelppi);
+#endif
+#if defined(LINEINT) && defined(FP) && !defined(CT) && !defined(ORTH) && !defined(N_RAYS)
+		// See above
+		temp = FLOAT_ONE;
 #endif
 #if defined(FP) && !defined(N_RAYS) //////////////// FORWARD PROJECTION ////////////////
 #if defined(CT) && defined(NORM)

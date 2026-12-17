@@ -85,6 +85,10 @@ inline void loadInput(scalarStruct& inputScalars, const mxArray* options, const 
 	inputScalars.scatter = static_cast<uint32_t>(getScalarBool(options, 0, "additionalCorrection"));
 	inputScalars.CTAttenuation = getScalarBool(options, 0, "CT_attenuation");
 	inputScalars.largeDim = getScalarBool(options, 0, "largeDim");
+	// Optional field, 1 (not set) uses 32 largeDim subvolumes, without largeDim a value above one is the number of forward projection z-slabs
+	inputScalars.nChunks = 1U;
+	if (mxGetFieldNumber(options, "nChunks") >= 0)
+		inputScalars.nChunks = getScalarUInt32(options, 0, "nChunks");
 	if (mxGetFieldNumber(options, "usingLinearizedData") >= 0)
 		inputScalars.usingLinearizedData = getScalarBool(options, 0, "usingLinearizedData");
 	inputScalars.loadTOF = getScalarBool(options, 0, "loadTOF");

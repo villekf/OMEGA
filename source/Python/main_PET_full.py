@@ -818,6 +818,29 @@ options.projector_type = 1
 # mask (requires options.maskBP)
 # options.usePriorMask = True
 
+### Automatic mask
+# The backprojection mask (and the measurement mask) can also be computed
+# automatically from the attenuation image. The attenuation must be an image
+# (options.vaimennus or an attenuation file), a margin is added around the body.
+# maskBP is a voxel mask: only the voxels inside it are reconstructed.
+# maskFP is a measurement mask: only the measurements (rays) that pass
+# through the mask are used.
+# The mask is computed just before the reconstruction and it replaces any
+# manual maskBP/maskFP set above. If autoMaskCacheFile is set, the mask is
+# saved to that file and loaded from it on later runs, as long as the data
+# and the geometry are unchanged. With largeDim only a transaxial (2D) voxel
+# mask is supported and it is returned automatically.
+# The initial value x0 is set to zero outside the mask (not with largeDim).
+# Note that the automatic PDHG step sizes become larger with a mask (smaller
+# largest eigenvalue), so to compare masked and unmasked runs use the same
+# explicit tauCP/tauCPFilt in both.
+# NOTE: It's not guaranteed that this method can always correctly detect only
+# air surrounding the target and the benefits are also much less with PET data,
+# so this should be tested only for large dimensional PET cases.
+useAutoMask = False
+# Optional file for saving and loading the mask
+autoMaskCacheFile = None
+
 ### Interpolation length (projector type = 4 only)
 # This specifies the length after which the interpolation takes place. This
 # value will be multiplied by the voxel size which means that 1 means that
@@ -1738,6 +1761,22 @@ if options.useIndexBasedReconstruction:
     options.compute_sensitivity_image = True
 else:
     options.SinM, options.SinDelayed, x, rand, temp1, temp2 = loadInveonData(options)
+
+# Automatic mask
+if useAutoMask:
+    from omegatomo.util.automask import autoMaskAttenuation
+    res = autoMaskAttenuation(options, cacheFile=autoMaskCacheFile)
+    options.maskBP = res['maskBP']
+    if res['maskFP'] is not None:
+        options.maskFP = res['maskFP']
+    if not options.largeDim:
+        # x0 to zero outside the mask (a 2D mask is applied to every slice)
+        mask = np.asarray(res['maskBP'])
+        if mask.ndim == 2:
+            mask = mask[:, :, None]
+        x0 = np.reshape(options.x0, (options.Nx, options.Ny, options.Nz, -1), order='F')
+        x0 = x0 * mask[:, :, :, None].astype(x0.dtype)
+        options.x0 = np.ascontiguousarray(np.reshape(x0, np.shape(options.x0), order='F'))
 
 ## Reconstructions
 # pz is the reconstructed image volume

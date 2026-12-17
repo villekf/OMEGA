@@ -197,7 +197,8 @@ inline int PKMA(af::array& im, af::array& rhs, Weighting& w_vec, const scalarStr
 	if (status != 0)
 		return -1;
 	if (inputScalars.computeRelaxation) {
-		if (kk == 0 && ii == 0) {
+		// With largeDim the first relaxation parameter is computed over the whole volume before the subvolumes are processed
+		if (kk == 0 && ii == 0 && !inputScalars.largeDim) {
 			w_vec.lambda[timestep][iter] = af::norm(im) / af::norm(rhs) * .25f;
 			if (DEBUG) {
 				const float kerroin = af::norm(im) / af::norm(rhs * w_vec.lambda[timestep][iter]);

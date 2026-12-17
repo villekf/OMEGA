@@ -25,9 +25,9 @@ void GGMRFKernel(T* grad, const T* u, T* weight, const int Nx, const int Ny, con
 	const int64_t Nz64 = static_cast<int64_t>(Nz);
 #ifdef _OPENMP
 #if _OPENMP >= 201511
-#pragma omp parallel for schedule(monotonic:dynamic, nChunks)
+#pragma omp parallel for schedule(monotonic:dynamic, OMP_CHUNK_SIZE)
 #else
-#pragma omp parallel for schedule(dynamic, nChunks)
+#pragma omp parallel for schedule(dynamic, OMP_CHUNK_SIZE)
 #endif
 #endif
 	for (int64_t n = start; n < end; n++) {

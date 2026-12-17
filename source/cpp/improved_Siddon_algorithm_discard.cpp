@@ -45,9 +45,9 @@ void improved_siddon_precomputation_phase(paramStruct<double>& param, const int6
 
 #ifdef _OPENMP
 #if _OPENMP >= 201511 && defined(MATLAB)
-#pragma omp parallel for schedule(monotonic:dynamic, nChunks)
+#pragma omp parallel for schedule(monotonic:dynamic, OMP_CHUNK_SIZE)
 #else
-#pragma omp parallel for schedule(dynamic, nChunks)
+#pragma omp parallel for schedule(dynamic, OMP_CHUNK_SIZE)
 #endif
 #endif
 	for (int64_t lo = 0LL; lo < nMeas; lo++) {

@@ -403,6 +403,29 @@ options.projector_type = 4
 # mask (requires options.maskBP)
 # options.usePriorMask = True
 
+### Automatic mask
+# The backprojection mask (and the forward projection mask) can also be
+# computed automatically from the projections: air is detected in the
+# projections and the object is carved as a visual hull from the detected air.
+# maskBP is a voxel mask: only the voxels inside it are reconstructed.
+# maskFP is a measurement mask: only the measurements (rays) that pass
+# through the mask are used.
+# maskFP is not used with FDK, since FDK has no forward projection.
+# The mask is computed just before the reconstruction and it replaces any
+# manual maskBP/maskFP set above. If autoMaskCacheFile is set, the mask is
+# saved to that file and loaded from it on later runs, as long as the data
+# and the geometry are unchanged. With largeDim only a transaxial (2D) voxel
+# mask is supported and it is returned automatically.
+# The initial value x0 is set to zero outside the mask (not with largeDim).
+# Note that the automatic PDHG step sizes become larger with a mask (smaller
+# largest eigenvalue), so to compare masked and unmasked runs use the same
+# explicit tauCP/tauCPFilt in both.
+# NOTE: It's not guaranteed that this method can always correctly detect air,
+# so it's recommended to test this with FDK reconstruction first.
+useAutoMask = False
+# Optional file for saving and loading the mask
+autoMaskCacheFile = None
+
 ### Interpolation length (projector type = 4 only)
 # This specifies the length after which the interpolation takes place. This
 # value will be multiplied by the voxel size which means that 1 means that
@@ -1284,6 +1307,22 @@ options.FISTA_acceleration = False
 # options.axial_fov = options.dPitch
 # options.Nz = 1
 # options.x0 = np.ones((options.Nx, options.Ny, options.Nz), dtype=np.float32) * 1e-4
+
+# Automatic mask
+if useAutoMask:
+    from omegatomo.util.automask import autoMaskCT
+    res = autoMaskCT(options, cacheFile=autoMaskCacheFile)
+    options.maskBP = res['maskBP']
+    if not options.FDK:
+        options.maskFP = res['maskFP']
+    if not options.largeDim:
+        # x0 to zero outside the mask (a 2D mask is applied to every slice)
+        mask = np.asarray(res['maskBP'])
+        if mask.ndim == 2:
+            mask = mask[:, :, None]
+        x0 = np.reshape(options.x0, (options.Nx, options.Ny, options.Nz, -1), order='F')
+        x0 = x0 * mask[:, :, :, None].astype(x0.dtype)
+        options.x0 = np.ascontiguousarray(np.reshape(x0, np.shape(options.x0), order='F'))
 
 import time
 tic = time.perf_counter()

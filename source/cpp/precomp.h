@@ -66,6 +66,12 @@ struct largeDimStruct {
 	float bmaxZOrig;
 	float d_Scale4ZOrig;
 	int64_t imDimOrig;
+	// Axial extent of the current subvolume itself (the ray is integrated only inside it), the forward projection image of a subvolume
+	// can additionally contain one neighboring slice on each side (haloLo, haloHi)
+	float bzClip = 0.f;
+	float bmaxZClip = 0.f;
+	bool clipActive = false;
+	uint32_t haloLo = 0U, haloHi = 0U;
 	std::vector<uint32_t> Nz, NzPr, startPr, endPr;
 	std::vector<float> bz;
 	std::vector<float> bmaxZ;
@@ -380,6 +386,17 @@ typedef struct structForScalars {
 	// True if the additive term (randoms/scatter, sc_ra) is TOF-resolved, i.e. has the same layout and size as the TOF measurements (bin is the slow index).
 	// If false, the additive term is a non-TOF vector that is repeated for all the TOF bins
 	bool randomsTOF = false;
+	// largeDim subvolumes may stay on the device when they fit in the free device memory (CUDA only). Internal switch, not exposed to MATLAB or Python
+	bool largeDimResidency = true;
+	// Internal: the forward projection writes the raw line integral of its input (no 1/L scaling or corrections). Used to precompute the
+	// attenuation factors of largeDim from the attenuation image. Not exposed to MATLAB or Python
+	bool largeDimAttenLI = false;
+	// Number of z-subvolumes (chunks). With largeDim the image is streamed in this many subvolumes, the value 1 (not set) is resolved to 32 (at most
+	// the number of slices) in reconstructionAF(). Without largeDim a value above one is the requested number of z-slabs of the forward projection,
+	// see nSlabFP. 1 = off
+	uint32_t nChunks = 1U;
+	// Number of z-slabs of the regular-path (non-largeDim) forward projection of the projector types 4 and 5, 0 if not used. Set once in reconstructionAF()
+	uint32_t nSlabFP = 0U;
 	// Set this to false to explicitly disable fastPDHG
 	// On MATLAB/Octave, you can do this just with options.fastPDHG = false;
 	bool fastPDHG = true;

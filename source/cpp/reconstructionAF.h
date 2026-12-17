@@ -149,6 +149,8 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 	float* apuF, *apuM = nullptr, *apuU = nullptr, *apuD = nullptr;
 	// Owners of the largeDim host buffers, so that early returns do not leak them. apuM, apuU and apuD point to these
 	std::vector<float> apuMVec, apuUVec, apuDVec;
+	// Leading halo of the next chunk for the priors (largeDim)
+	std::vector<float> apuPr;
 
 
 	if (MethodList.COSEM || MethodList.ACOSEM || MethodList.OSLCOSEM > 0 || MethodList.ECOSEM) {
@@ -348,6 +350,32 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 		E = af::constant(1.f, inputScalars.kokoTOF, 1);
 
 	inputScalars.subsetsUsed = inputScalars.subsets;
+	// The number of image subvolumes of largeDim is independent of the number of measurement subsets. The value 1 (not set) uses 32 subvolumes
+	// (at most one for each slice). Every later use reads the resolved value
+	inputScalars.nSlabFP = 0U;
+	if (inputScalars.largeDim) {
+		if (inputScalars.nChunks <= 1U)
+			inputScalars.nChunks = std::min<uint32_t>(32U, inputScalars.Nz[0]);
+	}
+	else {
+		// Without largeDim a value of nChunks above one divides the forward projection of the projector types 4 and 5 into this many z-slabs
+		// (see forwardProjectionAFOpenCL). The decision is made here, before the projector kernels are built, as the kernels are compiled for the
+		// slab mode. The slabs are used only with CUDA and HIP, for CT without multi-resolution volumes and PSF, and without the priors that read the
+		// forward projection image cache (the cache holds only one slab). Projector type 4 always uses images (not buffers), see addProjector.
+		// Type 5 with the mean forward projection is excluded. The slab count cannot exceed half of the number of slices
+#if defined(CUDA) || defined(HIP)
+		const bool slabNoPrior = !largeDimHaloPrior(MethodList);
+		if (inputScalars.nChunks > 1U && inputScalars.nChunks <= inputScalars.Nz[0] / 2U && inputScalars.CT && inputScalars.nMultiVolumes == 0U &&
+			!inputScalars.use_psf && slabNoPrior && (inputScalars.FPType == 4 || (inputScalars.FPType == 5 && !inputScalars.meanFP)))
+			inputScalars.nSlabFP = inputScalars.nChunks;
+#endif
+		if (inputScalars.nSlabFP > 0U) {
+			if (inputScalars.verbose >= 2)
+				mexPrintBase("Forward projection in %u z-slabs\n", inputScalars.nSlabFP);
+		}
+		else if (inputScalars.nChunks > 1U && inputScalars.verbose >= 2)
+			mexPrint("The forward projection is not divided into slabs (nChunks is ignored): it needs CUDA or HIP, CT, projector type 4 or 5 (type 5 without meanFP), no multi-resolution volumes, PSF or prior, and nChunks of at most half of the number of slices\n");
+	}
 	// For custom prior
 	// TODO: Re-add support for custom priors
 	//if (MethodList.CUSTOM) {
@@ -586,6 +614,85 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 		return -1;
 	}
 
+	// Options that largeDim does not support. The subvolumes are processed one at a time, so everything that needs the whole volume or an
+	// arbitrary subset of the measurements at once is rejected
+	if (inputScalars.largeDim) {
+		if (inputScalars.stochastic) {
+			mexPrint("Stochastic subset selection is not supported with largeDim!\n");
+			return -1;
+		}
+		// The measurements and the randoms/scatter data are read in the stored order, either with a stride (subset types 1-7) or in contiguous blocks
+		// (subset types 0 and 8). Subset type 1 of PET sinogram data is read with a mapped index (largeDimType1Index), as its angle-fastest order
+		// differs from the stored order
+		if (!MethodList.FDK && inputScalars.subsetsUsed > 1 && inputScalars.subsetType != 0 && inputScalars.subsetType != 8
+			&& !(inputScalars.subsetType == 1 && !inputScalars.CT && !inputScalars.SPECT && inputScalars.listmode == 0 && inputScalars.raw == 0)) {
+			mexPrint("Only subset types 0 and 8, and 1 with PET sinogram data, are supported with largeDim!\n");
+			return -1;
+		}
+		if (inputScalars.adaptiveType > 0 && MethodList.CPType) {
+			mexPrint("Adaptive primal-dual step sizes are not supported with largeDim!\n");
+			return -1;
+		}
+		if (!MethodList.FDK && (w_vec.precondTypeIm[2] || w_vec.precondTypeIm[4] || w_vec.precondTypeIm[6])) {
+			mexPrint("The IEM, gradient-based and curvature-based image preconditioners (precondTypeImage(3), (5) and (7) in MATLAB) are not supported with largeDim!\n");
+			return -1;
+		}
+		if (inputScalars.Nt > 1U && !MethodList.FDK) {
+			mexPrint("Dynamic reconstruction is not supported with largeDim!\n");
+			return -1;
+		}
+		if (MethodList.PKMA && inputScalars.relaxScaling) {
+			mexPrint("Relaxation scaling (relaxationScaling) is not supported with largeDim!\n");
+			return -1;
+		}
+		// The attenuation of a ray is exp(-line integral over the whole ray), but each subvolume sees only the part of the ray inside it. For PET
+		// data the factors are precomputed from the attenuation image, subvolume by subvolume, before the reconstruction (see below). That is not
+		// implemented for SPECT, whose attenuation is applied along the ray inside the projector
+		if (inputScalars.attenuation_correction && inputScalars.SPECT) {
+			mexPrint("Attenuation correction of SPECT data is not supported with largeDim!\n");
+			return -1;
+		}
+		// List-mode data has no measurement-domain layout to store the precomputed factors in (and the sensitivity image of list-mode data is
+		// computed over all detector pairs)
+		if (inputScalars.attenuation_correction && inputScalars.CTAttenuation && inputScalars.listmode > 0) {
+			mexPrint("Attenuation correction with an attenuation image is not supported with list-mode data and largeDim! Use precomputed attenuation factors (CT_attenuation = false).\n");
+			return -1;
+		}
+		// The line integral kernel of the precomputation is a single-ray one
+		if (inputScalars.attenuation_correction && inputScalars.CTAttenuation && !inputScalars.CT && inputScalars.n_rays * inputScalars.n_rays3D > 1) {
+			mexPrint("Multi-ray projection with an attenuation image is not supported with largeDim! Use precomputed attenuation factors (CT_attenuation = false).\n");
+			return -1;
+		}
+		// The line integral kernel exists only for the projector types 1 and 4 (the weights of the types 2 and 3 are not path lengths)
+		if (inputScalars.attenuation_correction && inputScalars.CTAttenuation && !inputScalars.CT && !inputScalars.SPECT &&
+			(inputScalars.FPType == 2 || inputScalars.FPType == 3)) {
+			mexPrint("Attenuation correction with an attenuation image is not supported with the forward projectors 2 and 3 and largeDim! Use precomputed attenuation factors (CT_attenuation = false).\n");
+			return -1;
+		}
+		// Without the total length (useTotLength) the forward projection would be normalized by the length of the ray inside each subvolume
+		// instead of the length of the whole ray
+		if (!inputScalars.CT && !inputScalars.useTotLength) {
+			mexPrint("useTotLength = false is not supported with largeDim for PET and SPECT data!\n");
+			return -1;
+		}
+		if (inputScalars.Nz[0] / inputScalars.nChunks == 0U) {
+			mexPrint("The number of subvolumes (nChunks, 32 if not set) cannot exceed the number of slices with largeDim!\n");
+			return -1;
+		}
+		// The depth of the neighboring slices that the priors read from the next subvolume (same as in largeDimCreate)
+		if (inputScalars.nChunks > 1U && largeDimHaloPrior(MethodList)) {
+			uint32_t haloSlices = w_vec.Ndz;
+			if (MethodList.NLM)
+				haloSlices = w_vec.Ndz + w_vec.Nlz;
+			else if (MethodList.TV || (MethodList.RDP && !w_vec.RDPLargeNeighbor))
+				haloSlices = 1U;
+			if (haloSlices > inputScalars.Nz[0] / inputScalars.nChunks) {
+				mexPrint("The prior neighborhood is larger than the largeDim subvolumes! Use fewer subvolumes (nChunks, 32 if not set).\n");
+				return -1;
+			}
+		}
+	}
+
 	// Create the projector class that handles the projectors and all OpenCL/CUDA/Metal related functions
 	// Projector types 2 and 3: the end point check of the tube is built into the kernels only when a detector is inside the image
 	if (inputScalars.FPType == 2 || inputScalars.FPType == 3 || inputScalars.BPType == 2 || inputScalars.BPType == 3)
@@ -607,10 +714,145 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 			frameProj += length[tt * static_cast<size_t>(inputScalars.subsets) + ss];
 		inputScalars.maxProjPerFrame = (std::max)(inputScalars.maxProjPerFrame, frameProj);
 	}
+	// Attenuation correction with an attenuation image and largeDim (PET). The ray is clipped to the current subvolume, so the attenuation of the
+	// whole ray, exp(-integral of the attenuation along the ray), is not known in any one subvolume: each subvolume would multiply its own part of
+	// the ray with the attenuation inside that subvolume only. The line integral of the attenuation image is additive over the subvolumes, though.
+	// The line integrals of all the measurements are therefore computed first with a temporary projector (a raw forward projection of the
+	// attenuation image, subvolume by subvolume) and converted to the attenuation factors. The reconstruction then uses these like precomputed
+	// measurement-based attenuation factors (CT_attenuation = false)
+	std::vector<float> attenLD;
+#ifndef CPU
+	if (inputScalars.largeDim && inputScalars.attenuation_correction && inputScalars.CTAttenuation && !inputScalars.CT && !MethodList.FDK) {
+		if (inputScalars.verbose >= 1)
+			mexPrint("Precomputing the attenuation factors of the measurements from the attenuation image (largeDim)");
+		const auto tStartAtt = std::chrono::steady_clock::now();
+		// Same geometry and projector as the reconstruction, but only the line integral of the input image is wanted: none of the corrections, the
+		// TOF bins or the image-domain features (the attenuation image is not blurred, masked or divided into multi-resolution volumes)
+		scalarStruct inputAtt = inputScalars;
+		inputAtt.attenuation_correction = 0U;
+		inputAtt.normalization_correction = 0U;
+		inputAtt.randoms_correction = 0U;
+		inputAtt.scatter = 0U;
+		inputAtt.TOF = false;
+		inputAtt.nBins = 1;
+		inputAtt.TOFsubsets = 1U;
+		inputAtt.randomsTOF = false;
+		inputAtt.global_factor = 1.f;
+		inputAtt.maskFP = false;
+		inputAtt.maskBP = false;
+		inputAtt.maskPriorOnly = false;
+		inputAtt.priorMask = false;
+		inputAtt.use_psf = false;
+		inputAtt.nMultiVolumes = 0U;
+		inputAtt.useExtendedFOV = false;
+		inputAtt.eFOV = false;
+		inputAtt.fastPDHG = false;
+		inputAtt.PWLS = false;
+		inputAtt.computeSensImag = false;
+		inputAtt.osa_iter0 = 0U;
+		inputAtt.largeDimAttenLI = true;
+		// The priors are not used, so their kernels and buffers are not created
+		RecMethods methodsAtt = MethodList;
+		methodsAtt.NLM = methodsAtt.MRP = methodsAtt.Quad = methodsAtt.Huber = methodsAtt.L = methodsAtt.FMH = methodsAtt.WeightedMean = methodsAtt.TV = false;
+		methodsAtt.AD = methodsAtt.APLS = methodsAtt.TGV = methodsAtt.RDP = methodsAtt.GGMRF = methodsAtt.ProxTV = methodsAtt.ProxTGV = false;
+		methodsAtt.hyperbolic = methodsAtt.TemporalSmoothness = methodsAtt.TemporalTV = methodsAtt.prior = false;
+		// The layout of the measurement-domain factors is the same as that of the attenuation buffers of the projector (see createAndWriteBuffers)
+		const size_t attVecSize = ((inputScalars.PET || inputScalars.CT || inputScalars.SPECT) && inputScalars.listmode == 0) ?
+			static_cast<size_t>(inputScalars.nRowsD) * static_cast<size_t>(inputScalars.nColsD) : 1ULL;
+		attenLD.assign(static_cast<size_t>(fullMSize), 1.f);
+		{
+			// The projector setup may modify the weighting struct, the reconstruction needs the original
+			Weighting w_att = w_vec;
+			ProjectorClass projAtt;
+			status = projAtt.addProjector(inputAtt, w_att, methodsAtt, header_directory);
+			if (status != 0)
+				return -1;
+			status = projAtt.createBuffers(inputAtt, w_att, x, z_det, xy_index, z_index, L, pituus, nullptr, nullptr, nullptr, length, methodsAtt);
+			if (status != 0)
+				return -1;
+			if (largeDimCreate(inputAtt, methodsAtt, w_att) != 0)
+				return -1;
+			status = projAtt.initializeKernel(inputAtt, w_att);
+			if (status != 0) {
+				mexPrint("Failed to initialize kernel");
+				return -1;
+			}
+			af::sync();
+			AF_im_vectors vecAtt;
+			vecAtt.im_os.resize(1);
+			vecAtt.im_os[0].resize(1);
+			const af::array gAtt = af::constant(0.f, 1, 1);
+			const bool directAtt = largeDimDirectFP(inputAtt);
+			for (uint32_t kk = 0U; kk < inputAtt.subsetsUsed; kk++) {
+				const uint64_t mSizeAtt = static_cast<uint64_t>(length[kk]) * static_cast<uint64_t>(attVecSize);
+				af::array outputFP = af::constant(0.f, static_cast<dim_t>(mSizeAtt));
+				// The line integral of the subvolume is added to outputFP. The image of the subvolume includes the neighboring slices (im_dim[0] covers them)
+				for (int ii = 0; ii < static_cast<int>(inputAtt.nChunks); ii++) {
+					largeDimFirstFP(inputAtt, projAtt, ii);
+					const size_t chunkStartFP = largeDimChunkStartFP(inputAtt, ii);
+					if (directAtt) {
+						// Upload the chunk from host memory straight into the cached image
+						status = forwardProjectionAFOpenCL(vecAtt, inputAtt, w_att, outputFP, kk, 0, length, gAtt, mSizeAtt, projAtt, 0, pituus, &atten[chunkStartFP]);
+						if (status != 0)
+							return -1;
+						continue;
+					}
+					vecAtt.im_os[0][0] = af::array(inputAtt.im_dim[0], &atten[chunkStartFP], afHost);
+					status = forwardProjectionAFOpenCL(vecAtt, inputAtt, w_att, outputFP, kk, 0, length, gAtt, mSizeAtt, projAtt, 0, pituus);
+					if (status != 0)
+						return -1;
+					// Return the chunk buffer to the device if the next chunk has a different size, so that only one stale size is cached
+					if (largeDimNextSizeDiffersFP(inputAtt, ii)) {
+						vecAtt.im_os[0][0] = af::array();
+						af::sync();
+						af::deviceGC();
+					}
+				}
+				largeDimLast(inputAtt, projAtt);
+				vecAtt.im_os[0][0] = af::array();
+				// The attenuation factor is exp(-line integral). The measurements with no intersection with the image get the value one
+				outputFP = af::exp(-outputFP);
+				outputFP.eval();
+				outputFP.host(&attenLD[static_cast<size_t>(pituus[kk]) * attVecSize]);
+				outputFP = af::array();
+			}
+#if defined(CUDA) || defined(HIP) || defined(OPENCL)
+			af::sync();
+			if (inputAtt.FPType != 5 && !inputAtt.useBuffers)
+				releaseFPImageCache(projAtt, 0);
+#endif
+		}
+		// The temporary projector is destroyed above, release its device memory before the reconstruction projector is created
+		af::sync();
+		af::deviceGC();
+		// From here on the attenuation is the measurement-based one, with one factor for each measurement (same layout as the measurements)
+		inputScalars.CTAttenuation = false;
+		inputScalars.size_atten = attenLD.size();
+		atten = attenLD.data();
+		if (inputScalars.verbose >= 1) {
+			const std::chrono::duration<double> tDiffAtt = std::chrono::steady_clock::now() - tStartAtt;
+			mexPrintBase("Precomputed the attenuation factors of the measurements for largeDim in %f s\n", tDiffAtt.count());
+		}
+	}
+#endif
 	ProjectorClass proj;
 	status = proj.addProjector(inputScalars, w_vec, MethodList, header_directory);
 	if (status != 0)
 		return -1;
+
+	// Page-locked host buffers of the largeDim transfers (CUDA and HIP). The locks are released on every return path. A buffer that could not
+	// be page-locked uses the ArrayFire host copies
+	bool pinF = false, pinU = false, pinM = false, pinD = false;
+#if defined(CUDA) || defined(HIP)
+	LargeDimHostLock lockF, lockU, lockM, lockD;
+	// Device-resident image and uCP chunks of the largeDim reconstruction (CUDA and HIP). The first nResident subvolumes stay on the device between
+	// the sub-iterations, so their host transfers are skipped. nResident is decided after the first sub-iteration from the smallest free
+	// device memory that was observed (resFreeMin): -1 not decided yet, 0 none. isRes tells whether a chunk currently is on the device
+	std::vector<af::array> resIm, resU;
+	std::vector<char> isRes;
+	int nResident = -1;
+	size_t resFreeMin = SIZE_MAX;
+#endif
 
 #ifndef CPU
 	// The regularization specific parameters of fastPDHG are constant throughout the reconstruction
@@ -915,10 +1157,10 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 		computeOffsetSqrtWeights(inputScalars, w_vec, length, pituus);
 
 	// Special case for large dimensional reconstructions, i.e. cases where the image volume/measurements don't fit into the device memory
-	if (inputScalars.largeDim) {
-		// The CPU median filter still writes the full image and has no chunk output range.
+	if (inputScalars.largeDim || (inputScalars.nSlabFP > 0U && inputScalars.FPType == 4)) {
 #if defined(CPU)
-		if (MethodList.MRP) {
+		// The CPU median filter still writes the full image and has no chunk output range.
+		if (inputScalars.largeDim && MethodList.MRP) {
 			mexPrint("The median root prior with largeDim requires a GPU backend\n");
 			return -1;
 		}
@@ -1437,12 +1679,29 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 #else
         apuF = cell;
 #endif
-        if (MethodList.PDHG || MethodList.PDHGKL || MethodList.PDHGL1 || MethodList.PDDY) {
+        if (MethodList.CPType) {
             apuMVec.assign(inputScalars.kokoTOF, 0.f);
             apuUVec.assign(inputScalars.im_dim[0], 0.f);
             apuM = apuMVec.data();
             apuU = apuUVec.data();
         }
+        if (largeDimHaloPrior(MethodList)) {
+            // Only the last startPr elements of a chunk are needed as the halo of the next chunk
+            uint32_t maxStartPr = 0U;
+            for (uint32_t kk = 0; kk < inputScalars.nChunks; kk++)
+                maxStartPr = std::max(maxStartPr, inputScalars.lDimStruct.startPr[kk]);
+            apuPr.resize(maxStartPr);
+        }
+#if defined(CUDA) || defined(HIP)
+        // FDK keeps its transfers of the image buffer on the ArrayFire host copies
+        if (!MethodList.FDK) {
+            pinF = registerLargeDimBuffer(lockF, apuF, static_cast<size_t>(inputScalars.lDimStruct.cumDim[inputScalars.nChunks]), "of the image", inputScalars);
+            if (MethodList.CPType) {
+                pinM = registerLargeDimBuffer(lockM, apuM, apuMVec.size(), "of the dual variable", inputScalars);
+                pinU = registerLargeDimBuffer(lockU, apuU, apuUVec.size(), "of uCP", inputScalars);
+            }
+        }
+#endif
     }
 
     const bool CTOSEMBranch = inputScalars.CT && (MethodList.ACOSEM || MethodList.OSLCOSEM > 0 || MethodList.OSEM || MethodList.COSEM || MethodList.ECOSEM ||
@@ -1465,31 +1724,35 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
             if (inputScalars.largeDim) {
                 apuDVec.assign(inputScalars.im_dim[0], 0.f);
                 apuD = apuDVec.data();
+#if defined(CUDA) || defined(HIP)
+                if (!MethodList.FDK)
+                    pinD = registerLargeDimBuffer(lockD, apuD, apuDVec.size(), "of the sensitivity image", inputScalars);
+#endif
                 for (int ii = 0; ii <= inputScalars.nMultiVolumes; ii++) {
                     if (ii == 0) {
-                        for (uint32_t subIter = 0; subIter < inputScalars.subsetsUsed; subIter++) {
-                            int indD = subIter + timestep * inputScalars.subsets;
-                            af::array oneInput;
-                            oneInput = af::constant(1.f, lengthFull[indD] * nBins);
-                            for (int kk = 0; kk < inputScalars.subsetsUsed; kk++) {
-                                largeDimFirst(inputScalars, proj, kk);
-                                status = backwardProjectionAFOpenCL(vec, inputScalars, w_vec, MethodList, oneInput, subIter, timestep, length, 
+                        // Chunk loop outermost: the subset sum stays on the device and each chunk is downloaded once
+                        for (int kk = 0; kk < inputScalars.nChunks; kk++) {
+                            largeDimFirst(inputScalars, proj, kk);
+                            af::array imApu;
+                            for (uint32_t subIter = 0; subIter < inputScalars.subsetsUsed; subIter++) {
+                                int indD = subIter + timestep * inputScalars.subsets;
+                                af::array oneInput = af::constant(1.f, lengthFull[indD] * nBins);
+                                status = backwardProjectionAFOpenCL(vec, inputScalars, w_vec, MethodList, oneInput, subIter, timestep, length,
                                     lengthFull[indD], meanBP, g, proj, false, 0, pituus);
                                 if (status != 0) {
                                     return -1;
                                 }
-                                vec.rhs_os[timestep][0] /= static_cast<float>(inputScalars.subsetsUsed);
-                                vec.rhs_os[timestep][0](vec.rhs_os[timestep][0] == 0.f) = 1.f;
-                                vec.rhs_os[timestep][0].eval();
                                 if (subIter == 0)
-                                    vec.rhs_os[timestep][0].host(&apuD[inputScalars.lDimStruct.cumDim[kk]]);
-                                else {
-                                    af::array imApu = af::array(inputScalars.lDimStruct.imDim[kk], &apuD[inputScalars.lDimStruct.cumDim[kk]]);
+                                    imApu = vec.rhs_os[timestep][0].copy();
+                                else
                                     imApu += vec.rhs_os[timestep][0];
-                                    imApu.eval();
-                                    imApu.host(&apuD[inputScalars.lDimStruct.cumDim[kk]]);
-                                }
+                                imApu.eval();
                             }
+                            if (inputScalars.subsetsUsed > 1)
+                                imApu /= static_cast<float>(inputScalars.subsetsUsed);
+                            imApu(imApu == 0.f) = 1.f;
+                            imApu.eval();
+                            imApu.host(&apuD[inputScalars.lDimStruct.cumDim[kk]]);
                         }
                         largeDimLast(inputScalars, proj);
                     } else {
@@ -1912,7 +2175,7 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 				// The host image buffer holds all the frames one after another, this is the one of the current frame
 				float* apuFt = apuF + static_cast<size_t>(timestep) * static_cast<size_t>(inputScalars.im_dim[0]);
 				// loop through "subsets"
-				// Both the measurements and the image volume are divided into inputScalars.subsets parts
+				// The measurements are divided into inputScalars.subsets parts and the image volume into inputScalars.nChunks parts
 				// Loop through the measurement "subsets"
 				for (int kk = 0; kk < inputScalars.subsets; kk++) {
                     int indD = kk + timestep * inputScalars.subsets;
@@ -1937,16 +2200,21 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 						return -1;
 					computeIntegralImage(inputScalars, w_vec, length[indD], mData[0][timestep], meanBP, indD);
 					// Loop through the image volume for the current measurement "subset"
-					for (int ii = 0; ii < inputScalars.subsets; ii++) {
+					for (int ii = 0; ii < inputScalars.nChunks; ii++) {
 						largeDimFirst(inputScalars, proj, ii);
-						if (FDK)
-							vec.rhs_os[timestep][0] = af::array(inputScalars.lDimStruct.imDim[ii], &apuFt[inputScalars.lDimStruct.cumDim[ii]], afHost);
+						if (FDK) {
+							// The output buffer is zero before the first measurement chunk
+							if (kk == 0)
+								vec.rhs_os[timestep][0] = af::constant(0.f, inputScalars.lDimStruct.imDim[ii]);
+							else
+								vec.rhs_os[timestep][0] = af::array(inputScalars.lDimStruct.imDim[ii], &apuFt[inputScalars.lDimStruct.cumDim[ii]], afHost);
+						}
 						status = backwardProjectionAFOpenCL(vec, inputScalars, w_vec, MethodList, mData[0][timestep], kk, timestep, length, fullMSize, 
                             meanBP, g, proj, false, 0, pituus, FDK);
 						if (status != 0) {
 							return -1;
 						}
-						if (!FDK)
+						if (!FDK && kk > 0)
 							vec.rhs_os[timestep][0] += af::array(inputScalars.lDimStruct.imDim[ii], &apuFt[inputScalars.lDimStruct.cumDim[ii]], afHost);
 						vec.rhs_os[timestep][0].eval();					
 						if (DEBUG) {
@@ -1969,7 +2237,13 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 
 	fflush(stdout);
 
-	
+    // The first sub-iteration of the largeDim reconstruction starts from the constant initial image. Store it in the host image buffer
+    // (after the power method, which uses the buffer as work space) so that the forward projection can upload the chunks from it
+    // directly, as in the later sub-iterations. The backprojection sweep of the first sub-iteration overwrites every chunk
+    if (inputScalars.largeDim && !MethodList.FDK && iter0 == 0u && inputScalars.osa_iter0 == 0u)
+        std::fill(apuF, apuF + static_cast<size_t>(inputScalars.lDimStruct.cumDim[inputScalars.nChunks]), 1e-4f);
+
+
     uint32_t ee = 0;
     
     // Loop through each iteration
@@ -2053,15 +2327,62 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 				// been visited must not be reloaded. Before the first visit the slot still holds the measurements
 				const bool skipReloadLSQR = MethodList.LSQR && !inputScalars.largeDim && (iter > iter0 || osa_iter > inputScalars.osa_iter0);
 				if ((((osa_iter > inputScalars.osa_iter0 || iter > iter0 || tt > t0) && !inputScalars.loadTOF) || inputScalars.largeDim) && !skipReloadLSQR) {
-					if ((inputScalars.subsetsUsed > 1 && inputScalars.subsetType < 8 && inputScalars.subsetType > 0) || inputScalars.listmode > 0)
-						mData[0][tLoad] = af::constant(0, lengthTOF[indD], dType);
-					else
-						mData[0][tLoad] = af::constant(0, inputScalars.nRowsD * inputScalars.nColsD * lengthTOF[indD], dType);
+					// The largeDim branches below assign the whole array
+					if (!inputScalars.largeDim) {
+						if ((inputScalars.subsetsUsed > 1 && inputScalars.subsetType < 8 && inputScalars.subsetType > 0) || inputScalars.listmode > 0)
+							mData[0][tLoad] = af::constant(0, lengthTOF[indD], dType);
+						else
+							mData[0][tLoad] = af::constant(0, inputScalars.nRowsD * inputScalars.nColsD * lengthTOF[indD], dType);
+					}
 					if (inputScalars.largeDim) {
-						if (inputScalars.subsetsUsed > 1 && inputScalars.subsetType < 8 && inputScalars.subsetType > 0) {
+						if (inputScalars.TOF && inputScalars.nBins > 1 && inputScalars.listmode == 0) {
+							// TOF sinogram data: the TOF bins are stored one after another (the bin is the slow index, kokoNonTOF elements each). The subset
+							// of every bin is read with the same pattern as the non-TOF data below, and stored in the same way (bin is the slow index)
+							const size_t nRC = static_cast<size_t>(inputScalars.nRowsD) * static_cast<size_t>(inputScalars.nColsD);
+							const bool stridedLD = inputScalars.subsetsUsed > 1 && inputScalars.subsetType < 8 && inputScalars.subsetType > 0;
+							// Number of measurements of the subset in one TOF bin
+							const size_t mBin = stridedLD ? static_cast<size_t>(length[indD]) : nRC * static_cast<size_t>(length[indD]);
+							mData[0][tLoad] = af::constant(0, mBin * static_cast<size_t>(inputScalars.nBins), dType);
+							for (int64_t to = 0; to < inputScalars.nBins; to++) {
+								const size_t binStart = static_cast<size_t>(inputScalars.kokoNonTOF) * static_cast<size_t>(to);
+								const double binLo = static_cast<double>(mBin * static_cast<size_t>(to));
+								if (stridedLD) {
+									std::vector<F> fptr(length[indD]);
+									// Subset type 1 takes every subsetsUsed-th measurement with the angle fastest, which is not the stored order
+									if (inputScalars.subsetType == 1) {
+										for (int64_t ll2 = 0; ll2 < length[indD]; ll2++)
+											fptr[ll2] = Sin[binStart + largeDimType1Index(static_cast<int64_t>(osa_iter) + ll2 * inputScalars.subsetsUsed, inputScalars)];
+									}
+									else {
+										for (int64_t ll2 = 0; ll2 < length[indD]; ll2++)
+											fptr[ll2] = Sin[binStart + osa_iter + ll2 * inputScalars.subsetsUsed];
+									}
+									mData[0][tLoad](af::seq(binLo, binLo + static_cast<double>(mBin) - 1.)) = af::array(length[indD], fptr.data(), AFTYPE);
+								}
+								// Subset type 0: contiguous blocks of whole projections
+								else if (inputScalars.subsetsUsed > 1 && inputScalars.subsetType == 0)
+									mData[0][tLoad](af::seq(binLo, binLo + static_cast<double>(mBin) - 1.)) = af::array(mBin, &Sin[binStart + static_cast<size_t>(pituus[indD]) * nRC], AFTYPE);
+								else if (inputScalars.subsetsUsed == 1)
+									mData[0][tLoad](af::seq(binLo, binLo + static_cast<double>(mBin) - 1.)) = af::array(mBin, &Sin[binStart + static_cast<size_t>(osa_iter) * nRC], AFTYPE);
+								else {
+									// Upload each strided projection directly into the preallocated device array
+									for (int64_t ii = 0; ii < length[indD]; ii++)
+										mData[0][tLoad](af::seq(binLo + static_cast<double>(nRC * static_cast<size_t>(ii)), binLo + static_cast<double>(nRC * static_cast<size_t>(ii + 1)) - 1.)) = af::array(nRC,
+											&Sin[binStart + static_cast<size_t>(osa_iter) * nRC + nRC * static_cast<size_t>(ii) * static_cast<size_t>(inputScalars.subsetsUsed)], AFTYPE);
+								}
+							}
+						}
+						else if (inputScalars.subsetsUsed > 1 && inputScalars.subsetType < 8 && inputScalars.subsetType > 0) {
 							std::vector<F> fptr(length[indD]);
-							for (int64_t ll2 = 0; ll2 < length[indD]; ll2++)
-								fptr[ll2] = Sin[osa_iter + ll2 * inputScalars.subsetsUsed];
+							// Subset type 1 takes every subsetsUsed-th measurement with the angle fastest, which is not the stored order
+							if (inputScalars.subsetType == 1) {
+								for (int64_t ll2 = 0; ll2 < length[indD]; ll2++)
+									fptr[ll2] = Sin[largeDimType1Index(static_cast<int64_t>(osa_iter) + ll2 * inputScalars.subsetsUsed, inputScalars)];
+							}
+							else {
+								for (int64_t ll2 = 0; ll2 < length[indD]; ll2++)
+									fptr[ll2] = Sin[osa_iter + ll2 * inputScalars.subsetsUsed];
+							}
 							mData[0][tLoad] = af::array(length[indD], fptr.data(), AFTYPE);
 						}
 						// Subset type 0: contiguous blocks of whole projections
@@ -2069,9 +2390,16 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 							mData[0][tLoad] = af::array(inputScalars.nRowsD * inputScalars.nColsD * length[indD], &Sin[pituus[indD] * inputScalars.nRowsD * inputScalars.nColsD], AFTYPE);
 						}
 						else {
-							for (int ii = 0; ii < length[indD]; ii++)
-								mData[0][tLoad](af::seq(inputScalars.nRowsD* inputScalars.nColsD* ii, inputScalars.nRowsD* inputScalars.nColsD* (ii + 1) - 1)) = af::array(inputScalars.nRowsD * inputScalars.nColsD,
-									&Sin[osa_iter * inputScalars.nRowsD * inputScalars.nColsD + inputScalars.nRowsD * inputScalars.nColsD * ii * inputScalars.subsetsUsed], afHost);
+							const size_t nRC = static_cast<size_t>(inputScalars.nRowsD) * static_cast<size_t>(inputScalars.nColsD);
+							if (inputScalars.subsetsUsed == 1)
+								mData[0][tLoad] = af::array(nRC * length[indD], &Sin[static_cast<size_t>(osa_iter) * nRC], AFTYPE);
+							else {
+								// Upload each strided projection directly into a preallocated device array
+								mData[0][tLoad] = af::constant(0, nRC * length[indD], dType);
+								for (int64_t ii = 0; ii < length[indD]; ii++)
+									mData[0][tLoad](af::seq(static_cast<double>(nRC * static_cast<size_t>(ii)), static_cast<double>(nRC * static_cast<size_t>(ii + 1) - 1))) = af::array(nRC,
+										&Sin[static_cast<size_t>(osa_iter) * nRC + nRC * static_cast<size_t>(ii) * static_cast<size_t>(inputScalars.subsetsUsed)], AFTYPE);
+							}
 						}
 						if (inputScalars.CT && MethodList.CPType && !inputScalars.usingLinearizedData)
 							// Floor the measurement at flat * 1e-6 so zero/negative intensities cannot give Inf/NaN
@@ -2120,6 +2448,38 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 							else
 								aRand[tLoad][0] = loadTOFAdditive(sc_ra, inputScalars.nRowsD * inputScalars.nColsD * length[indD],
 									tofSubsetStart(pituus, indD, tt, inputScalars.subsets, static_cast<int64_t>(inputScalars.nRowsD) * inputScalars.nColsD, inputScalars.kokoTOF), inputScalars.kokoNonTOF, inputScalars.nBins);
+						}
+						else if (inputScalars.largeDim) {
+							const size_t nRC = static_cast<size_t>(inputScalars.nRowsD) * static_cast<size_t>(inputScalars.nColsD);
+							// The randoms/scatter data are in the same order as the measurements, so they are read with the same subset pattern
+							if (inputScalars.subsetsUsed > 1 && inputScalars.subsetType < 8 && inputScalars.subsetType > 0) {
+								// As for the measurements above, subset type 1 is read with the mapped index (the randoms and scatter data are not reordered on the host with largeDim)
+								std::vector<R> rptr(length[indD]);
+								if (inputScalars.subsetType == 1) {
+									for (int64_t ll2 = 0; ll2 < length[indD]; ll2++)
+										rptr[ll2] = sc_ra[static_cast<size_t>(largeDimType1Index(static_cast<int64_t>(osa_iter) + ll2 * inputScalars.subsetsUsed, inputScalars))];
+								}
+								else {
+									for (int64_t ll2 = 0; ll2 < length[indD]; ll2++)
+										rptr[ll2] = sc_ra[static_cast<size_t>(osa_iter) + static_cast<size_t>(ll2) * static_cast<size_t>(inputScalars.subsetsUsed)];
+								}
+								aRand[0][0] = af::array(length[indD], rptr.data(), AFTYPE).as(f32);
+							}
+							// Subset type 0: contiguous blocks of whole projections
+							else if (inputScalars.subsetsUsed > 1 && inputScalars.subsetType == 0) {
+								aRand[0][0] = af::array(nRC * length[indD], &sc_ra[static_cast<size_t>(pituus[indD]) * nRC], AFTYPE).as(f32);
+							}
+							else {
+								if (inputScalars.subsetsUsed == 1)
+									aRand[0][0] = af::array(nRC * length[indD], &sc_ra[static_cast<size_t>(osa_iter) * nRC], AFTYPE).as(f32);
+								else {
+									// Upload each strided projection directly into a preallocated device array
+									aRand[0][0] = af::constant(0, nRC * length[indD], f32);
+									for (int64_t ii = 0; ii < length[indD]; ii++)
+										aRand[0][0](af::seq(static_cast<double>(nRC * static_cast<size_t>(ii)), static_cast<double>(nRC * static_cast<size_t>(ii + 1) - 1))) = af::array(nRC,
+											&sc_ra[static_cast<size_t>(osa_iter) * nRC + nRC * static_cast<size_t>(ii) * static_cast<size_t>(inputScalars.subsetsUsed)], AFTYPE).as(f32);
+								}
+							}
 						}
 						else if ((inputScalars.subsetsUsed > 1 && (inputScalars.subsetType < 8 && inputScalars.subsetType > 0)) || inputScalars.listmode > 0)
 							aRand[tLoad][0] = af::array(length[indD], &sc_ra[pituus[indD]], AFTYPE).as(f32);
@@ -2224,7 +2584,7 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 						if (storeRawFP)
 							rawFP = af::constant(0.f, m_size * nBins);
 						for (int ii = 0; ii <= inputScalars.nMultiVolumes; ii++) {
-							status = forwardProjectionAFOpenCL(vec, inputScalars, w_vec, outputFP, osa_iter, tt, length, g, m_size, proj, ii, pituus, storeRawFP ? &rawFP : nullptr);
+							status = forwardProjectionAFOpenCL(vec, inputScalars, w_vec, outputFP, osa_iter, tt, length, g, m_size, proj, ii, pituus, nullptr, storeRawFP ? &rawFP : nullptr);
 							if (status != 0) {
 								return -1;
 							}
@@ -2391,15 +2751,76 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                     if (DEBUG)
                         mexPrintVar("Starting largeDim ", inputScalars.largeDim);
                     af::array outputFP = af::constant(0.f, m_size * nBins);
-                    for (int ii = 0; ii < inputScalars.subsetsUsed; ii++) {
-                        largeDimFirst(inputScalars, proj, ii);
+                    // For the supported algorithms (primal-dual and PKMA) the backprojection and the estimate update read only outputFP, so
+                    // the arrays that they do not need can be released before the backprojection sweep
+                    const bool releaseLD = largeDimReleasesArrays(MethodList);
+#if defined(CUDA) || defined(HIP)
+                    // The image chunks can stay on the device only when the sub-iteration has no other consumer of the host image: no
+                    // multi-resolution volumes and the direct ray-based forward projection. With a prior, the neighboring slices that
+                    // the prior reads are kept up to date in the host image buffer (see the write-back of the kept chunks below)
+                    const bool resHasU = MethodList.CPType;
+                    const bool resEligible = inputScalars.largeDim && inputScalars.largeDimResidency && !MethodList.FDK
+                        && inputScalars.nMultiVolumes == 0 && inputScalars.FPType == 4 && !inputScalars.useBuffers && !inputScalars.use_psf
+                        && releaseLD;
+                    // The smallest free device memory during the sub-iteration is needed for deciding the number of resident chunks
+                    const bool resSample = resEligible && nResident < 0;
+#endif
+                    // Upload the chunks from host memory straight into the cached image (no device copy of the chunk)
+                    const bool directFP = largeDimDirectFP(inputScalars);
+                    // The BP sweep below re-creates im_os, so release the stale chunk
+                    if (directFP)
+                        vec.im_os[tt][0] = af::array();
+                    for (int ii = 0; ii < inputScalars.nChunks; ii++) {
+                        // The image of the subvolume includes the neighboring slices (im_dim[0] covers them)
+                        largeDimFirstFP(inputScalars, proj, ii);
+                        const size_t chunkStartFP = largeDimChunkStartFP(inputScalars, ii);
+#if defined(CUDA) || defined(HIP)
+                        if (ii < nResident && isRes[ii]) {
+                            // The image of the subvolume is on the device. Build the forward projection image from it and the neighboring
+                            // slices, which are always valid in the host image buffer
+                            const size_t sliceFP = static_cast<size_t>(inputScalars.Nx[0]) * static_cast<size_t>(inputScalars.Ny[0]);
+                            af::array padded = resIm[ii];
+                            if (inputScalars.lDimStruct.haloLo > 0U)
+                                padded = af::join(0, af::array(static_cast<dim_t>(inputScalars.lDimStruct.haloLo * sliceFP), &apuF[chunkStartFP], afHost), padded);
+                            if (inputScalars.lDimStruct.haloHi > 0U)
+                                padded = af::join(0, padded, af::array(static_cast<dim_t>(inputScalars.lDimStruct.haloHi * sliceFP),
+                                    &apuF[static_cast<size_t>(inputScalars.lDimStruct.cumDim[ii] + inputScalars.lDimStruct.imDim[ii])], afHost));
+                            vec.im_os[tt][0] = padded;
+                            padded = af::array();
+                            status = forwardProjectionAFOpenCL(vec, inputScalars, w_vec, outputFP, osa_iter, tt, length, g, m_size, proj, 0, pituus);
+                            if (status != 0) {
+                                return -1;
+                            }
+                            vec.im_os[tt][0] = af::array();
+                            if (resSample)
+                                resFreeMin = std::min(resFreeMin, largeDimFreeDeviceMem());
+                            continue;
+                        }
+#endif
+                        if (directFP) {
+                            status = forwardProjectionAFOpenCL(vec, inputScalars, w_vec, outputFP, osa_iter, tt, length, g, m_size, proj, 0, pituus, &apuF[chunkStartFP]);
+                            if (status != 0) {
+                                return -1;
+                            }
+#if defined(CUDA) || defined(HIP)
+                            if (resSample)
+                                resFreeMin = std::min(resFreeMin, largeDimFreeDeviceMem());
+#endif
+                            continue;
+                        }
                         if (iter == 0 && osa_iter == 0)
-                            vec.im_os[tt][0] = af::constant(1e-4f, inputScalars.lDimStruct.imDim[ii]);
+                            vec.im_os[tt][0] = af::constant(1e-4f, inputScalars.im_dim[0]);
                         else
-                            vec.im_os[tt][0] = af::array(inputScalars.lDimStruct.imDim[ii], &apuF[inputScalars.lDimStruct.cumDim[ii]], afHost);
+                            vec.im_os[tt][0] = af::array(inputScalars.im_dim[0], &apuF[chunkStartFP], afHost);
                         status = forwardProjectionAFOpenCL(vec, inputScalars, w_vec, outputFP, osa_iter, tt, length, g, m_size, proj, 0, pituus);
                         if (status != 0) {
                             return -1;
+                        }
+                        // Return the chunk buffer to the device if the next chunk has a different size, so that only one stale size is cached
+                        if (largeDimNextSizeDiffersFP(inputScalars, ii)) {
+                            vec.im_os[tt][0] = af::array();
+                            af::sync();
+                            af::deviceGC();
                         }
                     }
                     for (int ii = 1; ii <= inputScalars.nMultiVolumes; ii++) {
@@ -2411,12 +2832,17 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                         }
                     }
                     largeDimLast(inputScalars, proj);
-                    if (MethodList.PDHG || MethodList.PDHGKL || MethodList.PDHGL1 || MethodList.PDDY) {
+                    // The backprojection sweep below re-creates the chunk image (the device memory is returned by the af::deviceGC() below)
+                    if (!directFP && !MethodList.POCS)
+                        vec.im_os[tt][0] = af::array();
+                    if (MethodList.CPType) {
                         if (iter > 0) {
                             if (inputScalars.subsetsUsed > 1 && inputScalars.subsetType < 8 && inputScalars.subsetType > 0)
-                                vec.pCP[tt][0] = af::array(m_size * nBins, &apuM[pituus[indD] * nBins], afHost);
+                                status = ldUpload(vec.pCP[tt][0], &apuM[pituus[indD] * nBins], static_cast<size_t>(m_size * nBins), proj, pinM);
                             else
-                                vec.pCP[tt][0] = af::array(m_size * nBins, &apuM[inputScalars.nRowsD * inputScalars.nColsD * pituus[indD] * nBins], afHost);
+                                status = ldUpload(vec.pCP[tt][0], &apuM[inputScalars.nRowsD * inputScalars.nColsD * pituus[indD] * nBins], static_cast<size_t>(m_size * nBins), proj, pinM);
+                            if (status != 0)
+                                return -1;
                         }
                         else
                             vec.pCP[tt][0] = af::constant(0.f, m_size * nBins);
@@ -2427,59 +2853,137 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                     status = computeForwardStep(MethodList, mData[0][tt], outputFP, m_size, inputScalars, w_vec, aRand[tt][0], vec, proj, tt, iter, 0);
                     if (status != 0)
                         return -1;
-                    if (MethodList.PDHG || MethodList.PDHGKL || MethodList.PDHGL1 || MethodList.PDDY) {
+#if defined(CUDA) || defined(HIP)
+                    if (resSample)
+                        resFreeMin = std::min(resFreeMin, largeDimFreeDeviceMem());
+#endif
+                    if (MethodList.CPType) {
                         if (inputScalars.subsetsUsed > 1 && inputScalars.subsetType < 8 && inputScalars.subsetType > 0)
-                            vec.pCP[tt][0].host(&apuM[pituus[osa_iter] * nBins]);
+                            status = ldDownload(vec.pCP[tt][0], &apuM[pituus[osa_iter] * nBins], proj, pinM);
                         else
-                            vec.pCP[tt][0].host(&apuM[inputScalars.nRowsD * inputScalars.nColsD * pituus[indD] * nBins]);
+                            status = ldDownload(vec.pCP[tt][0], &apuM[inputScalars.nRowsD * inputScalars.nColsD * pituus[indD] * nBins], proj, pinM);
+                        if (status != 0)
+                            return -1;
                     }
+
+                    // Release what the backprojection sweep does not need, so that it does not add to the device memory peak. The
+                    // measurements, pCP and p0CP are re-created at the start of the next sub-iteration, before they are read
+                    if (releaseLD) {
+                        mData[0][0] = af::array();
+                        if (MethodList.CPType) {
+                            vec.pCP[tt][0] = af::array();
+                            vec.p0CP[tt] = af::array();
+                        }
+                    }
+#if defined(CUDA) || defined(HIP) || defined(OPENCL)
+                    // The backprojection sweep does not read the forward projection image cache (the priors use their own copy of the
+                    // chunk), and the next forward projection sweep re-creates it
+                    if (inputScalars.FPType != 5 && !inputScalars.useBuffers) {
+                        af::sync();
+                        releaseFPImageCache(proj, 0);
+                    }
+#endif
+                    af::deviceGC();
 
                     const int multiVol = inputScalars.nMultiVolumes;
                     inputScalars.nMultiVolumes = 0;
-                    // The prior reference copy is owned by a vector, so that early returns do not leak it
-                    std::vector<float> apuPrVec;
-                    float* apuPr = nullptr;
-                    const bool hasPriorHalo = inputScalars.subsetsUsed > 1 && inputScalars.lDimStruct.startPr[1] > 0;
-                    if (hasPriorHalo) {
-                        apuPrVec.assign(apuF, apuF + inputScalars.lDimStruct.imDim[0]);
-                        apuPr = apuPrVec.data();
-                    }
+                    const bool priorHalo = largeDimHaloPrior(MethodList);
                     // Only set the fastPDHG components once as they stay constant for each subvolume
 #ifndef CPU
                     if (inputScalars.fastPDHG) {
                         setFastPDHGSubIterParams(proj, inputScalars, w_vec, MethodList, tt, iter, osa_iter);
                     }
 #endif
-                    for (int ii = 0; ii < inputScalars.subsetsUsed; ii++) {
+                    // The automatic relaxation parameter of PKMA is the ratio of the norms of the initial image and its backprojection over the whole volume,
+                    // so it is computed from all subvolumes before the first update (same condition as in PKMA)
+                    if (MethodList.PKMA && inputScalars.computeRelaxation && iter == 0 && inputScalars.currentSubset == 0) {
+                        double sumIm = 0., sumRhs = 0.;
+                        for (int ii = 0; ii < inputScalars.nChunks; ii++) {
+                            largeDimFirst(inputScalars, proj, ii);
+                            vec.im_os[tt][0] = af::constant(1e-4f, inputScalars.lDimStruct.imDim[ii]);
+                            if (w_vec.computeD)
+                                w_vec.D[DIndex(inputScalars, tt)][0] = af::array(inputScalars.lDimStruct.imDim[ii], &apuD[inputScalars.lDimStruct.cumDim[ii]], afHost);
+                            // The measurement-domain input is the same for every subvolume, so its texture is filled for the first one only
+                            status = backwardProjectionAFOpenCL(vec, inputScalars, w_vec, MethodList, outputFP, osa_iter, tt, length, m_size, meanBP, g, proj, false, 0, pituus, false, 0, true, ii == 0, ii);
+                            if (status != 0)
+                                return -1;
+                            status = applyImagePreconditioning(w_vec, inputScalars, vec.rhs_os[tt][0], vec.im_os[tt][0], proj, tt, 0, 0);
+                            if (status != 0)
+                                return -1;
+                            sumIm += static_cast<double>(af::dot<float>(vec.im_os[tt][0], vec.im_os[tt][0]));
+                            sumRhs += static_cast<double>(af::dot<float>(vec.rhs_os[tt][0], vec.rhs_os[tt][0]));
+                        }
+                        largeDimLast(inputScalars, proj);
+                        w_vec.lambda[tt][iter] = static_cast<float>(std::sqrt(sumIm / sumRhs)) * .25f;
+                    }
+                    for (int ii = 0; ii < inputScalars.nChunks; ii++) {
                         largeDimFirst(inputScalars, proj, ii);
+#if defined(CUDA) || defined(HIP)
+                        if (ii < nResident && isRes[ii]) {
+                            // The chunk is moved from the resident arrays (a second handle would keep the old buffer alive through the update).
+                            // With a prior, the neighboring slices are added from the host as in the upload below: the pre-update tail of the
+                            // previous chunk (apuPr) and the head of the next chunk
+                            vec.im_os[tt][0] = resIm[ii];
+                            resIm[ii] = af::array();
+                            if (priorHalo) {
+                                if (ii > 0 && inputScalars.lDimStruct.startPr[ii] > 0)
+                                    vec.im_os[tt][0] = af::join(0, af::array(static_cast<dim_t>(inputScalars.lDimStruct.startPr[ii]), apuPr.data(), afHost), vec.im_os[tt][0]);
+                                if (inputScalars.lDimStruct.endPr[ii] > 0)
+                                    vec.im_os[tt][0] = af::join(0, vec.im_os[tt][0], af::array(static_cast<dim_t>(inputScalars.lDimStruct.endPr[ii]),
+                                        &apuF[static_cast<size_t>(inputScalars.lDimStruct.cumDim[ii] + inputScalars.lDimStruct.imDim[ii])], afHost));
+                            }
+                            if (resHasU) {
+                                vec.uCP[tt][0] = resU[ii];
+                                resU[ii] = af::array();
+                            }
+                        }
+                        else {
+#endif
                         if (iter == 0 && osa_iter == 0) {
                             vec.im_os[tt][0] = af::constant(1e-4f, inputScalars.lDimStruct.imDimPr[ii]);
                         }
                         else
-                            if (inputScalars.lDimStruct.startPr[ii] > 0) {
-                                vec.im_os[tt][0] = af::join(0, af::array(inputScalars.lDimStruct.startPr[ii], &apuPr[inputScalars.lDimStruct.imDim[ii - 1] - inputScalars.lDimStruct.startPr[ii]], afHost), 
-                                    af::array(inputScalars.lDimStruct.imDim[ii] + inputScalars.lDimStruct.endPr[ii], &apuF[inputScalars.lDimStruct.cumDim[ii]], afHost));
+                            if (ii > 0 && inputScalars.lDimStruct.startPr[ii] > 0 && priorHalo) {
+                                status = ldUpload(vec.im_os[tt][0], apuPr.data(), static_cast<size_t>(inputScalars.lDimStruct.startPr[ii]),
+                                    &apuF[inputScalars.lDimStruct.cumDim[ii]], static_cast<size_t>(inputScalars.lDimStruct.imDim[ii] + inputScalars.lDimStruct.endPr[ii]), proj, pinF);
+                                if (status != 0)
+                                    return -1;
                             }
-                            else
-                                vec.im_os[tt][0] = af::array(inputScalars.lDimStruct.imDimPr[ii], &apuF[inputScalars.lDimStruct.cumDimPr[ii]], afHost);
-                        if (iter == 0 && osa_iter == 0 && (MethodList.PDHG || MethodList.PDHGKL || MethodList.PDHGL1 || MethodList.PDDY)) {
-                            // With subsets uCP is the dual accumulator A^T p and starts at zero (largeDim chunks reuse the
-                            // subset count, so subsetsUsed > 1 is the subset PDHG path); without subsets it is the primal iterate.
+                            else {
+                                status = ldUpload(vec.im_os[tt][0], &apuF[inputScalars.lDimStruct.cumDimPr[ii]], static_cast<size_t>(inputScalars.lDimStruct.imDimPr[ii]), proj, pinF);
+                                if (status != 0)
+                                    return -1;
+                            }
+                        if (iter == 0 && osa_iter == 0 && MethodList.CPType) {
+                            // With subsets uCP is the dual accumulator A^T p and starts at zero (subsetsUsed > 1 is the
+                            // subset PDHG path, independent of the number of subvolumes); without subsets it is the primal iterate.
                             if (inputScalars.subsetsUsed > 1)
                                 vec.uCP[tt][0] = af::constant(0.f, inputScalars.lDimStruct.imDim[ii]);
                             else
                                 vec.uCP[tt][0] = vec.im_os[tt][0](af::seq(0, inputScalars.lDimStruct.imDim[ii] - 1)).copy();
                         }
-                        else if (MethodList.PDHG || MethodList.PDHGKL || MethodList.PDHGL1 || MethodList.PDDY)
-                            vec.uCP[tt][0] = af::array(inputScalars.lDimStruct.imDim[ii], &apuU[inputScalars.lDimStruct.cumDim[ii]], afHost);
-                        if (w_vec.computeD)
-                            w_vec.D[DIndex(inputScalars, tt)][0] = af::array(inputScalars.lDimStruct.imDim[ii], &apuD[inputScalars.lDimStruct.cumDim[ii]], afHost);
-                        status = backwardProjectionAFOpenCL(vec, inputScalars, w_vec, MethodList, outputFP, osa_iter, tt, length, m_size, meanBP, g, proj, false, 0, pituus, false, 0, true, true, ii);
+                        else if (MethodList.CPType) {
+                            status = ldUpload(vec.uCP[tt][0], &apuU[inputScalars.lDimStruct.cumDim[ii]], static_cast<size_t>(inputScalars.lDimStruct.imDim[ii]), proj, pinU);
+                            if (status != 0)
+                                return -1;
+                        }
+#if defined(CUDA) || defined(HIP)
+                        }
+#endif
+                        if (w_vec.computeD) {
+                            status = ldUpload(w_vec.D[DIndex(inputScalars, tt)][0], &apuD[inputScalars.lDimStruct.cumDim[ii]], static_cast<size_t>(inputScalars.lDimStruct.imDim[ii]), proj, pinD);
+                            if (status != 0)
+                                return -1;
+                        }
+                        // The measurement-domain input is the same for every subvolume, so its texture is filled for the first one only
+                        status = backwardProjectionAFOpenCL(vec, inputScalars, w_vec, MethodList, outputFP, osa_iter, tt, length, m_size, meanBP, g, proj, false, 0, pituus, false, 0, true, ii == 0, ii);
+                        if (status != 0)
+                            return -1;
                         // Normally this trimming is done in computeOSEstimates, but fastPDHG skips that function completely
                         if (inputScalars.fastPDHG && vec.im_os[tt][0].elements() > inputScalars.lDimStruct.imDim[ii]) {
                             if (ii == 0)
                                 vec.im_os[tt][0] = vec.im_os[tt][0](af::seq(0, inputScalars.lDimStruct.imDim[ii] - 1));
-                            else if (ii < inputScalars.subsetsUsed - 1)
+                            else if (ii < inputScalars.nChunks - 1)
                                 vec.im_os[tt][0] = vec.im_os[tt][0](af::seq(inputScalars.lDimStruct.startPr[ii], inputScalars.lDimStruct.imDim[ii] - 1 + inputScalars.lDimStruct.endPr[ii]));
                             else
                                 vec.im_os[tt][0] = vec.im_os[tt][0](af::seq(inputScalars.lDimStruct.startPr[ii], af::end));
@@ -2496,34 +3000,75 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                             mexPrintBase("vec.rhs_os[tt][0].elements() = %u\n", vec.rhs_os[tt][0].elements());
                             mexEval();
                         }
-                        if (ii > 0 && ii + 1 < inputScalars.subsetsUsed && inputScalars.lDimStruct.startPr[ii + 1] > 0 && (iter > 0 || osa_iter > 0)) {
-                            std::copy(apuF + inputScalars.lDimStruct.cumDim[ii], apuF + inputScalars.lDimStruct.imDim[ii] + inputScalars.lDimStruct.cumDim[ii], apuPr);
+                        // Save the pre-update tail of this chunk as the leading halo of the next chunk
+                        if (priorHalo && ii < inputScalars.nChunks - 1 && (iter > 0 || osa_iter > 0) && inputScalars.lDimStruct.startPr[ii + 1] > 0) {
+                            std::copy(apuF + inputScalars.lDimStruct.cumDim[ii + 1] - inputScalars.lDimStruct.startPr[ii + 1], apuF + inputScalars.lDimStruct.cumDim[ii + 1], apuPr.begin());
                         }
-                        vec.im_os[tt][0].host(&apuF[inputScalars.lDimStruct.cumDim[ii]]);
-                        if (MethodList.PDHG || MethodList.PDHGKL || MethodList.PDHGL1 || MethodList.PDDY)
-                            vec.uCP[tt][0].host(&apuU[inputScalars.lDimStruct.cumDim[ii]]);
+#if defined(CUDA) || defined(HIP)
+                        if (resSample)
+                            resFreeMin = std::min(resFreeMin, largeDimFreeDeviceMem());
+                        // A chunk of another size than the subvolume is not kept on the device (the prior halo has been trimmed by the update)
+                        if (ii < nResident && vec.im_os[tt][0].elements() == inputScalars.lDimStruct.imDim[ii]
+                            && (!resHasU || vec.uCP[tt][0].elements() == inputScalars.lDimStruct.imDim[ii])) {
+                            // Keep the updated chunk on the device. Only its edges are copied to the host image buffer: the
+                            // forward projection of the neighboring subvolumes reads one slice at each end, and a prior also
+                            // reads the halo of the neighboring subvolume (endPr of the previous one, startPr of the next one)
+                            resIm[ii] = vec.im_os[tt][0];
+                            resIm[ii].eval();
+                            vec.im_os[tt][0] = af::array();
+                            if (resHasU) {
+                                resU[ii] = vec.uCP[tt][0];
+                                resU[ii].eval();
+                                vec.uCP[tt][0] = af::array();
+                            }
+                            isRes[ii] = 1;
+                            const dim_t sliceBP = static_cast<dim_t>(inputScalars.Nx[0]) * static_cast<dim_t>(inputScalars.Ny[0]);
+                            const dim_t chunkLen = static_cast<dim_t>(inputScalars.lDimStruct.imDim[ii]);
+                            const dim_t headLen = std::min(chunkLen, std::max(sliceBP, ii > 0 ? static_cast<dim_t>(inputScalars.lDimStruct.endPr[ii - 1]) : static_cast<dim_t>(0)));
+                            const dim_t tailLen = std::min(chunkLen, std::max(sliceBP, ii < static_cast<int>(inputScalars.nChunks) - 1 ? static_cast<dim_t>(inputScalars.lDimStruct.startPr[ii + 1]) : static_cast<dim_t>(0)));
+                            af::array edge = resIm[ii](af::seq(0, headLen - 1)).copy();
+                            edge.host(&apuF[inputScalars.lDimStruct.cumDim[ii]]);
+                            edge = resIm[ii](af::seq(chunkLen - tailLen, chunkLen - 1)).copy();
+                            edge.host(&apuF[inputScalars.lDimStruct.cumDim[ii] + chunkLen - tailLen]);
+                        }
+                        else {
+                            // A chunk downloaded to the host is not resident, even if it was kept on the device before
+                            if (ii < nResident)
+                                isRes[ii] = 0;
+#endif
+                        status = ldDownload(vec.im_os[tt][0], &apuF[inputScalars.lDimStruct.cumDim[ii]], proj, pinF);
+                        if (status != 0)
+                            return -1;
+                        if (MethodList.CPType) {
+                            status = ldDownload(vec.uCP[tt][0], &apuU[inputScalars.lDimStruct.cumDim[ii]], proj, pinU);
+                            if (status != 0)
+                                return -1;
+                        }
+#if defined(CUDA) || defined(HIP)
+                        }
+#endif
+                        // Return the chunk-sized buffers to the device, as the chunk sizes differ and the prior halos add to them
+                        if (priorHalo)
+                            af::deviceGC();
                         if (DEBUG) {
                             mexPrintBase("subset = %d\n", ii);
                             mexEval();
                         }
                     }
-#ifndef CPU
-                    if (inputScalars.fastPDHG) {
-                        proj.fastStep = 0;
-                    }
-#endif
                     largeDimLast(inputScalars, proj);
                     inputScalars.nMultiVolumes = multiVol;
                     if (inputScalars.nMultiVolumes > 0) {
                         for (int ii = 1; ii <= inputScalars.nMultiVolumes; ii++) {
-                            if (iter == 0 && osa_iter == 0 && (MethodList.PDHG || MethodList.PDHGKL || MethodList.PDHGL1 || MethodList.PDDY)) {
+                            if (iter == 0 && osa_iter == 0 && MethodList.CPType) {
                                 // Zero start for the dual accumulator A^T p with subsets, initial image otherwise
                                 if (inputScalars.subsetsUsed > 1)
                                     vec.uCP[tt].emplace_back(af::constant(0.f, vec.im_os[tt][ii].elements()));
                                 else
                                     vec.uCP[tt].emplace_back(vec.im_os[tt][ii].copy());
                             }
-                            status = backwardProjectionAFOpenCL(vec, inputScalars, w_vec, MethodList, outputFP, osa_iter, tt, length, m_size, meanBP, g, proj, false, ii, pituus);
+                            // The backprojection input image of the last chunk is reused (newInput = false). With fastPDHG the kernel updates the volume
+                            // itself: the fused parameters set before the chunk sweep hold for all volumes, and the step size is taken per volume
+                            status = backwardProjectionAFOpenCL(vec, inputScalars, w_vec, MethodList, outputFP, osa_iter, tt, length, m_size, meanBP, g, proj, false, ii, pituus, false, 0, true, false);
                             if (status != 0)
                                 return -1;
                             if (DEBUG) {
@@ -2541,6 +3086,42 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                             }
                         }
                     }
+                    // Reset only after the extra volumes, which are updated by the fused kernel as well
+#ifndef CPU
+                    if (inputScalars.fastPDHG) {
+                        proj.fastStep = 0;
+                    }
+#endif
+                    // Release the chunk-sized arrays and the backprojection input texture. The next sub-iteration re-creates each
+                    // of them before reading it (im_os and uCP per chunk from the host buffers, rhs_os in initializeRHS, D per chunk)
+                    if (multiVol == 0 && releaseLD) {
+                        vec.im_os[tt][0] = af::array();
+                        vec.rhs_os[tt][0] = af::array();
+                        if (MethodList.CPType)
+                            vec.uCP[tt][0] = af::array();
+                        if (w_vec.computeD)
+                            w_vec.D[DIndex(inputScalars, tt)][0] = af::array();
+                    }
+#if defined(CUDA) || defined(HIP) || defined(OPENCL)
+                    af::sync();
+                    proj.releaseBPInputImage();
+#endif
+                    af::deviceGC();
+#if defined(CUDA) || defined(HIP)
+                    if (resSample) {
+                        // Decide how many subvolumes fit on the device next to the working memory of the sub-iteration
+                        nResident = largeDimResidentCount(inputScalars, resHasU, resFreeMin, priorHalo);
+                        if (nResident > 0) {
+                            resIm.assign(static_cast<size_t>(inputScalars.nChunks), af::array());
+                            resU.assign(static_cast<size_t>(inputScalars.nChunks), af::array());
+                            isRes.assign(static_cast<size_t>(inputScalars.nChunks), 0);
+                        }
+                        if (inputScalars.verbose >= 2) {
+                            mexPrintBase("Keeping %d of %u subvolumes on the device\n", nResident, inputScalars.nChunks);
+                            mexEval();
+                        }
+                    }
+#endif
                 }
 			} // End main timestep loop
 
@@ -2653,6 +3234,20 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
         if (break_iter)
             break;
     } // End main loop
+
+#if defined(CUDA) || defined(HIP)
+    // The resident chunks hold the current image, the host image buffer has only their first and last slices up to date
+    for (size_t ii = 0; ii < isRes.size(); ii++) {
+        if (!isRes[ii])
+            continue;
+        status = ldDownload(resIm[ii], &apuF[inputScalars.lDimStruct.cumDim[ii]], proj, pinF);
+        if (status != 0)
+            return -1;
+        resIm[ii] = af::array();
+        resU[ii] = af::array();
+        isRes[ii] = 0;
+    }
+#endif
 
     if (w_vec.filteringOrig)
         w_vec.precondTypeMeas[1] = w_vec.filteringOrig;
