@@ -848,7 +848,7 @@ end
 if isfield(w, 'OSL_COSEM')
     w.OSL_COSEM = 0;
 end
-% nChunks > 1 without largeDim divides the forward projection of projector types 4 and 5 into z-slabs: not wanted on the copy
+% nChunks > 1 without largeDim divides the forward projection of projector types 1, 4 and 5 into z-slabs: not wanted on the copy
 w.nChunks = 1;
 if impl == 3
     % The error check of implementation 3 requires that the OSEM algorithm has been selected; it does not alter the projections

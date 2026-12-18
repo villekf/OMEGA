@@ -353,28 +353,37 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 	// The number of image subvolumes of largeDim is independent of the number of measurement subsets. The value 1 (not set) uses 32 subvolumes
 	// (at most one for each slice). Every later use reads the resolved value
 	inputScalars.nSlabFP = 0U;
+	inputScalars.slabPrior = false;
 	if (inputScalars.largeDim) {
 		if (inputScalars.nChunks <= 1U)
 			inputScalars.nChunks = std::min<uint32_t>(32U, inputScalars.Nz[0]);
 	}
 	else {
-		// Without largeDim a value of nChunks above one divides the forward projection of the projector types 4 and 5 into this many z-slabs
+		// Without largeDim a value of nChunks above one divides the forward projection of the projector types 1, 4 and 5 into this many z-slabs
 		// (see forwardProjectionAFOpenCL). The decision is made here, before the projector kernels are built, as the kernels are compiled for the
-		// slab mode. The slabs are used only with CUDA and HIP, for CT without multi-resolution volumes and PSF, and without the priors that read the
-		// forward projection image cache (the cache holds only one slab). Projector type 4 always uses images (not buffers), see addProjector.
-		// Type 5 with the mean forward projection is excluded. The slab count cannot exceed half of the number of slices
-#if defined(CUDA) || defined(HIP)
-		const bool slabNoPrior = !largeDimHaloPrior(MethodList);
-		if (inputScalars.nChunks > 1U && inputScalars.nChunks <= inputScalars.Nz[0] / 2U && inputScalars.CT && inputScalars.nMultiVolumes == 0U &&
-			!inputScalars.use_psf && slabNoPrior && (inputScalars.FPType == 4 || (inputScalars.FPType == 5 && !inputScalars.meanFP)))
+		// slab mode. The slabs are used for CT without PSF, with CUDA, HIP and OpenCL (projector type 5 only with CUDA and HIP). Projector type 4
+		// always uses images (not buffers), see addProjector, and type 1 needs useImages. Type 5 with the mean forward projection is excluded. The
+		// slab count cannot exceed half of the number of slices. With multi-resolution volumes only the main volume (volume 0) is divided, the other
+		// volumes are forward projected as a whole. The priors that read the forward projection image cache (NLM, RDP, hyperbolic, GGMRF, TV, and
+		// the fused fastPDHG prior) are allowed: the cache holds only one slab, so with the projector types 1 and 4 they read a full-size image of
+		// their own (slabPrior), and the type 5 priors have a copy of their own anyway
+#if defined(CUDA) || defined(HIP) || defined(OPENCL)
+#if defined(OPENCL)
+		const bool slabTypeOK = inputScalars.FPType == 4 || (inputScalars.FPType == 1 && inputScalars.useImages);
+#else
+		const bool slabTypeOK = inputScalars.FPType == 4 || (inputScalars.FPType == 1 && inputScalars.useImages) || (inputScalars.FPType == 5 && !inputScalars.meanFP);
+#endif
+		if (inputScalars.nChunks > 1U && inputScalars.nChunks <= inputScalars.Nz[0] / 2U && inputScalars.CT && !inputScalars.use_psf && slabTypeOK)
 			inputScalars.nSlabFP = inputScalars.nChunks;
+		inputScalars.slabPrior = inputScalars.nSlabFP > 0U && inputScalars.FPType != 5 && largeDimHaloPrior(MethodList);
 #endif
 		if (inputScalars.nSlabFP > 0U) {
 			if (inputScalars.verbose >= 2)
-				mexPrintBase("Forward projection in %u z-slabs\n", inputScalars.nSlabFP);
+				mexPrintBase("Forward projection in %u z-slabs%s%s\n", inputScalars.nSlabFP, inputScalars.nMultiVolumes > 0U ? " (only the main volume)" : "",
+					inputScalars.slabPrior ? ", the prior reads a full-size image of its own" : "");
 		}
 		else if (inputScalars.nChunks > 1U && inputScalars.verbose >= 2)
-			mexPrint("The forward projection is not divided into slabs (nChunks is ignored): it needs CUDA or HIP, CT, projector type 4 or 5 (type 5 without meanFP), no multi-resolution volumes, PSF or prior, and nChunks of at most half of the number of slices\n");
+			mexPrint("The forward projection is not divided into slabs (nChunks is ignored): it needs CUDA, HIP or OpenCL, CT, projector type 1 (with images), 4 or 5 (type 5 without meanFP and not with OpenCL), no PSF, and nChunks of at most half of the number of slices\n");
 	}
 	// For custom prior
 	// TODO: Re-add support for custom priors
@@ -1157,7 +1166,8 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 		computeOffsetSqrtWeights(inputScalars, w_vec, length, pituus);
 
 	// Special case for large dimensional reconstructions, i.e. cases where the image volume/measurements don't fit into the device memory
-	if (inputScalars.largeDim || (inputScalars.nSlabFP > 0U && inputScalars.FPType == 4)) {
+	// The z-slabs of the regular-path type 1 and 4 forward projection use the subvolume layout of largeDim
+	if (inputScalars.largeDim || (inputScalars.nSlabFP > 0U && (inputScalars.FPType == 4 || inputScalars.FPType == 1))) {
 #if defined(CPU)
 		// The CPU median filter still writes the full image and has no chunk output range.
 		if (inputScalars.largeDim && MethodList.MRP) {

@@ -29,9 +29,10 @@ if ~isfield(options, 'largeDim')
 end
 % Number of z-subvolumes. With largeDim the image is streamed in this many
 % subvolumes (default 32 when left at 1). Without largeDim a value above 1
-% divides the forward projection of projector types 4 and 5 into this many
-% z-slabs (CT, CUDA and HIP), which can be faster for large volumes with a
-% small change in the results. 1 = off
+% divides the forward projection of projector types 1 (with images), 4 and 5
+% into this many z-slabs (CT without PSF, CUDA, HIP and OpenCL, type 5 not
+% with OpenCL), which can be faster for large volumes with a small change in
+% the results. 1 = off
 if ~isfield(options, 'nChunks')
     options.nChunks = 1;
 end

@@ -5092,6 +5092,26 @@ public:
 	// Texture object for fastPDHG when using FPType == 4 --> priors require same texture but integer coordinates
 	// with nearest neighbor
 	std::vector<CUtexObject> FPTexCachePrior;
+	// z-slab forward projection with a prior (slabPrior), volume 0: the forward projection array holds only one slab, so the prior texture is on
+	// its own full-size array. FPPriorState (per volume): 0 = FPTexCachePrior is a view of FPArrayCache (default), 1 = separate array mode, the
+	// separate array is not created yet, 2 = separate array mode, FPArrayCachePrior and the FPTexCachePrior view of it exist
+	std::vector<uint8_t> FPPriorState;
+	std::vector<CUarray> FPArrayCachePrior;
+	// Destroys the prior texture of the volume kk, if it is a view of the forward projection array (when the forward projection array is released)
+	void destroyFPPriorView(const size_t kk) {
+		if (kk < FPPriorState.size() && FPPriorState[kk] != 0)
+			return;
+		if (kk < FPTexCachePrior.size())
+			getErrorString(cuTexObjectDestroy(FPTexCachePrior[kk]));
+	}
+	// Destroys the separate prior array of the volume kk and its texture (the projector object is destroyed)
+	void destroyFPPriorArray(const size_t kk) {
+		if (kk < FPPriorState.size() && FPPriorState[kk] == 2) {
+			getErrorString(cuTexObjectDestroy(FPTexCachePrior[kk]));
+			getErrorString(cuArrayDestroy(FPArrayCachePrior[kk]));
+			FPPriorState[kk] = 1;
+		}
+	}
 	std::vector<CUarray> intArrayCacheXY;
 	std::vector<CUtexObject> intTexCacheXY;
 	std::vector<CUarray> intArrayCacheYZ;
@@ -5109,6 +5129,9 @@ public:
 	std::vector<cl::CommandQueue> sideQueues;
 	// Persistent per-volume FP input images
 	std::vector<cl::Image3D> d_imageCache;
+	// Images of the z-slab forward projection (nSlabFP), one for each distinct slab size (number of slices with the neighboring slices)
+	std::vector<cl::Image3D> d_slabImages;
+	std::vector<size_t> slabImageNz;
 	std::vector<cl::Image3D> d_intImageCacheXY;
 	std::vector<cl::Image3D> d_intImageCacheYZ;
 #endif
@@ -5348,11 +5371,12 @@ public:
 		for (size_t kk = 0; kk < FPTexCache.size(); kk++) {
 			if (imageCacheDims[kk * 3 + 2] != 0) {
 				getErrorString(cuTexObjectDestroy(FPTexCache[kk]));
-				if (kk < FPTexCachePrior.size())
-					getErrorString(cuTexObjectDestroy(FPTexCachePrior[kk]));
+				destroyFPPriorView(kk);
 				getErrorString(cuArrayDestroy(FPArrayCache[kk]));
 			}
 		}
+		for (size_t kk = 0; kk < FPPriorState.size(); kk++)
+			destroyFPPriorArray(kk);
 		for (size_t kk = 0; kk < intTexCacheXY.size(); kk++) {
 			if (intImageCacheDimsXY[kk * 3 + 2] != 0) {
 				getErrorString(cuTexObjectDestroy(intTexCacheXY[kk]));

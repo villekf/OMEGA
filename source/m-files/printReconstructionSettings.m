@@ -672,10 +672,77 @@ if options.verbose > 0
         end
         disp(['Using an image (matrix) size of ' num2str(Nx) 'x' num2str(Ny) 'x' num2str(Nz) ' with ' num2str(options.Niter) ...
             ' iterations and ' num2str(options.subsets) ' subsets.'])
+        slabMessage = slabSettingsMessage(options);
+        if ~isempty(slabMessage)
+            disp(slabMessage)
+        end
     elseif options.CT
         disp(['Using an image (matrix) size of ' num2str(Nx) 'x' num2str(Ny) 'x' num2str(Nz) ' with ' num2str(options.Niter) ...
             ' iterations and ' num2str(options.subsets) ' subsets.'])
+        slabMessage = slabSettingsMessage(options);
+        if ~isempty(slabMessage)
+            disp(slabMessage)
+        end
     end
+end
+
+function msg = slabSettingsMessage(options)
+% The settings message about the number of image subvolumes (largeDim) or
+% forward projection z-slabs (nChunks above one), empty if nothing is
+% printed. Mirrors the decision in reconstructionAF.h (the C++ library): the
+% slabs are used if and only if nChunks is at most half of the number of
+% slices (of the main volume), CT, no PSF, the CUDA, HIP or OpenCL library
+% (not the CPU one) and the forward projector is type 4, type 1 with images,
+% or type 5 without meanFP and not with OpenCL.
+msg = '';
+nChunks = double(options.nChunks(1));
+% With multi-resolution volumes the main volume (volume 0) is the original
+% size. Before setUpCorrections Nz is still the total (scalar) size
+if options.useMultiResolutionVolumes && numel(options.Nz) == 1
+    Nz0 = double(options.NzOrig);
+else
+    Nz0 = double(options.Nz(1));
+end
+if options.largeDim
+    if nChunks > 1
+        nSub = nChunks;
+    else
+        nSub = min(32, Nz0);
+    end
+    msg = ['Using ' num2str(nSub) ' image subvolumes (largeDim).'];
+    return
+end
+if nChunks <= 1
+    return
+end
+pt = options.projector_type;
+if ismember(pt, [1 11 14 15 12 13 17])
+    FPType = 1;
+elseif ismember(pt, [41 4 42 43 45 44 47])
+    FPType = 4;
+elseif ismember(pt, [51 5 54 55 57])
+    FPType = 5;
+else
+    FPType = 0;
+end
+% The CUDA library is also used with HIP (use_CUDA), the OpenCL one
+% otherwise. The CPU libraries (use_CPU, implementation 4) have no slabs
+backendOK = options.implementation == 2 && ~options.use_CPU;
+if options.use_CUDA
+    slabTypeOK = FPType == 4 || (FPType == 1 && options.useImages) || (FPType == 5 && ~options.meanFP);
+else
+    slabTypeOK = FPType == 4 || (FPType == 1 && options.useImages);
+end
+if backendOK && nChunks <= floor(Nz0 / 2) && options.CT && ~options.use_psf && slabTypeOK
+    if options.useMultiResolutionVolumes
+        mainOnly = ' (main volume only)';
+    else
+        mainOnly = '';
+    end
+    msg = ['Forward projection in ' num2str(nChunks) ' z-slabs' mainOnly '.'];
+else
+    msg = ['nChunks = ' num2str(nChunks) ' is ignored (z-slabs need CUDA, HIP or OpenCL, CT, projector type 1 (with images), 4 or 5 ' ...
+        '(type 5 without meanFP and not with OpenCL), no PSF, and nChunks of at most half of the number of slices).'];
 end
 
 function [nTotal, tooSmall] = exactEFOVTotal(options, nField, fovField, extField, scale)

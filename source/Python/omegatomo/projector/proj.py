@@ -762,8 +762,8 @@ class projectorClass:
     timestep = 0
     largeDim = False
     # Number of z-subvolumes. With largeDim the image is streamed in this many subvolumes (default 32 when left at 1). Without largeDim a value
-    # above 1 divides the forward projection of projector types 4 and 5 into this many z-slabs (CT, CUDA and HIP), which can be faster for large
-    # volumes with a small change in the results. 1 = off
+    # above 1 divides the forward projection of projector types 1 (with images), 4 and 5 into this many z-slabs (CT without PSF, CUDA, HIP and
+    # OpenCL, type 5 not with OpenCL), which can be faster for large volumes with a small change in the results. 1 = off
     nChunks = 1
     loadTOF = True
     # True if the randoms/scatter term (SinDelayed) is TOF-resolved, i.e. it has the size and order of the TOF measurements.
@@ -1233,6 +1233,39 @@ class projectorClass:
             self.useImages = not (self.projector_type == 6 or sys.platform == 'darwin')
         else:
             self.useImages = bool(self.useImages)
+
+    def _slabSettingsMessage(self):
+        """The settings message about the number of image subvolumes (largeDim) or forward projection z-slabs (nChunks above one),
+        or None if nothing is printed. Mirrors the decision in reconstructionAF.h (the C++ library): the slabs are used if and only if
+        nChunks is at most half of the number of slices (of the main volume), CT, no PSF, the CUDA, HIP or OpenCL library (not the CPU
+        or Metal one) and the forward projector is type 4, type 1 with images, or type 5 without meanFP and not with OpenCL."""
+        from .init import FPTYPE_TABLE
+        nChunks = int(np.asarray(self.nChunks).reshape(-1)[0])
+        nzArray = np.asarray(self.Nz).reshape(-1)
+        # With multi-resolution volumes the main volume (volume 0) is the original size. Before setUpCorrections Nz is still the
+        # total (scalar) size
+        if self.useMultiResolutionVolumes and nzArray.size == 1:
+            Nz0 = int(self.NzOrig)
+        else:
+            Nz0 = int(nzArray[0])
+        if self.largeDim:
+            nSub = nChunks if nChunks > 1 else min(32, Nz0)
+            return f'Using {nSub} image subvolumes (largeDim).'
+        if nChunks <= 1:
+            return None
+        FPType = FPTYPE_TABLE.get(int(self.projector_type), 0)
+        # The CUDA library is also used with HIP (ROCm), the OpenCL one otherwise. The CPU (implementation 2 with useCPU, or implementation 4)
+        # and Metal libraries have no slabs
+        backendOK = self.implementation == 2 and not self.useCPU and not self.useMetal
+        if self.useCUDA:
+            slabTypeOK = FPType == 4 or (FPType == 1 and bool(self.useImages)) or (FPType == 5 and not self.meanFP)
+        else:
+            slabTypeOK = FPType == 4 or (FPType == 1 and bool(self.useImages))
+        if backendOK and nChunks <= Nz0 // 2 and self.CT and not self.use_psf and slabTypeOK:
+            mainOnly = ' (main volume only)' if self.useMultiResolutionVolumes else ''
+            return f'Forward projection in {nChunks} z-slabs{mainOnly}.'
+        return (f'nChunks = {nChunks} is ignored (z-slabs need CUDA, HIP or OpenCL, CT, projector type 1 (with images), 4 or 5 '
+                '(type 5 without meanFP and not with OpenCL), no PSF, and nChunks of at most half of the number of slices).')
 
     def addProjector(self):
         self.projectorAdded = True
@@ -3293,10 +3326,16 @@ class projectorClass:
                         print(f'Dividing data into {self.subsets} segments.')
                 
                 print(f'Using an image (matrix) size of {Nx}x{Ny}x{Nz}')
+                slabMessage = self._slabSettingsMessage()
+                if slabMessage:
+                    print(slabMessage)
                 if len(enabled_algorithms) > 0:
                     print(f'Using {self.Niter} iterations and {self.subsets} subsets.')
             elif self.CT:
                 print(f'Using an image (matrix) size of {Nx}x{Ny}x{Nz}')
+                slabMessage = self._slabSettingsMessage()
+                if slabMessage:
+                    print(slabMessage)
                 if len(enabled_algorithms) > 0:
                     print(f'Using {self.Niter} iterations and {self.subsets} subsets.')
 

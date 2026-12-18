@@ -140,7 +140,7 @@ def _configureCopy(work, Nc, subsets, backend):
         if hasattr(work, name):
             setattr(work, name, False)
     work.OSL_COSEM = 0
-    # nChunks > 1 without largeDim divides the forward projection of projector types 4 and 5 into z-slabs: not wanted on the copy
+    # nChunks > 1 without largeDim divides the forward projection of projector types 1, 4 and 5 into z-slabs: not wanted on the copy
     work.nChunks = 1
     for name in ('precondTypeImage', 'precondTypeMeas'):
         if hasattr(work, name):
@@ -1264,7 +1264,7 @@ def _configureEmissionCopy(work, backend):
         if hasattr(work, name):
             setattr(work, name, False)
     work.OSL_COSEM = 0
-    # nChunks > 1 without largeDim divides the forward projection of projector types 4 and 5 into z-slabs: not wanted on the copy
+    # nChunks > 1 without largeDim divides the forward projection of projector types 1, 4 and 5 into z-slabs: not wanted on the copy
     work.nChunks = 1
     for name in ('precondTypeImage', 'precondTypeMeas'):
         if hasattr(work, name):

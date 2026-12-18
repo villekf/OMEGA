@@ -249,7 +249,8 @@ struct inputStruct {
     // Use high-dimensional reconstruction
     bool largeDim = false;
     // Number of z-subvolumes. With largeDim the image is streamed in this many subvolumes (default 32 when left at 1). Without largeDim a value
-    // above one divides the forward projection of the projector types 4 and 5 into this many z-slabs (CT, CUDA and HIP). 1 = off
+    // above one divides the forward projection of the projector types 1 (with images), 4 and 5 into this many z-slabs (CT, no PSF, CUDA, HIP and
+    // OpenCL, type 5 not with OpenCL). 1 = off
     uint32_t nChunks = 1;
     // CT data is already linearized (log-transformed) by the user
     bool usingLinearizedData = false;

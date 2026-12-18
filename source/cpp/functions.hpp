@@ -671,12 +671,32 @@ inline int transferRHS(af::array& rhs_os, ProjectorClass& proj) {
 	return 0;
 }
 
-// Copies the given image into the forward projection image cache of volume ii. With useImages (and FPType != 5),
-// texture-based priors read this cache (d_imageCache / FPTexCachePrior / FPTexCache) instead of a separate copy. Forward projection
-// setup fills it with that timestep's image (PSF-blurred when use_psf is on), so without this copy priors could see the
-// last timestep, the blurred image, or a pre-update estimate (e.g. BSREM/ROSEMMAP, SART/POCS, PDDY). The next forward
-// projection overwrites the cache. No-op when priors make their own copy (FPType == 5, no images, buffers) and on CPU.
-// When no matching cache exists, returns -1 if strict, otherwise 0.
+// Number of slices of the whole volume 0 with the z-slab forward projection (nSlabFP). The slab loop sets Nz[0] temporarily to the size of the slab,
+// the sum of the slab sizes of the layout of largeDimCreate is the whole number of slices at all times
+inline size_t slabFullNz(const scalarStruct& inputScalars) {
+	size_t nzSum = 0;
+	for (size_t cc = 0; cc < inputScalars.lDimStruct.Nz.size(); cc++)
+		nzSum += static_cast<size_t>(inputScalars.lDimStruct.Nz[cc]);
+	return nzSum;
+}
+
+#if defined(CUDA) || defined(HIP)
+// With the z-slabs and a prior (slabPrior) the prior texture is on its own full-size array, created (once) at the first use
+inline int ensureFPPriorArray(const scalarStruct& inputScalars, ProjectorClass& proj, const int ii);
+#endif
+#if defined(CUDA) || defined(HIP) || defined(OPENCL)
+inline int ensureFPImageCache(const scalarStruct& inputScalars, ProjectorClass& proj, const int ii);
+#endif
+
+// Copies the given image into the forward projection image cache of volume ii. With useImages (and FPType != 5) the
+// NLM/RDP/GGMRF/hyperbolic/TV priors read this cache (d_imageCache / FPTexCachePrior) instead of a copy of their input
+// array. updateInputs fills the cache on each forward projection with the image of that timestep (the PSF-blurred one
+// with use_psf), so without this copy the priors would see the last forward projected image: the last timestep of
+// dynamic data, the blurred image with PSF, or the pre-update image (e.g. BSREM/ROSEMMAP, SART/POCS, PDDY).
+// The next forward projection overwrites the cache again. No-op when the priors make their own copy (FPType == 5, no
+// images, buffers) and on CPU. When no cache of matching size exists, returns -1 if strict, otherwise 0.
+// With the z-slab forward projection (slabPrior) the cache holds only one slab, so the image is copied into the full-size prior image of its own
+// (CUDA/HIP: the separate prior array, OpenCL: d_imageCache[0]), which is created here if it does not exist yet
 inline int refreshPriorImageCache(const af::array& im, const scalarStruct& inputScalars, ProjectorClass& proj,
 	const int ii = 0, const bool strict = false, bool* sourceUnlocked = nullptr) {
 	if (sourceUnlocked)
@@ -684,6 +704,30 @@ inline int refreshPriorImageCache(const af::array& im, const scalarStruct& input
 #if defined(CUDA) || defined(HIP) || defined(OPENCL) || defined(METAL)
 	if (!inputScalars.useImages || inputScalars.FPType == 5 || inputScalars.useBuffers)
 		return 0;
+	const bool slabSplit = inputScalars.slabPrior && ii == 0;
+	size_t nx, ny, nz;
+#if defined(CUDA) || defined(HIP)
+	if (slabSplit) {
+		nx = static_cast<size_t>(inputScalars.Nx[ii]);
+		ny = static_cast<size_t>(inputScalars.Ny[ii]);
+		nz = slabFullNz(inputScalars);
+		if (nx * ny * nz != static_cast<size_t>(im.elements())) {
+			if (strict) {
+				mexPrint("The prior image does not match the volume\n");
+				return -1;
+			}
+			return 0;
+		}
+	}
+	else {
+#elif defined(OPENCL)
+	// The slabs use images of their own, so d_imageCache[0] is the full-size prior image
+	if (slabSplit && ensureFPImageCache(inputScalars, proj, ii) != 0)
+		return -1;
+	{
+#else
+	{
+#endif
 	if (proj.imageCacheDims.size() < static_cast<size_t>(ii + 1) * 3 || proj.imageCacheDims[ii * 3 + 2] == 0 ||
 		proj.imageCacheDims[ii * 3] * proj.imageCacheDims[ii * 3 + 1] * proj.imageCacheDims[ii * 3 + 2] != static_cast<size_t>(im.elements())) {
 		if (strict) {
@@ -692,10 +736,15 @@ inline int refreshPriorImageCache(const af::array& im, const scalarStruct& input
 		}
 		return 0;
 	}
-	const size_t nx = proj.imageCacheDims[ii * 3], ny = proj.imageCacheDims[ii * 3 + 1], nz = proj.imageCacheDims[ii * 3 + 2];
+	nx = proj.imageCacheDims[ii * 3]; ny = proj.imageCacheDims[ii * 3 + 1]; nz = proj.imageCacheDims[ii * 3 + 2];
+	}
 	im.eval();
 #if defined(CUDA) || defined(HIP)
-	if (proj.FPArrayCache.size() <= static_cast<size_t>(ii)) {
+	if (slabSplit) {
+		if (ensureFPPriorArray(inputScalars, proj, ii) != 0)
+			return -1;
+	}
+	else if (proj.FPArrayCache.size() <= static_cast<size_t>(ii)) {
 		if (strict) {
 			mexPrint("The forward projection image cache does not exist\n");
 			return -1;
@@ -710,7 +759,7 @@ inline int refreshPriorImageCache(const af::array& im, const scalarStruct& input
 	cpy3d.srcPitch = nx * sizeof(float);
 	cpy3d.srcHeight = ny;
 	cpy3d.dstMemoryType = CUmemorytype::CU_MEMORYTYPE_ARRAY;
-	cpy3d.dstArray = proj.FPArrayCache[ii];
+	cpy3d.dstArray = slabSplit ? proj.FPArrayCachePrior[ii] : proj.FPArrayCache[ii];
 	cpy3d.WidthInBytes = nx * sizeof(float);
 	cpy3d.Height = ny;
 	cpy3d.Depth = nz;
@@ -781,7 +830,7 @@ inline void releaseFPImageCache(ProjectorClass& proj, const int ii) {
 	if (proj.imageCacheDims.size() < static_cast<size_t>(ii + 1) * 3 || proj.imageCacheDims[ii * 3 + 2] == 0)
 		return;
 	getErrorString(cuTexObjectDestroy(proj.FPTexCache[ii]));
-	getErrorString(cuTexObjectDestroy(proj.FPTexCachePrior[ii]));
+	proj.destroyFPPriorView(ii);
 	getErrorString(cuArrayDestroy(proj.FPArrayCache[ii]));
 	setImageCacheDims(proj, ii, 0, 0, 0);
 }
@@ -794,6 +843,10 @@ inline int ensureFPImageCache(const scalarStruct& inputScalars, ProjectorClass& 
 		proj.FPArrayCache.resize(ii + 1);
 		proj.FPTexCachePrior.resize(ii + 1);
 		proj.imageCacheDims.resize((ii + 1) * 3, 0);
+	}
+	if (proj.FPPriorState.size() <= static_cast<size_t>(ii)) {
+		proj.FPPriorState.resize(ii + 1, 0);
+		proj.FPArrayCachePrior.resize(ii + 1, nullptr);
 	}
 	if (proj.imageCacheDims[ii * 3] != static_cast<size_t>(inputScalars.Nx[ii]) || proj.imageCacheDims[ii * 3 + 1] != static_cast<size_t>(inputScalars.Ny[ii]) || proj.imageCacheDims[ii * 3 + 2] != static_cast<size_t>(inputScalars.Nz[ii])) {
 		if (proj.imageCacheDims[ii * 3 + 2] != 0) {
@@ -836,6 +889,15 @@ inline int ensureFPImageCache(const scalarStruct& inputScalars, ProjectorClass& 
 			getErrorString(cuArrayDestroy(proj.FPArrayCache[ii]));
 			return -1;
 		}
+		if (inputScalars.slabPrior && ii == 0) {
+			// z-slabs with a prior: this array holds only one slab, the prior texture is on its own full-size array (ensureFPPriorArray), which is
+			// kept when this array is re-created for another slab size
+			if (proj.FPPriorState[ii] != 2) {
+				proj.FPTexCachePrior[ii] = CUtexObject();
+				proj.FPPriorState[ii] = 1;
+			}
+		}
+		else {
 		// If FPType == 4, the texture fetching uses normalized coordinates while the priors require integers ones
 		// Create another description of the same texture using integer coordinates with nearest neighbor interpolation
 		CUDA_TEXTURE_DESC texDescPrior = texDesc;
@@ -849,9 +911,63 @@ inline int ensureFPImageCache(const scalarStruct& inputScalars, ProjectorClass& 
 			getErrorString(cuArrayDestroy(proj.FPArrayCache[ii]));
 			return -1;
 		}
+		proj.FPPriorState[ii] = 0;
+		}
 		setImageCacheDims(proj, ii, static_cast<size_t>(inputScalars.Nx[ii]), static_cast<size_t>(inputScalars.Ny[ii]), static_cast<size_t>(inputScalars.Nz[ii]));
 	}
 	proj.vec_opencl.d_image_os = proj.FPTexCache[ii];
+	return 0;
+}
+
+// The prior texture (point filter, integer coordinates) of the volume 0 on its own full-size float32 array, used with the z-slab forward projection
+// and a prior (slabPrior), where the forward projection array holds only one slab. Created at the first use and kept (the forward projection
+// array is re-created for the other slab sizes), destroyed with the projector object
+inline int ensureFPPriorArray(const scalarStruct& inputScalars, ProjectorClass& proj, const int ii) {
+	if (ii != 0) {
+		mexPrint("Only the volume 0 has a separate prior array\n");
+		return -1;
+	}
+	if (proj.FPPriorState.size() <= static_cast<size_t>(ii)) {
+		proj.FPPriorState.resize(ii + 1, 0);
+		proj.FPArrayCachePrior.resize(ii + 1, nullptr);
+	}
+	if (proj.FPTexCachePrior.size() <= static_cast<size_t>(ii))
+		proj.FPTexCachePrior.resize(ii + 1);
+	if (proj.FPPriorState[ii] == 2)
+		return 0;
+	CUresult status = CUDA_SUCCESS;
+	CUDA_ARRAY3D_DESCRIPTOR_st arr3DDesc;
+	CUDA_RESOURCE_DESC resDesc;
+	CUDA_RESOURCE_VIEW_DESC viewDesc;
+	CUDA_TEXTURE_DESC texDescPrior;
+	std::memset(&arr3DDesc, 0, sizeof(arr3DDesc));
+	std::memset(&resDesc, 0, sizeof(resDesc));
+	std::memset(&viewDesc, 0, sizeof(viewDesc));
+	std::memset(&texDescPrior, 0, sizeof(texDescPrior));
+	arr3DDesc.Format = CUarray_format::CU_AD_FORMAT_FLOAT;
+	arr3DDesc.NumChannels = 1;
+	arr3DDesc.Width = inputScalars.Nx[ii];
+	arr3DDesc.Height = inputScalars.Ny[ii];
+	arr3DDesc.Depth = slabFullNz(inputScalars);
+	status = cuArray3DCreate(&proj.FPArrayCachePrior[ii], &arr3DDesc);
+	CHECK(status, "Failed to create the prior image array\n", -1);
+	resDesc.resType = CUresourcetype::CU_RESOURCE_TYPE_ARRAY;
+	resDesc.res.array.hArray = proj.FPArrayCachePrior[ii];
+	for (int dd = 0; dd < 3; dd++)
+		texDescPrior.addressMode[dd] = CUaddress_mode::CU_TR_ADDRESS_MODE_CLAMP;
+	texDescPrior.filterMode = CUfilter_mode::CU_TR_FILTER_MODE_POINT;
+	viewDesc.width = arr3DDesc.Width;
+	viewDesc.height = arr3DDesc.Height;
+	viewDesc.depth = arr3DDesc.Depth;
+	viewDesc.format = CUresourceViewFormat::CU_RES_VIEW_FORMAT_FLOAT_1X32;
+	status = cuTexObjectCreate(&proj.FPTexCachePrior[ii], &resDesc, &texDescPrior, &viewDesc);
+	if (status != CUDA_SUCCESS) {
+		getErrorString(status);
+		mexPrint("Prior image texture creation failed\n");
+		getErrorString(cuArrayDestroy(proj.FPArrayCachePrior[ii]));
+		return -1;
+	}
+	proj.FPPriorState[ii] = 2;
 	return 0;
 }
 
@@ -1616,6 +1732,32 @@ inline void applyOffsetSqrtW(af::array& m, const scalarStruct& inputScalars, con
 	m.eval();
 }
 
+#if defined(OPENCL)
+// Sets the image of the z-slab with nz slices (the current Nz[0] of the slab layout, neighboring slices included) as the forward projection image
+// d_image_os. The image of every distinct slab size is created once (first, middle and last slab) and then reused
+inline int ensureSlabImageOCL(const scalarStruct& inputScalars, ProjectorClass& proj, const size_t nz, size_t& idx) {
+	for (size_t kk = 0; kk < proj.slabImageNz.size(); kk++) {
+		if (proj.slabImageNz[kk] == nz) {
+			idx = kk;
+			proj.vec_opencl.d_image_os = proj.d_slabImages[kk];
+			return 0;
+		}
+	}
+	cl_int status = CL_SUCCESS;
+	cl::Image3D img(proj.CLContext, CL_MEM_READ_ONLY, proj.format, static_cast<size_t>(inputScalars.Nx[0]), static_cast<size_t>(inputScalars.Ny[0]), nz, 0, 0, NULL, &status);
+	if (status != CL_SUCCESS) {
+		getErrorString(status);
+		mexPrint("Failed to create the slab image\n");
+		return -1;
+	}
+	proj.d_slabImages.push_back(img);
+	proj.slabImageNz.push_back(nz);
+	idx = proj.slabImageNz.size() - 1;
+	proj.vec_opencl.d_image_os = proj.d_slabImages[idx];
+	return 0;
+}
+#endif
+
 // Helper function to transfer AF arrays into device vectors, call the actual forward projection function and move memory management back to AF
 // If hostIm is not null (CUDA/HIP/OpenCL only, the caller guarantees no PSF), the image is uploaded from host memory directly to the cached image and im_os is not used
 // If inputScalars.offsetSqrt is enabled, the forward projection is weighted with the square root of the offset redundancy weights (the backprojection kernels apply
@@ -1662,17 +1804,49 @@ inline int forwardProjectionAFOpenCL(AF_im_vectors& vec, scalarStruct& inputScal
 		return status;
 	};
 #if defined(CUDA) || defined(HIP)
-	// Forward projection of the main volume in z-slabs (nSlabFP, regular path without priors). Only the whole image of volume 0 is divided: the
-	// slabs of a larger image than the volume (e.g. the neighboring slices of largeDim) or the direct host upload are not used here
+	// Forward projection of the main volume in z-slabs (nSlabFP, regular path). Only the whole image of volume 0 is divided (the other volumes of
+	// the multi-resolution case are forward projected as a whole): the slabs of a larger image than the volume (e.g. the neighboring slices of
+	// largeDim) or the direct host upload are not used here
 	if (inputScalars.nSlabFP > 1U && ii == 0 && !directHost &&
 		static_cast<size_t>(vec.im_os[timestep][0].elements()) == static_cast<size_t>(inputScalars.Nx[0]) * static_cast<size_t>(inputScalars.Ny[0]) * static_cast<size_t>(inputScalars.Nz[0])) {
 		const uint32_t nSlab = inputScalars.nSlabFP;
 		const size_t sliceN = static_cast<size_t>(inputScalars.Nx[0]) * static_cast<size_t>(inputScalars.Ny[0]);
-		if (inputScalars.FPType == 4) {
-			// Projector type 4: every slab is the subvolume of the largeDim layout (largeDimCreate in reconstructionAF) with one neighboring slice on
-			// each side (largeDimFirstFP), so that the interpolation at the slab boundaries is the same as without slabs. The kernel clips the ray to
-			// the slab itself (-DLARGEDIM), so every slab adds only its own part of the line integrals to the output
+		if (inputScalars.FPType == 4 || inputScalars.FPType == 1) {
+			// Projector types 4 and 1: every slab is the subvolume of the largeDim layout (largeDimCreate in reconstructionAF). With type 4 it has one
+			// neighboring slice on each side (largeDimFirstFP), so that the interpolation at the slab boundaries is the same as without slabs, and the
+			// kernel clips the ray to the slab itself (-DLARGEDIM). Type 1 has no interpolation, its slab is the subvolume without the neighboring
+			// slices and the ray is traced through the box of the subvolume. In both every slab adds only its own part of the line integrals to the output
 			CUdeviceptr* imS = transferAF(vec.im_os[timestep][0]);
+			// A fused fastPDHG prior reads the image that is forward projected through the prior texture in the next backprojection. The cache holds
+			// only one slab, so the whole image is copied to the full-size prior array once here (as without the slabs updateInputs writes the whole
+			// image into the cache). The non-fused priors get the image from refreshPriorImageCache
+			if (inputScalars.slabPrior && inputScalars.fastPDHG && proj.fastNLMUsed) {
+				status = ensureFPPriorArray(inputScalars, proj, 0);
+				if (status == 0) {
+					CUDA_MEMCPY3D cpyP;
+					std::memset(&cpyP, 0, sizeof(cpyP));
+					cpyP.srcMemoryType = CUmemorytype::CU_MEMORYTYPE_DEVICE;
+					cpyP.srcDevice = reinterpret_cast<CUdeviceptr>(imS);
+					cpyP.srcPitch = inputScalars.Nx[0] * sizeof(float);
+					cpyP.srcHeight = inputScalars.Ny[0];
+					cpyP.dstMemoryType = CUmemorytype::CU_MEMORYTYPE_ARRAY;
+					cpyP.dstArray = proj.FPArrayCachePrior[0];
+					cpyP.WidthInBytes = inputScalars.Nx[0] * sizeof(float);
+					cpyP.Height = inputScalars.Ny[0];
+					cpyP.Depth = slabFullNz(inputScalars);
+					const CUresult stP = cuMemcpy3DAsync(&cpyP, proj.CLCommandQueue[0]);
+					if (stP != CUDA_SUCCESS) {
+						getErrorString(stP);
+						mexPrint("Failed to copy the image into the prior array\n");
+						status = -1;
+					}
+				}
+				if (status != 0) {
+					vec.im_os[timestep][0].unlock();
+					outputFP.unlock();
+					return -1;
+				}
+			}
 			for (uint32_t cc = 0; cc < nSlab; cc++) {
 				largeDimFirstFP(inputScalars, proj, static_cast<int>(cc));
 				const size_t startEl = largeDimChunkStartFP(inputScalars, static_cast<int>(cc));
@@ -1732,6 +1906,52 @@ inline int forwardProjectionAFOpenCL(AF_im_vectors& vec, scalarStruct& inputScal
 			VEC_Z(inputScalars.d_Scale[0]) = scaleZFull;
 			return finishFP();
 		}
+	}
+#endif
+#if defined(OPENCL)
+	// Forward projection of the main volume in z-slabs (nSlabFP, projector types 4 and 1), see above. Every slab is a slab-sized image of its own,
+	// filled on the device from the image buffer. The geometry of the slab is set by largeDimFirstFP and the kernel of type 4 clips the ray to the slab
+	// (-DLARGEDIM), so every slab adds only its own part of the line integrals to the output
+	if (inputScalars.nSlabFP > 1U && ii == 0 && !directHost && (inputScalars.FPType == 4 || inputScalars.FPType == 1) && !inputScalars.useBuffers && !inputScalars.use_psf &&
+		static_cast<size_t>(vec.im_os[timestep][0].elements()) == static_cast<size_t>(inputScalars.Nx[0]) * static_cast<size_t>(inputScalars.Ny[0]) * static_cast<size_t>(inputScalars.Nz[0])) {
+		const uint32_t nSlab = inputScalars.nSlabFP;
+		cl_mem* imMem = vec.im_os[timestep][0].device<cl_mem>();
+		const cl::Buffer d_imFull = cl::Buffer(*imMem, true);
+		// A fused fastPDHG prior reads the image that is forward projected through d_imageCache[0] in the next backprojection. The slabs do not use
+		// it, so it is the full-size image of the priors: the whole image is copied there once here (as without the slabs updateInputs writes the
+		// whole image into the cache). The non-fused priors get the image from refreshPriorImageCache
+		if (inputScalars.slabPrior && inputScalars.fastPDHG && proj.fastNLMUsed) {
+			status = ensureFPImageCache(inputScalars, proj, 0);
+			if (status == 0) {
+				cl::detail::size_t_array regionP = { inputScalars.Nx[0], inputScalars.Ny[0], inputScalars.Nz[0] };
+				status = proj.CLCommandQueue[0].enqueueCopyBufferToImage(d_imFull, proj.d_imageCache[0], 0, proj.origin, regionP);
+				if (status != 0) {
+					getErrorString(status);
+					mexPrint("Failed to copy the image into the prior image\n");
+				}
+			}
+		}
+		for (uint32_t cc = 0; cc < nSlab && status == 0; cc++) {
+			largeDimFirstFP(inputScalars, proj, static_cast<int>(cc));
+			const size_t startEl = largeDimChunkStartFP(inputScalars, static_cast<int>(cc));
+			size_t slabIdx = 0;
+			status = ensureSlabImageOCL(inputScalars, proj, static_cast<size_t>(inputScalars.Nz[0]), slabIdx);
+			if (status == 0) {
+				cl::detail::size_t_array regionS = { inputScalars.Nx[0], inputScalars.Ny[0], inputScalars.Nz[0] };
+				status = proj.CLCommandQueue[0].enqueueCopyBufferToImage(d_imFull, proj.d_slabImages[slabIdx], startEl * sizeof(float), proj.origin, regionS);
+				if (status != 0) {
+					getErrorString(status);
+					mexPrint("Failed to copy the image slab\n");
+				}
+			}
+			if (status == 0)
+				status = proj.forwardProjection(inputScalars, w_vec, osa_iter, timestep, length, m_size, 0);
+		}
+		largeDimLast(inputScalars, proj);
+		vec.im_os[timestep][0].unlock();
+		delete imMem;
+		outputFP.unlock();
+		return status;
 	}
 #endif
 #if defined(CUDA) || defined(HIP) || defined(OPENCL)

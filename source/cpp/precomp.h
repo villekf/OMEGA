@@ -395,8 +395,14 @@ typedef struct structForScalars {
 	// the number of slices) in reconstructionAF(). Without largeDim a value above one is the requested number of z-slabs of the forward projection,
 	// see nSlabFP. 1 = off
 	uint32_t nChunks = 1U;
-	// Number of z-slabs of the regular-path (non-largeDim) forward projection of the projector types 4 and 5, 0 if not used. Set once in reconstructionAF()
+	// Number of z-slabs of the regular-path (non-largeDim) forward projection of the projector types 1, 4 and 5, 0 if not used. Set once in reconstructionAF()
 	uint32_t nSlabFP = 0U;
+	// True if the z-slab forward projection is used together with a prior (NLM, RDP, hyperbolic, GGMRF, TV) that reads the forward projection image
+	// cache (projector types 1 and 4, the type 5 priors have a copy of their own). The cache then holds only one slab, so the priors (and the fused
+	// fastPDHG prior of the backprojection) read a full-size float32 image of their own: with CUDA/HIP a separate array (FPArrayCachePrior), created
+	// at the first use, with OpenCL d_imageCache[0], which the slabs do not use. Set once in reconstructionAF(). Without the slabs the priors read the
+	// forward projection image cache itself, as before
+	bool slabPrior = false;
 	// Set this to false to explicitly disable fastPDHG
 	// On MATLAB/Octave, you can do this just with options.fastPDHG = false;
 	bool fastPDHG = true;

@@ -577,7 +577,7 @@ if impl == 3
     w.OSEM = true;
 end
 w.attenuation_correction = attenuationOn;
-% nChunks > 1 without largeDim divides the forward projection of projector types 4 and 5 into z-slabs: not wanted on the copy
+% nChunks > 1 without largeDim divides the forward projection of projector types 1, 4 and 5 into z-slabs: not wanted on the copy
 w.nChunks = 1;
 if isfield(w, 'precondTypeMeas')
     w.precondTypeMeas = false(size(w.precondTypeMeas));
