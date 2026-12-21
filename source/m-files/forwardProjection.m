@@ -482,6 +482,14 @@ elseif options.implementation == 2 || options.implementation == 3 || options.imp
     if numel(nMeas) == 1
         nMeas = [0;nMeas];
     end
+    % The MEX takes the number of time steps, partitions can also be a vector of the frame lengths
+    if numel(options.partitions) > 1
+        nTimeSteps = numel(options.partitions);
+    elseif isempty(options.partitions)
+        nTimeSteps = 1;
+    else
+        nTimeSteps = options.partitions;
+    end
     if useGPUArray
         options = gatherHostFields(options, {'x0'});
         mexProjector = @CUDA_matrixfree_multi_gpu;
@@ -494,7 +502,7 @@ elseif options.implementation == 2 || options.implementation == 3 || options.imp
         options.normalization, nMeas, options.attenuation_correction, options.normalization_correction, 1, options.subsets, options.epps, options.xy_index, ...
         options.z_index, crystal_size_z, ... % 34
         options.x_center, options.y_center, options.z_center, single(0), 0, options.projector_type, n_rays, n_rays3D, ... % 42
-        options, single(0), options.partitions, options.use_64bit_atomics, options.bmin, options.bmax, options.Vmax, options.V, options.gaussK, 1, 1); % 51
+        options, single(0), nTimeSteps, options.use_64bit_atomics, options.bmin, options.bmax, options.Vmax, options.V, options.gaussK, 1, 1); % 51
     end
 end
 
@@ -638,7 +646,7 @@ planes=(0:gridNx-1).'; depth=(planes+.5-distance)*dx;
 rgZ=max(Az.*depth+Bz,0); rgXY=max(Axy.*depth+Bxy,0);
 sigmaZ=sqrt(rgZ.^2+intrinsic^2)./dz.*sigmaCoeff;
 fwhmXY=sqrt(rgXY.^2+intrinsic^2)./dy;
-if ~isfield(options,'type6RotationComp') || options.type6RotationComp
+if ~isfield(options,'type6RotationCompensation') || options.type6RotationCompensation
     comp=type6RotationVariance(options,volume,view,gridXY);
 else
     comp=sigmaCoeff^2;
