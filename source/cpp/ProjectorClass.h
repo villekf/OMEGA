@@ -1693,10 +1693,18 @@ class ProjectorClass {
 			// projection-domain kernel even though the main projector is listmode.
 			if (inputScalars.SPECT) {
 #if defined(OPENCL)
+				// Remove the whole token -DLISTMODE only (a token is delimited by spaces or the ends of the string), not a longer one such as -DLISTMODE2
 				const std::string listmodeFlag = "-DLISTMODE";
-				const size_t listmodeFlagPos = os_options.find(listmodeFlag);
-				if (listmodeFlagPos != std::string::npos)
-					os_options.erase(listmodeFlagPos, listmodeFlag.size());
+				size_t listmodeFlagPos = 0;
+				while ((listmodeFlagPos = os_options.find(listmodeFlag, listmodeFlagPos)) != std::string::npos) {
+					const size_t listmodeFlagEnd = listmodeFlagPos + listmodeFlag.size();
+					const bool startOk = listmodeFlagPos == 0 || os_options[listmodeFlagPos - 1] == ' ';
+					const bool endOk = listmodeFlagEnd == os_options.size() || os_options[listmodeFlagEnd] == ' ';
+					if (startOk && endOk)
+						os_options.erase(listmodeFlagPos, listmodeFlag.size());
+					else
+						listmodeFlagPos = listmodeFlagEnd;
+				}
 #else
 				std::vector<std::string> projectionOptions;
 				projectionOptions.reserve(os_options.size());
@@ -2005,6 +2013,49 @@ class ProjectorClass {
 			}
 			ADD_OPT_INT(optionsAux, "-DCDRF_TZPT", cdrfTZPT);
 			ADD_OPT_INT(optionsAux, "-DCDRF_YPT", cdrfYPT);
+#ifdef OPENCL
+			// The shared memory of the fused type-6 kernels grows with the largest radius that they handle (CDRF_RMAX), so choose
+			// it from the local memory of the device. The sizes (bytes) are those of the LOCAL arrays of the kernels in auxKernels.cl,
+			// with tx = CDRF_TX, nl = CDRF_NL, tz = CDRF_TZPT * nl and nt = the work-group size:
+			// cdrfAxial and cdrfAxialB: ((tz + 2 R) * tx + (R + 1) * tx + tx) * 4; cdrfAxialGW: ((tz + 2 R) * tx + tx) * 4;
+			// cdrfTransFP and cdrfTransFPB: (cdrfYPT * nt + (R + 1) * tx) * 4; cdrfTransBP and cdrfTransBPB:
+			// ((R + 1) * tx + nl * cdrfYPT + 2 R + tx) * 4 (the Direct kernels need less and do not depend on R)
+			if (inputScalars.projector_type == 6) {
+				cdrfRMax = 48;
+				cl_int localMemStatus = CL_SUCCESS;
+				const UINT64_t localMemBytes = static_cast<UINT64_t>(CLDeviceID.getInfo<CL_DEVICE_LOCAL_MEM_SIZE>(&localMemStatus));
+				// If the limit could not be queried, keep the default
+				if (localMemStatus == CL_SUCCESS && localMemBytes > 0ULL) {
+					const uint64_t nt = static_cast<uint64_t>(local_sizePrior[0]) * static_cast<uint64_t>(local_sizePrior[1]);
+					const uint64_t tx = static_cast<uint64_t>(cdrfTileX());
+					const uint64_t nl = nt / tx;
+					const uint64_t tz = static_cast<uint64_t>(cdrfTZPT) * nl;
+					const uint64_t yp = static_cast<uint64_t>(cdrfYPT);
+					int chosenRMax = 0;
+					const int candidates[3] = { 48, 24, 12 };
+					for (int cc = 0; cc < 3 && chosenRMax == 0; cc++) {
+						const uint64_t R = static_cast<uint64_t>(candidates[cc]);
+						const uint64_t axial = ((tz + 2ULL * R) * tx + (R + 1ULL) * tx + tx) * 4ULL;
+						const uint64_t axialGW = ((tz + 2ULL * R) * tx + tx) * 4ULL;
+						const uint64_t transFP = (yp * nt + (R + 1ULL) * tx) * 4ULL;
+						const uint64_t transBP = ((R + 1ULL) * tx + nl * yp + 2ULL * R + tx) * 4ULL;
+						const uint64_t largest = (std::max)((std::max)(axial, axialGW), (std::max)(transFP, transBP));
+						if (largest <= static_cast<uint64_t>(localMemBytes))
+							chosenRMax = candidates[cc];
+					}
+					if (chosenRMax == 0) {
+						mexPrintBase("The local memory of the device (%u bytes) is too small for the type-6 (rotation-based SPECT) projector kernels\n",
+							static_cast<uint32_t>(localMemBytes));
+						mexPrint("Type 6 projector setup failed: not enough local memory");
+						return -1;
+					}
+					cdrfRMax = chosenRMax;
+					if (inputScalars.verbose >= 2 && cdrfRMax != 48)
+						mexPrintBase("Type 6: the local memory of the device is %u bytes, the largest radius of the shared-memory kernels is limited to %d\n",
+							static_cast<uint32_t>(localMemBytes), cdrfRMax);
+				}
+			}
+#endif
 			ADD_OPT_INT(optionsAux, "-DCDRF_RMAX", cdrfRMax);
 			// The model of the collimator response of the type-6 kernels (option CDRFModel), see cdrfTap in auxKernels.cl
 			if (inputScalars.projector_type == 6) {
@@ -2673,6 +2724,7 @@ class ProjectorClass {
 			CREATE_KERNEL(kernelCDRFAxial, programAux, "cdrfAxial", "Failed to create the fused axial collimator response kernel\n");
 			CREATE_KERNEL(kernelCDRFAxialGW, programAux, "cdrfAxialGW", "Failed to create the tiled axial collimator response kernel with global weights\n");
 			CREATE_KERNEL(kernelCDRFAxialDirect, programAux, "cdrfAxialDirect", "Failed to create the untiled axial collimator response kernel\n");
+			CREATE_KERNEL(kernelCDRFAttenuate, programAux, "cdrfAttenuate", "Failed to create the attenuation pre-pass kernel\n");
 			CREATE_KERNEL(kernelCDRFTransFP, programAux, "cdrfTransFP", "Failed to create the fused transaxial collimator response kernel (forward projection)\n");
 			CREATE_KERNEL(kernelCDRFTransFPDirect, programAux, "cdrfTransFPDirect", "Failed to create the untiled transaxial collimator response kernel (forward projection)\n");
 			CREATE_KERNEL(kernelCDRFTransBP, programAux, "cdrfTransBP", "Failed to create the fused transaxial collimator response kernel (backprojection)\n");
@@ -2683,6 +2735,7 @@ class ProjectorClass {
 			CREATE_KERNEL(kernelRotateB, programAux, "rotateB", "Failed to create the batched bilinear rotation kernel\n");
 			CREATE_KERNEL(kernelRotateBackB, programAux, "rotateBackB", "Failed to create the batched rotation kernel of the backprojection\n");
 			CREATE_KERNEL(kernelCDRFAxialB, programAux, "cdrfAxialB", "Failed to create the batched axial collimator response kernel\n");
+			CREATE_KERNEL(kernelCDRFAttenuateB, programAux, "cdrfAttenuateB", "Failed to create the batched attenuation pre-pass kernel\n");
 			CREATE_KERNEL(kernelCDRFTransFPB, programAux, "cdrfTransFPB", "Failed to create the batched transaxial collimator response kernel (forward projection)\n");
 			CREATE_KERNEL(kernelCDRFTransBPB, programAux, "cdrfTransBPB", "Failed to create the batched transaxial collimator response kernel (backprojection)\n");
 			CREATE_KERNEL(kernelResampleToB, programAux, "resampleToDetectorB", "Failed to create the batched detector resampling kernel\n");
@@ -4891,7 +4944,7 @@ public:
 		kernelElementMultiply, kernelElementDivision, kernelTV, kernelProxTGVSymmDeriv, kernelProxTGVDiv, kernelProxTGVq, kernelPoisson,
 		kernelPDHG, kernelProxRDP, kernelProxq, kernelProxTrans, kernelProxNLM, kernelGGMRF, kernelsumma, kernelEstimate, kernelPSF,
 		kernelPSFf, kernelDiv, kernelMult, kernelForward, kernelSensList, kernelApu, kernelHyper, kernelRotate, kernelConvCDRF,
-		kernelCDRFWeights, kernelCDRFAxial, kernelCDRFAxialGW, kernelCDRFAxialDirect, kernelCDRFTransFP, kernelCDRFTransFPDirect, kernelCDRFTransBP, kernelCDRFTransBPDirect,
+		kernelCDRFWeights, kernelCDRFAxial, kernelCDRFAxialGW, kernelCDRFAxialDirect, kernelCDRFAttenuate, kernelCDRFAttenuateB, kernelCDRFTransFP, kernelCDRFTransFPDirect, kernelCDRFTransBP, kernelCDRFTransBPDirect,
 		kernelResampleTo, kernelResampleFrom, kernelRotateB, kernelRotateBackB, kernelCDRFAxialB, kernelCDRFTransFPB, kernelCDRFTransBPB, kernelResampleToB;
 	// The tiling of the fused type-6 kernels, see the CDRF_ defines of auxKernels.cl (they are passed to the build as
 	// -D options): axial outputs per thread of cdrfAxial, transaxial outputs per thread of cdrfTransFP and cdrfTransBP, and
@@ -4902,10 +4955,13 @@ public:
 	// tiled cdrfAxialGW (32 KB) and the *Direct transaxial kernels (the global weights variants of cdrfTransFP and
 	// cdrfTransBP, 1 KB) read them instead of the kernels making them in shared memory
 	static constexpr int cdrfTZPT = 8, cdrfYPT = 4;
+	// cdrfRMax is decided before the auxiliary program of type 6 is built (createProgram): with OpenCL it is the largest of 48, 24 and 12 whose
+	// shared memory (the largest of the fused kernels, cdrfAxial, 45568 B with 256 threads and 48, 27136 B with 24, 17920 B with 12) fits in
+	// CL_DEVICE_LOCAL_MEM_SIZE of the device, e.g. 24 with a device that has 32 KB. The other backends keep the default
 #ifdef METAL
-	static constexpr int cdrfRMax = 24; // Keep the axial tile within Metal's threadgroup memory limit.
+	int cdrfRMax = 24; // Keep the axial tile within Metal's threadgroup memory limit.
 #else
-	static constexpr int cdrfRMax = 48;
+	int cdrfRMax = 48;
 #endif
 	// The number of slices of the volume that a thread of the rotation back of the backprojection handles (ROT_ZPT in auxKernels.cl, the rotate
 	// kernel with accumulate and rotateBackB). The exact adjoint of the rotation (option type6BPRotation = 'adjoint') makes the weights of a column
@@ -5002,6 +5058,8 @@ public:
 	}
 #if defined(CUDA) || defined(HIP)
 	STATUS_t createAttenuationPointTexture(const scalarStruct& inputScalars, const size_t t, const size_t resolution, const ImageAttenuationGrid& grid) {
+		// The Siddon/orthogonal kernel of projector types 14/41/24/42/34/43 gets a point-sampled, unnormalized texture
+		// object on the same CUDA array (see d_attenImPoint)
 		const bool siddonReadsAtten = inputScalars.FPType == 1 || inputScalars.FPType == 2 || inputScalars.FPType == 3 ||
 			inputScalars.BPType == 1 || inputScalars.BPType == 2 || inputScalars.BPType == 3;
 		if ((inputScalars.FPType == 4 || inputScalars.BPType == 4) && siddonReadsAtten) {
@@ -5204,6 +5262,7 @@ public:
 							getErrorString(cuMemFree(d_attenB[tt][resolution]));
 					}
 					else {
+						// The texture objects of each time step before the CUDA array they read
 						if (tt < d_attenIm.size() && resolution < d_attenIm[tt].size() && d_attenIm[tt][resolution] != 0)
 							getErrorString(cuTexObjectDestroy(d_attenIm[tt][resolution]));
 #if defined(CUDA) || defined(HIP)
@@ -5544,6 +5603,7 @@ public:
 #endif
 		return 0;
 	}
+	// Emits the build options for fastPDHG. nVoxZ is the number of voxels one work-item handles in z
 	template <typename OptionList>
 	inline bool addFastPDHGOptions(OptionList& os_options, const scalarStruct& inputScalars, const Weighting& w_vec,
 		const RecMethods& MethodList, const size_t nVoxZ) {
@@ -5552,6 +5612,7 @@ public:
 		if (!pdhgAlgorithm && !poissonAlgorithm)
 			return false;
 		ADD_OPT(os_options, "-DFASTPDHG");
+		// Determine the algorithm and set the proper definitions
 		if (poissonAlgorithm) {
 			fastAlg = 1;
 			ADD_OPT_INT(os_options, "-DFASTALG", 1);
@@ -5565,13 +5626,16 @@ public:
 		else
 			fastAlg = 0;
 
+		// BSREM does preconditioning only after all subiterations are complete
 		if (!MethodList.BSREM) {
 			if (w_vec.precondTypeIm[0])
 				ADD_OPT_INT(os_options, "-DFASTPRECOND", 1);
 			else if (w_vec.precondTypeIm[1])
 				ADD_OPT_INT(os_options, "-DFASTPRECOND", 2);
 
+			// Whether the NLM exclusive local memory caching with patch window is used or not
 			bool nlmTileZEmitted = false;
+			// TODO: Decrease NVOXELS if the cache is too big?
 			auto addFastSWLocalCache = [&](const bool anatomical) {
 				if (!FASTNLMLOCALCACHE || anatomical)
 					return;
@@ -5588,10 +5652,12 @@ public:
 					mexEval();
 				}
 			};
+			// The NLM prior is only included when it was actually selected
 			if (MethodList.NLM) {
 				fastNLMUsed = true;
 				ADD_OPT(os_options, "-DFASTNLM");
 #if defined(CUDA) && defined(AF)
+				// The Gaussian weights are read from the constant memory of the module, see fillNLMConstWeights
 				ADD_OPT(os_options, "-DNLMCONSTWEIGHTS");
 #endif
 				if (w_vec.NLM_MRP)
@@ -5606,6 +5672,7 @@ public:
 					ADD_OPT_INT(os_options, "-DNLTYPE", 5);
 				else if (w_vec.NLGGMRF) {
 					ADD_OPT_INT(os_options, "-DNLTYPE", 6);
+					// Compile-time selections of the GGMRF powers, see GGMRFDerivative in general_opencl_functions.h
 					if (w_vec.GGMRF_p == w_vec.GGMRF_q)
 						ADD_OPT(os_options, "-DGGMRFPEQQ");
 					if (w_vec.GGMRF_p == 2.f)
@@ -5627,6 +5694,7 @@ public:
 				ADD_OPT_INT(os_options, "-DPWINDOWX", w_vec.Nlx);
 				ADD_OPT_INT(os_options, "-DPWINDOWY", w_vec.Nly);
 				ADD_OPT_INT(os_options, "-DPWINDOWZ", w_vec.Nlz);
+				// TODO: Decrease NVOXELS if the cache is too big?
 				if (FASTNLMLOCALCACHE) {
 					const size_t cacheSize = (local_size[0] + 2ULL * (w_vec.Ndx + w_vec.Nlx))
 						* (local_size[1] + 2ULL * (w_vec.Ndy + w_vec.Nly))
@@ -5641,6 +5709,9 @@ public:
 					}
 				}
 			}
+			// The RDP prior is only included when it was actually selected
+			// RDP reads its neighborhood from the FP cache texture, or, for the "with corners" variant,
+			// optionally from a local-memory cache.
 			else if (MethodList.RDP) {
 				fastNLMUsed = true;
 				ADD_OPT(os_options, "-DFASTRDP");
@@ -5651,14 +5722,17 @@ public:
 					ADD_OPT_INT(os_options, "-DSWINDOWY", w_vec.Ndy);
 					ADD_OPT_INT(os_options, "-DSWINDOWZ", w_vec.Ndz);
 					addFastSWLocalCache(w_vec.RDP_anatomical);
+					// The reference is only precomputed and only read with corners
 					if (w_vec.RDP_anatomical)
 						ADD_OPT(os_options, "-DPRIORREF");
 				}
 			}
+			// Same as above with corners
 			else if (MethodList.GGMRF) {
 				fastNLMUsed = true;
 				ADD_OPT(os_options, "-DFASTGGMRF");
 				ADD_OPT_INT(os_options, "-DSWPRIORTYPE", 1);
+				// Compile-time selections of the GGMRF powers, see GGMRFDerivative in general_opencl_functions.h
 				if (w_vec.GGMRF_p == w_vec.GGMRF_q)
 					ADD_OPT(os_options, "-DGGMRFPEQQ");
 				if (w_vec.GGMRF_p == 2.f)
@@ -5668,6 +5742,7 @@ public:
 				ADD_OPT_INT(os_options, "-DSWINDOWZ", w_vec.Ndz);
 				addFastSWLocalCache(false);
 			}
+			// Same as above
 			else if (MethodList.hyperbolic) {
 				fastNLMUsed = true;
 				ADD_OPT(os_options, "-DFASTHYPER");
@@ -5677,6 +5752,9 @@ public:
 				ADD_OPT_INT(os_options, "-DSWINDOWZ", w_vec.Ndz);
 				addFastSWLocalCache(false);
 			}
+			// TV includes a lot of different variants, but only the ones without reference images
+			// are supported by fastPDHG
+			// These include "normal" TV type and TV types 2 and 4
 			else if (MethodList.TV) {
 				fastNLMUsed = true;
 				ADD_OPT(os_options, "-DFASTTV");
@@ -5686,6 +5764,8 @@ public:
 					ADD_OPT(os_options, "-DJPTV");
 			}
 		}
+		// With regEveryIter > 1 the prior gradient is recomputed only every regEveryIter-th subiteration, the
+		// last computed one is stored and reused in between
 		if (fastNLMUsed && inputScalars.regEveryIter > 1) {
 			fastRegReuseUsed = true;
 			ADD_OPT(os_options, "-DFASTREGREUSE");
@@ -6362,7 +6442,7 @@ public:
 		}
 		memAlloc.tSteps = inputScalars.Nt;
 		if (inputScalars.priorMask) {
-			// Prior kernels select their storage from useImages.
+			// Prior kernels select their storage from useImages (-DUSEIMAGES), not the projector kernels (useBuffers)
 			memAlloc.priorMaskBuffer = !inputScalars.useImages;
 			if (memAlloc.priorMaskBuffer) {
 				ALLOC_BUFFER(d_maskPriorB, CL_MEM_READ_ONLY, maskPriorBytes);
@@ -6447,6 +6527,8 @@ public:
 					if (inputScalars.useBuffers) {
 						d_maskFPB.resize(inputScalars.Nt);
 						for (uint32_t timestep = 0; timestep < inputScalars.Nt; timestep++) {
+							// As with the textures below, a 3D mask is stored per subset while a 2D mask is a
+							// single mask shared by every subset (bound as d_maskFPB[timestep][0])
 							if (inputScalars.maskFPZ > 1 && !(inputScalars.SPECT && inputScalars.maskFPZ == inputScalars.nHeads)) {
 								d_maskFPB[timestep].resize(inputScalars.subsetsUsed);
 								for (uint32_t kk = inputScalars.osa_iter0; kk < inputScalars.subsetsUsed; kk++) {
@@ -6707,6 +6789,7 @@ public:
 						memAlloc.extra = true;
 						memAlloc.eSteps++;
 					}
+					// Normalization weighting
 					if (inputScalars.size_norm > 1 && inputScalars.normalization_correction) {
 						const size_t normElements = (inputScalars.SPECT && inputScalars.normZ == inputScalars.nHeads)
 							? static_cast<size_t>(inputScalars.nRowsD) * static_cast<size_t>(inputScalars.nColsD) * static_cast<size_t>(inputScalars.nHeads)
@@ -6716,6 +6799,7 @@ public:
 						memAlloc.norm = true;
 						memAlloc.nSteps++;
 					}
+					// Measurement-based attenuation correction
 					if (inputScalars.attenuation_correction && !inputScalars.CTAttenuation) {
 						ALLOC_BUFFER(d_atten[timestep][kk], CL_MEM_READ_ONLY, sizeof(float) * length[indD] * vecSize);
 						CHECK(status, "\n", (STATUS_t)(-1));
@@ -6804,6 +6888,8 @@ public:
 
 		// assign values to the buffers
 		if (inputScalars.priorMask) {
+			// Ray-based projector kernels use textures even with useImages = false, but the prior kernels then use a buffer
+			// (the prior texture is created at allocation)
 			if (memAlloc.priorMaskBuffer) {
 				WRITE_BUFFER(d_maskPriorB, maskPriorBytes, w_vec.maskPrior);
 				CHECK(status, "\n", (STATUS_t)(-1));
@@ -9318,7 +9404,8 @@ public:
 			KARG_SCALAR(kTemp, kernelBP, kernelIndBPSubIter, ii);
 #ifndef METAL
 			// fastPDHG backprojection inputs
-			if (inputScalars.fastPDHG && inputScalars.CT && (inputScalars.BPType == 4 || inputScalars.BPType == 5)) {
+			// Only when the fused kernel was actually built (-DFASTPDHG); the operator path never runs checkFastPDHG
+			if (fastPDHGBuilt && inputScalars.CT && (inputScalars.BPType == 4 || inputScalars.BPType == 5)) {
 				// Input the PDHG backprojection update only in the case of PDHG type algorithm
 				// Add preconditioner if used
 				const bool fastPrecondActive = !MethodList.BSREM && (w_vec.precondTypeIm[0] || w_vec.precondTypeIm[1]);
@@ -11794,7 +11881,7 @@ public:
 			int attSx = lay.attSx > 0 ? lay.attSx : N0, attSy = lay.attSy > 0 ? lay.attSy : N1;
 			int attX0 = lay.attX0, attY0 = lay.attY0, attZ0 = lay.attZ0;
 			float attDx = lay.attDx;
-			int attConv = type6AttConv();
+			int attConv = type6AttConv(inputScalars.type6AttenuationMode);
 			KARG(kArgs, kernelAx, kernelIndCDRF, inSx);
 			KARG(kArgs, kernelAx, kernelIndCDRF, inSy);
 			KARG(kArgs, kernelAx, kernelIndCDRF, outSx);
@@ -11824,6 +11911,65 @@ public:
 #elif defined(OPENCL)
 			status = (CLCommandQueue[0]).enqueueNDRangeKernel(kernelAx, cl::NullRange, globalCDRF, localPrior);
 			OCL_CHECK(status, "Failed to launch the fused axial collimator response kernel\n", -1);
+#elif defined(METAL)
+			encoder->dispatchThreadgroups(MTL::Size::Make(globalCDRF[0] / localPrior[0], globalCDRF[1] / localPrior[1], globalCDRF[2] / localPrior[2]),
+				MTL::Size::Make(localPrior[0], localPrior[1], localPrior[2]));
+			encoder->endEncoding();
+			submitMetalCommandBuffer(commandBuffer.get());
+#endif // END CUDA
+			return 0;
+		}
+
+		// Attenuation pre-pass of the forward projection, see the cdrfAttenuate kernel: multiplies the array d_im in place by the attenuation
+		// factors (the array d_cdrfAtt, see cdrfAxial for its layout) in the region N0 x N1 of the axial rows zFirst ... zFirst + nZ - 1.
+		// The axial pass that follows is then launched with attMode 0
+		inline int cdrfAttenuate(const scalarStruct & inputScalars, int N0, int N1, int zFirst, int nZ, const CDRFLayout6 & lay) {
+			STATUS_t status = SUCCESS_VALUE;
+			if (N0 <= 0 || N1 <= 0 || nZ <= 0)
+				return 0;
+#if defined(CUDA) || defined(HIP)
+			std::vector<void*> kArgs;
+#elif defined(OPENCL) || defined(METAL)
+			UINT32_t kernelIndCDRF = 0U;
+#endif // END CUDA
+			const size_t e0 = (N0 % local_sizePrior[0] == 0ULL) ? 0ULL : local_sizePrior[0] - (N0 % local_sizePrior[0]);
+			const size_t e1 = (N1 % local_sizePrior[1] == 0ULL) ? 0ULL : local_sizePrior[1] - (N1 % local_sizePrior[1]);
+			WORKRANGE_t globalCDRF;
+			SET_LAUNCH_RANGE3(globalCDRF, N0 + e0, N1 + e1, nZ, localPrior);
+
+#ifdef METAL
+			if (!queueBP || !kernelCDRFAttenuate) return -1;
+			auto commandBuffer = NS::RetainPtr(queueBP->commandBuffer());
+			auto encoder = NS::RetainPtr(commandBuffer ? commandBuffer->computeCommandEncoder() : nullptr);
+			if (!encoder) return -1;
+			encoder->setComputePipelineState(kernelCDRFAttenuate.get());
+#endif
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, d_im);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, d_cdrfAtt);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, N0);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, N1);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, zFirst);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, nZ);
+			int inSx = lay.inSx > 0 ? lay.inSx : N0, inSy = lay.inSy > 0 ? lay.inSy : N1;
+			int attSx = lay.attSx > 0 ? lay.attSx : N0, attSy = lay.attSy > 0 ? lay.attSy : N1;
+			int attX0 = lay.attX0, attY0 = lay.attY0, attZ0 = lay.attZ0;
+			float attDx = lay.attDx;
+			int attConv = type6AttConv(inputScalars.type6AttenuationMode);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, inSx);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, inSy);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, attX0);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, attY0);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, attZ0);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, attSx);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, attSy);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, attDx);
+			KARG(kArgs, kernelCDRFAttenuate, kernelIndCDRF, attConv);
+#if defined(CUDA) || defined(HIP)
+			status = cuLaunchKernel(kernelCDRFAttenuate, globalCDRF[0], globalCDRF[1], globalCDRF[2], localPrior[0], localPrior[1], localPrior[2], 0, CLCommandQueue[0], kArgs.data(), NULL);
+			CUDA_CHECK(status, "Failed to launch the attenuation pre-pass kernel\n", -1);
+#elif defined(OPENCL)
+			status = (CLCommandQueue[0]).enqueueNDRangeKernel(kernelCDRFAttenuate, cl::NullRange, globalCDRF, localPrior);
+			OCL_CHECK(status, "Failed to launch the attenuation pre-pass kernel\n", -1);
 #elif defined(METAL)
 			encoder->dispatchThreadgroups(MTL::Size::Make(globalCDRF[0] / localPrior[0], globalCDRF[1] / localPrior[1], globalCDRF[2] / localPrior[2]),
 				MTL::Size::Make(localPrior[0], localPrior[1], localPrior[2]));
@@ -12334,7 +12480,7 @@ public:
 			KARG(kArgs, kernelCDRFAxialB, kernelIndCDRF, bpOff);
 			KARG(kArgs, kernelCDRFAxialB, kernelIndCDRF, nzb);
 			KARG(kArgs, kernelCDRFAxialB, kernelIndCDRF, attMode);
-			int attConv = type6AttConv();
+			int attConv = type6AttConv(inputScalars.type6AttenuationMode);
 			KARG(kArgs, kernelCDRFAxialB, kernelIndCDRF, attConv);
 			KARG(kArgs, kernelCDRFAxialB, kernelIndCDRF, inSx);
 			KARG(kArgs, kernelCDRFAxialB, kernelIndCDRF, inSy);
@@ -12356,6 +12502,57 @@ public:
 #elif defined(OPENCL)
 			status = (CLCommandQueue[0]).enqueueNDRangeKernel(kernelCDRFAxialB, cl::NullRange, globalCDRF, localPrior);
 			OCL_CHECK(status, "Failed to launch the batched axial collimator response kernel\n", -1);
+#elif defined(METAL)
+			encoder->dispatchThreadgroups(MTL::Size::Make(globalCDRF[0] / localPrior[0], globalCDRF[1] / localPrior[1], globalCDRF[2] / localPrior[2]),
+				MTL::Size::Make(localPrior[0], localPrior[1], localPrior[2]));
+			encoder->endEncoding();
+			submitMetalCommandBuffer(commandBuffer.get());
+#endif // END CUDA
+			return 0;
+		}
+
+		// Batched attenuation pre-pass of the forward projection (see the cdrfAttenuateB kernel): multiplies the stack d_im (inSx x inSy x any,
+		// inBS elements apart) in place by the attenuation of the views, the array d_cdrfAtt (attSx x attSy x any), at the offsets of the view,
+		// in the elements of the windows of the views. maxN0 and maxNY are the largest region and window rows along y of the views. The
+		// axial pass that follows is launched with attMode 0
+		inline int cdrfAttenuateBatch(const scalarStruct & inputScalars, int nb, int maxN0, int maxNY, int inSx, int inSy, int inBS, int attSx, int attSy) {
+			STATUS_t status = SUCCESS_VALUE;
+			if (nb <= 0 || maxN0 <= 0 || maxNY <= 0)
+				return 0;
+#if defined(CUDA) || defined(HIP)
+			std::vector<void*> kArgs;
+#elif defined(OPENCL) || defined(METAL)
+			UINT32_t kernelIndCDRF = 0U;
+#endif // END CUDA
+			const size_t e0 = (maxN0 % local_sizePrior[0] == 0ULL) ? 0ULL : local_sizePrior[0] - (maxN0 % local_sizePrior[0]);
+			const size_t e1 = (maxNY % local_sizePrior[1] == 0ULL) ? 0ULL : local_sizePrior[1] - (maxNY % local_sizePrior[1]);
+			WORKRANGE_t globalCDRF;
+			SET_LAUNCH_RANGE3(globalCDRF, maxN0 + e0, maxNY + e1, nb, localPrior);
+#ifdef METAL
+			if (!queueBP || !kernelCDRFAttenuateB) return -1;
+			auto commandBuffer = NS::RetainPtr(queueBP->commandBuffer());
+			auto encoder = NS::RetainPtr(commandBuffer ? commandBuffer->computeCommandEncoder() : nullptr);
+			if (!encoder) return -1;
+			encoder->setComputePipelineState(kernelCDRFAttenuateB.get());
+#endif
+			KARG(kArgs, kernelCDRFAttenuateB, kernelIndCDRF, d_im);
+			KARG(kArgs, kernelCDRFAttenuateB, kernelIndCDRF, d_cdrfAtt);
+			int bpOff = prmOffBlocks;
+			KARG(kArgs, kernelCDRFAttenuateB, kernelIndCDRF, d_cdrfBP);
+			KARG(kArgs, kernelCDRFAttenuateB, kernelIndCDRF, bpOff);
+			int attConv = type6AttConv(inputScalars.type6AttenuationMode);
+			KARG(kArgs, kernelCDRFAttenuateB, kernelIndCDRF, attConv);
+			KARG(kArgs, kernelCDRFAttenuateB, kernelIndCDRF, inSx);
+			KARG(kArgs, kernelCDRFAttenuateB, kernelIndCDRF, inSy);
+			KARG(kArgs, kernelCDRFAttenuateB, kernelIndCDRF, inBS);
+			KARG(kArgs, kernelCDRFAttenuateB, kernelIndCDRF, attSx);
+			KARG(kArgs, kernelCDRFAttenuateB, kernelIndCDRF, attSy);
+#if defined(CUDA) || defined(HIP)
+			status = cuLaunchKernel(kernelCDRFAttenuateB, globalCDRF[0], globalCDRF[1], globalCDRF[2], localPrior[0], localPrior[1], localPrior[2], 0, CLCommandQueue[0], kArgs.data(), NULL);
+			CUDA_CHECK(status, "Failed to launch the batched attenuation pre-pass kernel\n", -1);
+#elif defined(OPENCL)
+			status = (CLCommandQueue[0]).enqueueNDRangeKernel(kernelCDRFAttenuateB, cl::NullRange, globalCDRF, localPrior);
+			OCL_CHECK(status, "Failed to launch the batched attenuation pre-pass kernel\n", -1);
 #elif defined(METAL)
 			encoder->dispatchThreadgroups(MTL::Size::Make(globalCDRF[0] / localPrior[0], globalCDRF[1] / localPrior[1], globalCDRF[2] / localPrior[2]),
 				MTL::Size::Make(localPrior[0], localPrior[1], localPrior[2]));
