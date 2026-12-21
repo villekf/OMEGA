@@ -213,14 +213,14 @@ inline int computeForwardStep(const RecMethods& MethodList, af::array& y, af::ar
 		if (inputScalars.verbose >= 3)
 			mexPrint("Computing LSQR");
 		input -= w_vec.alphaLSQR[timestep] * y.as(f32);
-		w_vec.betaLSQR[timestep] = af::norm(input);
+		w_vec.betaLSQR[timestep] = normAcc(input);
 		input = input / w_vec.betaLSQR[timestep];
 		y = input.copy();
 	}
 	else if (MethodList.CGLS) {
 		if (inputScalars.verbose >= 3)
 			mexPrint("Computing CGLS");
-		const float normi = af::norm(input);
+		const float normi = normAcc(input);
 		w_vec.alphaCGLS = w_vec.gammaCGLS / (normi * normi);
 		input = vec.rCGLS - w_vec.alphaCGLS * input;
 		vec.rCGLS = input.copy();
@@ -238,7 +238,7 @@ inline int computeForwardStep(const RecMethods& MethodList, af::array& y, af::ar
 		input = y.as(f32) - input;
 		if (inputScalars.storeResidual) {
 			//residual[kk] = af::sum<float>(af::matmulTN(input, input)) * .5;
-			residual[kk] = af::norm(input);
+			residual[kk] = normAcc(input);
 			residual[kk] = residual[kk] * residual[kk] * .5f;
 		}
 		input /= w_vec.M[timestep][subIter];
@@ -282,7 +282,7 @@ inline int computeForwardStep(const RecMethods& MethodList, af::array& y, af::ar
 				//af::array ressa = res.copy();
 				//status = applyMeasPreconditioning(w_vec, inputScalars, ressa, proj, timestep, subIter);
 				//residual[kk] = af::sum<float>(af::matmulTN(res, ressa)) * .5;
-				residual[kk] = af::norm(res);
+				residual[kk] = normAcc(res);
 				residual[kk] = residual[kk] * residual[kk] * .5f;
 			}
 			status = applyMeasPreconditioning(w_vec, inputScalars, res, proj, timestep, subIter);
@@ -440,7 +440,7 @@ inline int computeForwardStep(const RecMethods& MethodList, af::array& y, af::ar
 		input -= y.as(f32);
 		status = applyMeasPreconditioning(w_vec, inputScalars, input, proj, timestep, subIter);
 		if (inputScalars.storeResidual) {
-			residual[kk] = af::norm(input);
+			residual[kk] = normAcc(input);
 			residual[kk] = residual[kk] * residual[kk] * .5f;
 		}
 		if (status != 0)
