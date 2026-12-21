@@ -32,7 +32,7 @@ inline void updateCOSEMCompleteData(AF_im_vectors& vec, const uint32_t timestep,
     vec.C_co[timestep][ii].eval();
 }
 
-inline int computeOSEstimates(AF_im_vectors& vec, Weighting& w_vec, const RecMethods& MethodList, const uint32_t iter, uint32_t osa_iter, scalarStruct& inputScalars, std::vector<int64_t>& length, bool& break_iter, const int64_t* pituus, const af::array& g, ProjectorClass& proj, const std::vector<af::array> &mData, uint64_t m_size, const uint8_t compute_norm_matrix, const int kk = 0, const bool largeDim = false, const int vv = 0) {
+inline int computeOSEstimates(AF_im_vectors& vec, Weighting& w_vec, const RecMethods& MethodList, const uint32_t iter, uint32_t osa_iter, scalarStruct& inputScalars, std::vector<int64_t>& length, bool& break_iter, const int64_t* pituus, const af::array& g, ProjectorClass& proj, const std::vector<af::array> &mData, uint64_t m_size, const uint8_t compute_norm_matrix, const int kk = 0, const bool largeDim = false, const int vv = 0, const float* atten = nullptr) {
     // Ignore this function if using fastPDHG
     if (inputScalars.fastPDHG)
         return 0;
@@ -325,7 +325,7 @@ inline int computeOSEstimates(AF_im_vectors& vec, Weighting& w_vec, const RecMet
                 }
                 float uu;
                 vec.im_os[timestep][ii] = COSEM(vec.im_os[timestep][ii], vec.C_coSum[timestep][ii], nSubD * w_vec.D[DIndex(inputScalars, timestep)][ii], w_vec.h_ACOSEM, 1u);
-                status = computeACOSEMWeight(inputScalars, length, uu, osa_iter, timestep, mData[timestep], m_size, w_vec, vec, proj, pituus, g);
+                status = computeACOSEMWeight(inputScalars, length, uu, osa_iter, timestep, mData[timestep], m_size, w_vec, vec, proj, pituus, g, atten);
                 if (status != 0)
                     return -1;
                 if (inputScalars.CT)
@@ -404,7 +404,7 @@ inline int computeOSEstimates(AF_im_vectors& vec, Weighting& w_vec, const RecMet
                     vec.im_os[timestep][ii] = COSEM(vec.im_os[timestep][ii], vec.C_coSum[timestep][ii], nSubD * w_vec.D[DIndex(inputScalars, timestep)][ii], w_vec.h_ACOSEM, MethodList.OSLCOSEM);
                 if (MethodList.OSLCOSEM == 1u) {
                     float uu = 0.f;
-                    status = computeACOSEMWeight(inputScalars, length, uu, osa_iter, timestep, mData[timestep], m_size, w_vec, vec, proj, pituus, g);
+                    status = computeACOSEMWeight(inputScalars, length, uu, osa_iter, timestep, mData[timestep], m_size, w_vec, vec, proj, pituus, g, atten);
                     if (status != 0)
                         return -1;
                     if (DEBUG) {
