@@ -454,8 +454,13 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
 	mwSize mDim[1] = { 1 };
 	mwSize d[1] = { 1 };
 
+	// Index of the subset osa_iter0 of the time step timestep0, pituus holds the cumulative measurement counts of all the subsets
+	// of all the time steps (as in reconstruction_multigpu)
+	const size_t indD0 = static_cast<size_t>(inputScalars.osa_iter0) + static_cast<size_t>(inputScalars.timestep0) * static_cast<size_t>(inputScalars.subsets);
+	if (type > 0 && indD0 + 1ULL >= nPituus)
+		mexErrMsgTxt("The number of measurements input does not contain the current subset and time step (currentSubset/currentTimestep)!");
 	if (type == 1) {
-		mDim[0] = pituus[inputScalars.osa_iter0 + 1] - pituus[inputScalars.osa_iter0];
+		mDim[0] = pituus[indD0 + 1] - pituus[indD0];
 		if (DEBUG) {
 			mexPrintBase("mDim = %u\n", mDim[0]);
 			mexPrintBase("inputScalars.osa_iter0 = %u\n", inputScalars.osa_iter0);
