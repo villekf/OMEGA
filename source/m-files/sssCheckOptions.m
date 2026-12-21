@@ -11,7 +11,7 @@ function sssCheckOptions(options)
 % The SSS supports static (one time frame) PET sinogram data of one-layer detectors, reconstructed
 % with one image of size Nx x Ny x Nz (no extended field of view or multi-resolution volumes),
 % all the sinograms of the data (NSinos = TotSinos), implementation 2 with a GPU backend (the SSS
-% kernels are built into the SSS_matrixfree MEX file, for CUDA and HIP CUDA_SSS_matrixfree).
+% kernels are built into the SSS_matrixfree MEX file, for CUDA CUDA_SSS_matrixfree, for HIP HIP_SSS_matrixfree).
 %
 % INPUT:
 %   options = The OMEGA options/param struct.
@@ -85,15 +85,15 @@ end
 if sssFlag(options, 'use_CPU')
     error('options.computePETScatter (SSS scatter correction) needs a GPU backend (OpenCL, CUDA or HIP), the CPU backend of implementation 2 does not support it!')
 end
-% The SSS MEX file is selected as in computeRawSSS: CUDA (and HIP) builds are named CUDA_SSS_matrixfree, the OpenCL build SSS_matrixfree
+% The SSS MEX file is selected as in computeRawSSS: the CUDA build is named CUDA_SSS_matrixfree, the HIP build HIP_SSS_matrixfree (used if it exists) and the OpenCL build SSS_matrixfree
 if sssFlag(options, 'use_CUDA')
-    sssMex = 'CUDA_SSS_matrixfree';
+    sssMex = cudaMexName('SSS_matrixfree');
 else
     sssMex = 'SSS_matrixfree';
 end
 if exist(sssMex, 'file') ~= 3
     error(['options.computePETScatter (SSS scatter correction): the MEX file ' sssMex ' was not found. It is built with install_mex ' ...
-        'for the selected GPU backend (OpenCL: SSS_matrixfree, CUDA and HIP: CUDA_SSS_matrixfree).'])
+        'for the selected GPU backend (OpenCL: SSS_matrixfree, CUDA: CUDA_SSS_matrixfree, HIP: HIP_SSS_matrixfree).'])
 end
 
 %% Attenuation
