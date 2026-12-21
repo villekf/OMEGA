@@ -249,6 +249,10 @@ if legacyEFOV
             farEdge = options.sourceToCRot + max(options.FOVa_x, options.eFOVSize(1)) / 2;
             coneScale = options.sourceToDetector / (options.nColsD * options.dPitchY / 2);
             coverage = farEdge / coneScale;
+            % A negative value here means the detector's axial coverage is
+            % already smaller than the volume, i.e. no axial extension is
+            % needed. Clamp at zero so nAxial below cannot go negative and
+            % shrink Nz/axial_fov.
             legacyEFOVLengthAxial = max(0, (coverage - options.axial_fov / 2) / options.axial_fov);
         end
         nAxial = floor(double(options.Nz) * legacyEFOVLengthAxial) * 2;

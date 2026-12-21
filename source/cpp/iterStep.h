@@ -83,9 +83,16 @@ int computeOSEstimatesIter(AF_im_vectors& vec, Weighting& w_vec, const RecMethod
 #else
 		float* jelppi = output;
 #endif
-		// Output memory layout is [Nx,Ny,Nz,Nt,saves]: voxel, timestep, then save slot.
+		// Output memory layout is [Nx,Ny,Nz,Nt,saves], i.e. voxel fastest, then timestep, then
+		// save slot: the offset for a given (slot, timestep) pair is (slot * Nt + timestep) * im_dim[0].
+		// This is computed explicitly here (rather than via a running write offset) so that it is
+		// correct regardless of the order in which timesteps are processed, and identical to the
+		// pre-existing single-timestep (Nt == 1) layout when Nt == 1.
 		const size_t timestepOffset = static_cast<size_t>(timestep) * static_cast<size_t>(inputScalars.im_dim[0]);
 		const size_t slotStride = static_cast<size_t>(inputScalars.Nt) * static_cast<size_t>(inputScalars.im_dim[0]);
+		// Slot 0 always holds the initial value x0. x0 holds a single initial image shared by
+		// all timesteps (see the Nt-loop initialization above that (re)reads x0 from offset 0
+		// for every timestep), so the same source data is copied into each timestep's slot-0 region.
 		if (inputScalars.saveIter && iter == 0)
 			std::memcpy(&jelppi[timestepOffset], &x0[0], inputScalars.im_dim[0] * sizeof(float));
 		const size_t outputOffset = static_cast<size_t>(slot) * slotStride + timestepOffset;

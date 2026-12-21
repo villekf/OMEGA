@@ -384,6 +384,9 @@ else
         elseif options.useIndexBasedReconstruction
             pituus(1) = numel(options.trIndex) / 2;
         else
+            % The number of events. x can be a cell array with one cell for each time step. (N,2) and (2,N) x only contains
+            % the x-coordinates of the two detectors (the y- and z-coordinates are in separate variables), otherwise
+            % there are six coordinates for each event (6xN or a flat vector)
             if iscell(options.x)
                 xFirst = options.x{1};
             else

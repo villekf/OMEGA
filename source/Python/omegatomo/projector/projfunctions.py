@@ -3753,10 +3753,21 @@ def _type6_torch_ops(self: Any):
         elif raw.numel() != frame_size:
             raise ValueError(f'Expected one or {frames} type-6 attenuation frames of {frame_size} elements, got {raw.numel()}')
         if raw.ndim >= 3:
+            # A plain, not-pre-flattened (Nx, Ny, Nz)-shaped array (this codebase's usual
+            # convention for a directly-assigned vaimennus, e.g. np.asfortranarray(mu) with
+            # mu.shape == (Nx, Ny, Nz)): permute into (Nz, Ny, Nx) explicitly. A same-total
+            # reshape() alone would silently mis-interpret the axes whenever the map is not
+            # cubic (nx != nz), which the union bounding box normally is not.
             return raw.reshape(nx, ny, nz).permute(2, 1, 0).contiguous(), extent
+        # Flat (1-D): x fastest-varying, matching this file's other host_resource /
+        # canonical_image Fortran-ravel convention, so a plain C-order reshape into
+        # (Nz, Ny, Nx) makes Nx (the last axis) the fastest-varying, as required.
         return raw.reshape(nz, ny, nx), extent
 
     def attenuation_image(volume: int, timestep: int, subset: int, like: Any) -> Any:
+        # 'vaimennus'/'d_attenuation_image' covers the union bounding box of every
+        # multi-resolution volume (see _type6_attenuation_map_extent); resample it onto
+        # `volume`'s own grid (identity when nMultiVolumes == 0) before returning.
         mapTensor, (bxMap, byMap, bzMap, NxMap, NyMap, NzMap) = attenuation_map(timestep, subset, like)
         if volume == 0 and NxMap == int(self.Nx[0]) and NyMap == int(self.Ny[0]) and NzMap == int(self.Nz[0]):
             return mapTensor

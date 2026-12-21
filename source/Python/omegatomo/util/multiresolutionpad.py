@@ -15,9 +15,10 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-The side volumes of the multi-resolution reconstruction have exactly the coarse voxel size, so their lengths are
-rounded up to a whole number of coarse voxels: the extended FOV never shrinks and grows by less than one coarse voxel on
-each outer face (see setUpCorrections of the projector class). The whole-grid inputs (initial image and BP mask) are
+With projector type 6 the side volumes of the multi-resolution reconstruction have exactly the coarse voxel size, so
+their lengths are rounded up to a whole number of coarse voxels: the extended FOV never shrinks and grows by less than one
+coarse voxel on each outer face (see setUpCorrections of the projector class; as in MATLAB, the other projectors keep the
+requested side lengths and need no padding). The whole-grid inputs (initial image and BP mask) are
 given for the requested extended FOV, NxFull x NyFull x NzFull voxels of the main volume, and are padded here with the
 enlargement (options.multiResPadLow/High, in voxels of the main volume). Image-domain attenuation is prepared by the
 shared attenuation routine in reconstruction/prepass.py.

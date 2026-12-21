@@ -343,6 +343,8 @@ if options.useEFOV
         options.NyPrior = options.Ny(1);
         options.NzPrior = options.Nz(1);
         else
+            % Neither direction has a usable extension left: skip
+            % multi-resolution volume creation entirely.
             options.useEFOV = false;
             options.useMultiResolutionVolumes = false;
             options.nMultiVolumes = 0;

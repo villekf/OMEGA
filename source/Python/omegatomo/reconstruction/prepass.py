@@ -118,13 +118,16 @@ def _load_array_file(path, mat_key_index='auto'):
 
 
 def _matVariables(var):
-    """Return data variables from a MAT-file result, excluding metadata."""
+    """Returns the variables of a loaded mat-file as a dict (the header entries, such as __header__, are left out)."""
     return {key: value for key, value in var.items()
             if not str(key).startswith('__')}
 
 
 def _normalizationFromMat(var):
-    """Select normalization coefficients, preferring the named variable."""
+    """
+    Selects the normalization coefficients from the variables of a loaded mat-file. As in MATLAB's loadCorrections.m, the variable
+    "normalization" is used if the file has it and otherwise the first variable.
+    """
     variables = _matVariables(var)
     if 'normalization' in variables:
         return variables['normalization']
@@ -134,7 +137,7 @@ def _normalizationFromMat(var):
 
 
 def _scatterIsEmpty(scatter):
-    """Return whether no scatter correction data has been supplied."""
+    """True if no scatter data has been input (None, an empty array or an empty list of arrays)."""
     if scatter is None:
         return True
     if isinstance(scatter, (list, tuple)):
@@ -143,7 +146,27 @@ def _scatterIsEmpty(scatter):
 
 
 def _loadScatterData(options):
-    """Load scatter correction data selected through the file dialog."""
+    """
+    Loads the scatter correction data from a file selected with a file dialog and stores it into options.ScatterC. Mirrors
+    MATLAB's loadScatterData.m: in a mat-file the variable SinScatter (sinogram data) or, with raw data,
+    scattered_coincidences is used if it exists, otherwise the first variable. The same names are used in npz files, an npy
+    file contains the data itself. The Inveon .scn format is not supported.
+
+    Parameters
+    ----------
+    options : class object
+        OMEGA class object used to contain all the necessary data.
+
+    Raises
+    ------
+    ValueError
+        If no file can be selected (no display or no file selected) or the file cannot be read.
+
+    Returns
+    -------
+    None.
+
+    """
     path = _askOpenFile(
         'Select scatter correction data',
         (('MAT, NPY and NPZ files', '*.mat *.npy *.npz'), ('All', '*.*')),
