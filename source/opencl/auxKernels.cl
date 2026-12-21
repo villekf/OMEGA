@@ -1224,9 +1224,11 @@ DEVICE float proxCentralNegTransposeZ(const CLGLOBAL float* CLRESTRICT q, const 
 KERNEL3
 void ProxTVDivergence(PRIOR_SCALAR(int3, N, 0), PRIOR_SCALAR(int3, NOrig, 1),
 	const CLGLOBAL float* CLRESTRICT gradX BUF2, const CLGLOBAL float* CLRESTRICT gradY BUF3, const CLGLOBAL float* CLRESTRICT gradZ BUF4, CLGLOBAL float* output BUF5
+// The (optional) logical mask should be zero in regions where the prior is not needed
 #ifdef MASKPRIOR
 	, MASKBPTYPE maskBP PRIOR_MASK_SLOT(6)
 #endif
+// The (optional) logical vector should be zero in axial slices where the extended FOV is
 #ifdef EFOVZ
 	, CONSTANT uchar* fovIndices BUF7
 #endif
@@ -2337,7 +2339,7 @@ KERNEL void cdrfWeights(
 // of the row and slice strides attSx and attSy (the dimensions the array is allocated with) at the offset (attX0, attY0, attZ0)
 // of that array, so a region that is a part of a larger attenuation array reads it in place. With attDx != 0 the array holds the
 // accumulated attenuation (the sum along the depth, without the voxel size, the sum S_k including the plane k itself) and the factor
-// is made of it as attConv says (TYPE6_ATTCONV, type6AttConv in precomp.h): 0 = exp(-attDx * S_k) (through the whole voxel),
+// is made of it as attConv says (option type6AttenuationMode, type6AttConv in precomp.h): 0 = exp(-attDx * S_k) (through the whole voxel),
 // 1 = exp(-attDx * (S_(k-1) + S_k) / 2) (to the centre of the voxel), 2 = exp(-attDx * S_(k-1)) * g(t), t = attDx * (S_k - S_(k-1)),
 // g(t) = (1 - exp(-t)) / t (the average over the voxel). S_(-1) = 0: the array starts at the detector side, so the plane before
 // the first one of the array does not exist. Otherwise (attDx = 0) the array holds the factors
@@ -2358,6 +2360,32 @@ DEVICE float cdrfAttAt(const CLGLOBAL float* CLRESTRICT att, const int x, const 
 	return EXP(-attDx * aPrev) * g;
 }
 #define CDRF_ATT(att, x, y, z) cdrfAttAt(att, x, y, z, attX0, attY0, attZ0, attSx, attSy, attDx, attConv)
+
+// The attenuation pre-pass of the forward projection (the axial kernels with attMode 1 apply it to every element they load into the shared
+// tile, which evaluates it about 1 + 2 * rg / CDRF_TZ times per element, and cdrfAxialDirect once per tap). cdrfAttenuate multiplies the
+// rotated region in place by the attenuation factor, once per element, after which the axial pass is called with attMode 0. The region is
+// N0 x N1 (x, y) of the rows zFirst ... zFirst + nZ - 1 (z) of the array v, whose row and slice strides are inSx and inSy (the same
+// addressing as that of the input of cdrfAxialDirect), the attenuation arguments are those of the axial kernels. The product is the same
+// one that the axial kernels make. Launched with (N0, N1, nZ) threads rounded up to the local size
+KERNEL void cdrfAttenuate(
+	CLGLOBAL float* CLRESTRICT v BUF0, const CLGLOBAL float* CLRESTRICT att BUF1,
+	KERNEL_VALUE(int) N0 BUF2, KERNEL_VALUE(int) N1 BUF3, KERNEL_VALUE(int) zFirst BUF4, KERNEL_VALUE(int) nZ BUF5,
+	KERNEL_VALUE(int) inSx BUF6, KERNEL_VALUE(int) inSy BUF7, KERNEL_VALUE(int) attX0 BUF8,
+	KERNEL_VALUE(int) attY0 BUF9, KERNEL_VALUE(int) attZ0 BUF10, KERNEL_VALUE(int) attSx BUF11,
+	KERNEL_VALUE(int) attSy BUF12, KERNEL_VALUE(float) attDx BUF13, KERNEL_VALUE(int) attConv BUF14
+#ifdef METAL
+	, uint3 t6Global [[thread_position_in_grid]]
+#endif
+) {
+	const int x = GID0;
+	const int y = GID1;
+	const int zo = GID2;
+	if (x >= N0 || y >= N1 || zo >= nZ)
+		return;
+	const int z = zFirst + zo;
+	const LTYPE idx = (LTYPE)x + (LTYPE)y * (LTYPE)inSx + (LTYPE)z * (LTYPE)inSx * (LTYPE)inSy;
+	v[idx] *= CDRF_ATT(att, x, y, z);
+}
 
 // Axial pass. The input and the output (and the attenuation, when used, see cdrfAttAt) are logically N0 x N1 x N2 (x, y, z) and
 // N0 x N1 x nZOut, the output holding the axial rows zStart ... zStart + nZOut - 1 of the input frame. The arrays may be allocated
@@ -3571,6 +3599,42 @@ KERNEL void cdrfAxialB(
 			out[oBase + (LTYPE)zo * oSn] = summa;
 		}
 	}
+}
+
+// The batched attenuation pre-pass of the forward projection, see cdrfAttenuate. It multiplies the stack of the rotated regions in place by the
+// attenuation of the views, once per element, in the same elements that cdrfAxialB reads (the rows y0W ... y0W + NY - 1 of the region along y,
+// index y of the stack, and the axial rows iz0 ... iz0 + INZ - 1, index z - iz0, of the window of the view, the attenuation read at (x, y + y0W, z)
+// like cdrfAxialB does), after which cdrfAxialB is launched with attMode 0. The input slices are inBS elements apart. The groups are
+// (ceil(max N0 / local x), ceil(max NY / local y), nb): the thread loops over the axial rows of its view, so the number of the views and of the rows
+// is not limited by the third dimension of the launch
+KERNEL void cdrfAttenuateB(
+	CLGLOBAL float* CLRESTRICT v BUF0, const CLGLOBAL float* CLRESTRICT att BUF1,
+	const CLGLOBAL float* CLRESTRICT bp BUF2, KERNEL_VALUE(int) bpOff BUF3, KERNEL_VALUE(int) attConv BUF4,
+	KERNEL_VALUE(int) inSx BUF5, KERNEL_VALUE(int) inSy BUF6, KERNEL_VALUE(int) inBS BUF7,
+	KERNEL_VALUE(int) attSx BUF8, KERNEL_VALUE(int) attSy BUF9
+#ifdef METAL
+	, uint3 t6Global [[thread_position_in_grid]]
+#endif
+) {
+	const int x = GID0;
+	const int y = GID1;
+	const int b = GID2;
+	const CLGLOBAL float* p = bp + ((LTYPE)b + (LTYPE)bpOff) * (LTYPE)T6P_STRIDE;
+	const int N0 = T6PI(p, T6P_N0);
+	const int NY = T6PI(p, T6P_NY);
+	if (x >= N0 || y >= NY)
+		return;
+	const int y0W = T6PI(p, T6P_Y0);
+	const int iz0 = T6PI(p, T6P_IZ0);
+	const int inz = T6PI(p, T6P_INZ);
+	const int attX0 = T6PI(p, T6P_ATTX0);
+	const int attY0 = T6PI(p, T6P_ATTY0);
+	const int attZ0 = T6PI(p, T6P_ATTZ0);
+	const float attDx = p[T6P_ATTDX];
+	const LTYPE base = (LTYPE)x + (LTYPE)y * (LTYPE)inSx + (LTYPE)b * (LTYPE)inBS;
+	const LTYPE sN = (LTYPE)inSx * (LTYPE)inSy;
+	for (int zr = 0; zr < inz; zr++)
+		v[base + (LTYPE)zr * sN] *= CDRF_ATT(att, x, y + y0W, iz0 + zr);
 }
 
 // Batched transaxial pass of the forward projection, see cdrfTransFP. The input is nb slices, slice b at b * inBS (inSx x inSy x any).
