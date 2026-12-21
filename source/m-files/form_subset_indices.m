@@ -138,9 +138,7 @@ if options.listmode > 0 && options.subset_type < 8 && options.subsets > 1
                         options.axIndex{kk} = options.axIndex{kk}(:,index{kk});
                     end
                 else
-                    if iscell(index)
-                        index = cell2mat(index);
-                    end
+                    index = listModeFrameIndices(index);
                     options.trIndex = options.trIndex(:,index,:);
                     options.axIndex = options.axIndex(:,index,:);
                 end
@@ -174,8 +172,9 @@ if options.listmode > 0 && options.subset_type < 8 && options.subsets > 1
                         options.x{kk} = options.x{kk}(:,index{kk});
                     end
                 else
-                    if iscell(index)
-                        index = cell2mat(index);
+                    index = listModeFrameIndices(index);
+                    if size(options.x, 1) ~= 6
+                        options.x = reshape(options.x, 6, []);
                     end
                     options.x = options.x(:,index,:);
                 end
@@ -193,9 +192,7 @@ if options.listmode > 0 && options.subset_type < 8 && options.subsets > 1
                         options.TOFIndices{kk} = options.TOFIndices{kk}(index{kk});
                     end
                 else
-                    if iscell(index)
-                        index = cell2mat(index);
-                    end
+                    index = listModeFrameIndices(index);
                     options.TOFIndices = options.TOFIndices(index,:);
                 end
             else
@@ -206,15 +203,17 @@ if options.listmode > 0 && options.subset_type < 8 && options.subsets > 1
     if ~iscell(options.x) && ~spectListmodeEvents
         options.x = options.x(:);
     end
+    % The frames are concatenated one after another (cell2mat of a column cell array), also when the cell array is a row and the
+    % frames have a different number of events
     if options.useIndexBasedReconstruction && options.listmode > 0 && iscell(options.trIndex)
         for kk = 1 : options.Nt
             options.trIndex{kk} = options.trIndex{kk}(:);
             options.axIndex{kk} = options.axIndex{kk}(:);
         end
-        options.trIndex = cell2mat(options.trIndex);
-        options.axIndex = cell2mat(options.axIndex);
+        options.trIndex = cell2mat(options.trIndex(:));
+        options.axIndex = cell2mat(options.axIndex(:));
         if options.TOF_bins > 1 && iscell(options.TOFIndices)
-            options.TOFIndices = cell2mat(options.TOFIndices);
+            options.TOFIndices = cell2mat(options.TOFIndices(:));
         end
     elseif ~options.useIndexBasedReconstruction && options.listmode > 0 && iscell(options.x)
         for kk = 1 : options.Nt
@@ -225,12 +224,12 @@ if options.listmode > 0 && options.subset_type < 8 && options.subsets > 1
                 options.x{kk} = options.x{kk}(:);
             end
         end
-        options.x = cell2mat(options.x);
+        options.x = cell2mat(options.x(:));
         if spectListmodeEvents
-            options.z = cell2mat(options.z);
+            options.z = cell2mat(options.z(:));
         end
         if options.TOF_bins > 1 && iscell(options.TOFIndices)
-            options.TOFIndices = cell2mat(options.TOFIndices);
+            options.TOFIndices = cell2mat(options.TOFIndices(:));
         end
     end
     % options.y = options.y(index,:);
@@ -280,6 +279,20 @@ elseif ~options.use_raw_data && ((options.subsets > 1 && (options.subset_type ==
 else
     xy_index = uint32(0);
     z_index = uint16(0);
+end
+% Per-frame (cell) PET list-mode data that the subset reordering above did not handle (one subset) is concatenated in the same way,
+% frame after frame. The MEX files read the coordinates (or the transaxial and axial indices) and the TOF indices of all the time
+% steps from one array and locate each frame and subset with the cumulative event counts
+if options.listmode > 0 && ~options.CT && ~options.SPECT
+    if options.useIndexBasedReconstruction && iscell(options.trIndex)
+        options.trIndex = cell2mat(cellfun(@(value) value(:), options.trIndex(:), 'UniformOutput', false));
+        options.axIndex = cell2mat(cellfun(@(value) value(:), options.axIndex(:), 'UniformOutput', false));
+    elseif ~options.useIndexBasedReconstruction && iscell(options.x)
+        options.x = cell2mat(cellfun(@(value) value(:), options.x(:), 'UniformOutput', false));
+    end
+    if options.TOF_bins > 1 && isfield(options, 'TOFIndices') && iscell(options.TOFIndices)
+        options.TOFIndices = cell2mat(cellfun(@(value) value(:), options.TOFIndices(:), 'UniformOutput', false));
+    end
 end
 
 summa = zeros(options.subsets, 1, 'uint64');
@@ -353,4 +366,16 @@ end
 
 if options.sampling > 1 && ~options.use_raw_data && ~options.precompute_lor
     options.Ndist = options.Ndist / options.sampling;
+end
+
+function index = listModeFrameIndices(index)
+% The subset indices of dynamic list-mode data (index_maker) are given for each frame separately and count the events of that
+% frame only. When the events of all the frames are in one array, the events of the previous frames are added to them
+if iscell(index)
+    offset = 0;
+    for kk = 1 : numel(index)
+        index{kk} = index{kk}(:) + cast(offset, 'like', index{kk});
+        offset = offset + numel(index{kk});
+    end
+    index = cell2mat(index(:));
 end
