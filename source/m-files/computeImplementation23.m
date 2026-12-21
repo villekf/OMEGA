@@ -190,7 +190,8 @@ if options.implementation == 2
     end
     if options.use_CUDA
         if isa(options.SinM,'uint16')
-            [pz,fp, res] = CUDA_matrixfree_uint16( options.Nx, options.Ny, options.Nz, options.dx, options.dy, options.dz, options.bx, options.by, options.bz, ...
+            mexFun = str2func(cudaMexName('matrixfree_uint16'));
+            [pz,fp, res] = mexFun( options.Nx, options.Ny, options.Nz, options.dx, options.dy, options.dz, options.bx, options.by, options.bz, ...
                 z_det, x, options.nRowsD, options.verbose, options.LL, options.TOF, ... % 15
                 TOFSize, options.sigma_x, options.TOFCenter, options.TOF_bins, options.use_device, options.use_raw_data, options.use_psf, header_directory, options.vaimennus, ... % 24
                 options.normalization, pituus, options.attenuation_correction, options.normalization_correction, options.Niter, options.subsets, options.epps, options.xy_index, ...
@@ -198,7 +199,8 @@ if options.implementation == 2
                 options.x_center, options.y_center, options.z_center, options.SinDelayed, randoms, options.projector_type, n_rays, n_rays3D, ... % 42
                 options, options.SinM, partitions, options.use_64bit_atomics, options.bmin, options.bmax, options.Vmax, options.V, options.gaussK); % 21
         elseif isa(options.SinM,'uint8')
-            [pz,fp, res] = CUDA_matrixfree_uint8( options.Nx, options.Ny, options.Nz, options.dx, options.dy, options.dz, options.bx, options.by, options.bz, ...
+            mexFun = str2func(cudaMexName('matrixfree_uint8'));
+            [pz,fp, res] = mexFun( options.Nx, options.Ny, options.Nz, options.dx, options.dy, options.dz, options.bx, options.by, options.bz, ...
                 z_det, x, options.nRowsD, options.verbose, options.LL, options.TOF, ... % 15
                 TOFSize, options.sigma_x, options.TOFCenter, options.TOF_bins, options.use_device, options.use_raw_data, options.use_psf, header_directory, options.vaimennus, ... % 24
                 options.normalization, pituus, options.attenuation_correction, options.normalization_correction, options.Niter, options.subsets, options.epps, options.xy_index, ...
@@ -206,7 +208,8 @@ if options.implementation == 2
                 options.x_center, options.y_center, options.z_center, options.SinDelayed, randoms, options.projector_type, n_rays, n_rays3D, ... % 42
                 options, options.SinM, partitions, options.use_64bit_atomics, options.bmin, options.bmax, options.Vmax, options.V, options.gaussK); % 21
         else
-            [pz,fp, res] = CUDA_matrixfree( options.Nx, options.Ny, options.Nz, options.dx, options.dy, options.dz, options.bx, options.by, options.bz, ...
+            mexFun = str2func(cudaMexName('matrixfree'));
+            [pz,fp, res] = mexFun( options.Nx, options.Ny, options.Nz, options.dx, options.dy, options.dz, options.bx, options.by, options.bz, ...
                 z_det, x, options.nRowsD, options.verbose, options.LL, options.TOF, ... % 15
                 TOFSize, options.sigma_x, options.TOFCenter, options.TOF_bins, options.use_device, options.use_raw_data, options.use_psf, header_directory, options.vaimennus, ... % 24
                 options.normalization, pituus, options.attenuation_correction, options.normalization_correction, options.Niter, options.subsets, options.epps, options.xy_index, ...
@@ -215,6 +218,7 @@ if options.implementation == 2
                 options, options.SinM, partitions, options.use_64bit_atomics, options.bmin, options.bmax, options.Vmax, options.V, options.gaussK); % 21
         end
     elseif options.use_CPU
+        loadMatlabFFTW();
         [pz,fp, res] = CPU_matrixfree( options.Nx, options.Ny, options.Nz, options.dx, options.dy, options.dz, options.bx, options.by, options.bz, ...
             z_det, x, options.nRowsD, options.verbose, options.LL, options.TOF, ... % 15
             TOFSize, options.sigma_x, options.TOFCenter, options.TOF_bins, options.use_device, options.use_raw_data, options.use_psf, header_directory, options.vaimennus, ... % 24
