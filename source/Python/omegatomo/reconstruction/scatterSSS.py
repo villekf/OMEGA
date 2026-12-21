@@ -428,19 +428,15 @@ def _omegaPaths(options):
     return libdir, headerDir
 
 
-def _libName(options):
-    """Path of the OMEGA shared library for the selected backend. The SSS entry point takes its
-    data as explicit float pointers, so the measurement dtype does not select a variant here the
-    way it does for omegaMain."""
-    libdir, _ = _omegaPaths(options)
+def _libNames(options):
+    """Names (without extension) of the OMEGA shared libraries of the selected backend, in order of preference; the first usable one
+    is loaded by loadOmegaLibrary (the HIP build is preferred over the CUDA build). The SSS entry point takes its data as explicit
+    float pointers, so the measurement dtype does not select a variant here the way it does for omegaMain."""
     if getattr(options, 'useCUDA', False):
-        libN = 'CUDA_matrixfree_lib'
+        return ['HIP_matrixfree_lib', 'CUDA_matrixfree_lib']
     elif getattr(options, 'useCPU', False):
-        libN = 'CPU_matrixfree_lib'
-    else:
-        libN = 'OpenCL_matrixfree_lib'
-    ext = '.dll' if os.name == 'nt' else '.so'
-    return str(os.path.join(libdir, libN + ext))
+        return ['CPU_matrixfree_lib']
+    return ['OpenCL_matrixfree_lib']
 
 
 def sinogramRingPairs(options):
@@ -988,12 +984,10 @@ def computeRawSSS(options, image, prompts, randoms=None, tailMargin=4, eff=None)
     # ---- Call the shared C++ library ----
     # This is the same host code the MATLAB path runs (ProjectorClass::computeSSS), only the entry
     # point differs: omegaSSS in the library here, the SSS_matrixfree MEX there.
-    _, headerDir = _omegaPaths(options)
+    libdir, headerDir = _omegaPaths(options)
     headerDir = getattr(options, 'headerDir', '') or headerDir
-    libname = _libName(options)
-    from omegatomo.util.dllpath import addDLLDirectories
-    addDLLDirectories()
-    c_lib = ctypes.CDLL(libname)
+    from omegatomo.util.nativelib import loadOmegaLibrary
+    c_lib = loadOmegaLibrary(libdir, _libNames(options))
 
     imgF = np.asarray(image, dtype=np.float32).ravel('F')
     muF = mu.astype(np.float32).ravel('F')
