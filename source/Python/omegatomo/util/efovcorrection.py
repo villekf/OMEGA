@@ -204,7 +204,7 @@ def CTEFOVCorrection(options, extrapLengthTransaxial = None, extrapLengthAxial =
                     apu = apu * np.reshape(np.log(np.linspace(1, np.exp(1), apu.shape[1])), (1, -1, 1))
                     apu = np.single(options.flat) / np.exp(apu)
                 newProj[:, 0: erotus2 // 2, :] = apu
-                apu = np.tile(np.reshape(newProj[:,options.ScatterC.shape[1] + erotus2 // 2, :], (newProj.shape[0], 1, newProj.shape[2])), (1, erotus2 // 2, 1))
+                apu = np.tile(np.reshape(newProj[:,options.ScatterC.shape[1] + erotus2 // 2 - 1, :], (newProj.shape[0], 1, newProj.shape[2])), (1, erotus2 // 2, 1))
                 if weighting:
                     apu = np.log(np.single(options.flat) / apu)
                     apu = apu * np.reshape(np.log(np.linspace(np.exp(1), 1, apu.shape[1])), (1, -1, 1))
@@ -243,6 +243,7 @@ def CTEFOVCorrection(options, extrapLengthTransaxial = None, extrapLengthAxial =
                 if length is None:
                     length = _getOpt(options, 'eFOVLengthAxial')
                 if length is None:
+                    # As in MATLAB (CTEFOVCorrection.m): eFOVLength if given, otherwise 0.3 (the transaxial base stays 0.4)
                     length = 0.3 if base_length is None else base_length
                     detector, center, columns, pitch = (
                         _getOpt(options, name) for name in ('sourceToDetector', 'sourceToCRot', 'nColsD', 'dPitchY')
@@ -252,6 +253,10 @@ def CTEFOVCorrection(options, extrapLengthTransaxial = None, extrapLengthAxial =
                         far_edge = center + max(options.FOVa_x, size[0]) / 2
                         cone_scale = detector / (columns * pitch / 2)
                         coverage = far_edge / cone_scale
+                        # A negative value here means the detector's axial coverage
+                        # is already smaller than the volume, i.e. no axial
+                        # extension is needed. Clamp at zero so nAxial below cannot
+                        # go negative and shrink Nz/axial_fov.
                         length = max(0., (coverage - options.axial_fov / 2) / options.axial_fov)
                 n_axial = 2 * int(np.floor(options.Nz * length))
                 size[2] = options.axial_fov + options.axial_fov / options.Nz * n_axial
