@@ -715,8 +715,8 @@ def _check_texture_limits(self):
         Nx = np.atleast_1d(self.Nx)
         Ny = np.atleast_1d(self.Ny)
         Nz = np.atleast_1d(self.Nz)
-        # Number of subvolumes of largeDim; nChunks <= 1 means min(32, Nz)
-        nC = int(getattr(self, 'nChunks', 1))
+        # Number of subvolumes of largeDim; nChunks 0 (not set) means min(32, Nz)
+        nC = int(getattr(self, 'nChunks', 0))
         if largeDim and nC <= 1:
             nC = min(32, int(Nz[0]))
         for kk in range(nMulti + 1):

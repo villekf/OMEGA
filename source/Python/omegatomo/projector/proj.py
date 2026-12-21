@@ -230,7 +230,7 @@ class projectorClass:
     # Sinogram dimensions (Ndist, Nang, NSinos, TotSinos) of index-based data, saved by addProjector before they are collapsed
     _sinoDims = None
     scatter_components = np.array([True, True, False, False])
-    normalization_options = np.array([True, True, True, False])
+    normalization_options = np.array([True, True, True, True])
     pseudot = np.empty(0, dtype = np.uint32)
     # Set by addProjector: whether pseudot has been converted from the number of the pseudo rings to the positions of them
     pseudotPositions = False
@@ -318,7 +318,7 @@ class projectorClass:
     nBed = 1
     TOF_FWHM = 0.
     TOF_width = 0.
-    TOF_bins_used = 1
+    TOF_bins_used = 0 # 0 = resolved in addProjector: TOF_bins if TOF_bins > 1, otherwise 1 (same as MATLAB)
     span = 3
     cutoffFrequency = 1.
     normalFilterSigma = 0.25
@@ -588,7 +588,7 @@ class projectorClass:
     temporalTVsmoothing = 1e-2
     TV_use_anatomical = False
     TVtype = 1
-    tau = 0.
+    tau = 1e-8 # Tuning parameter of TV and APLS (same default as MATLAB)
     C = 1.
     SATVPhi = None # Default (None): 0 for TV types 4 and 6, 1 otherwise, resolved in addProjector
     FluxType = 1
@@ -658,6 +658,8 @@ class projectorClass:
     # nonlinear (Beer-Lambert) count model (e.g. PKMA, MBSREM, SPS). 0 means that the preconditioner is computed only once
     # from the initial image. Not used with largeDim or stochastic subsets
     curvatureRefresh = 0
+    # Projector type 6: number of entries of the per-view geometry arrays, set in transferData
+    geomViews6 = 0
     storeFP = False
     nRowsD = Ndist
     nColsD = Nang
@@ -761,10 +763,12 @@ class projectorClass:
     subset = 0
     timestep = 0
     largeDim = False
-    # Number of z-subvolumes. With largeDim the image is streamed in this many subvolumes (default 32 when left at 1). Without largeDim a value
+    # Number of z-subvolumes. With largeDim the image is streamed in this many subvolumes. Without largeDim a value
     # above 1 divides the forward projection of projector types 1 (with images), 4 and 5 into this many z-slabs (CT without PSF, CUDA, HIP and
-    # OpenCL, type 5 not with OpenCL), which can be faster for large volumes with a small change in the results. 1 = off
-    nChunks = 1
+    # OpenCL, type 5 not with OpenCL), which can be faster for large volumes with a small change in the results. 0 (default) = not set:
+    # 32 subvolumes with largeDim (at most the number of slices), no z-slabs without largeDim. With largeDim the value must otherwise
+    # be above 1. Without largeDim 0 and 1 are off
+    nChunks = 0
     loadTOF = True
     # True if the randoms/scatter term (SinDelayed) is TOF-resolved, i.e. it has the size and order of the TOF measurements.
     # Set automatically when TOF-resolved scatter data is input with corrections during reconstruction (see loadCorrections)
@@ -1269,6 +1273,9 @@ class projectorClass:
 
     def addProjector(self):
         self.projectorAdded = True
+        if self.TOF_bins_used == 0:
+            # Same as MATLAB: all TOF bins are used by default
+            self.TOF_bins_used = self.TOF_bins if self.TOF_bins > 1 else 1
         self._resolveUseImages()
         # A scalar per-layer parameter (multi-layer PET) is used for all the layers
         expandLayerParameters(self)
@@ -2775,8 +2782,12 @@ class projectorClass:
                 raise ValueError('Anatomical weighting for TV (TV_use_anatomical) is not supported with largeDim!')
             if self.NLM and self.NLM_use_anatomical:
                 raise ValueError('Anatomical weighting for NLM (NLM_use_anatomical) is not supported with largeDims!')
-            if self.maskBP.ndim == 3 and self.maskBP.shape[2] > 1:
+            # Counts the elements, so that a 3D mask given as a vector is rejected too
+            if np.asarray(self.maskBP).size > int(np.asarray(self.Nx).flat[0]) * int(np.asarray(self.Ny).flat[0]):
                 raise ValueError('A 3D backprojection/prior mask is not supported with largeDim! Use a 2D (transaxial) mask instead.')
+            # largeDim always needs at least two subvolumes (0 = not set uses 32)
+            if int(np.asarray(self.nChunks).flat[0]) == 1:
+                raise ValueError('largeDim needs at least two subvolumes: set options.nChunks above 1, or leave it unset (0) for 32 subvolumes!')
             # The FISTA acceleration stores the previous iterate, but with largeDim the image is processed in chunks
             if self.FISTA_acceleration:
                 raise ValueError('FISTA acceleration (FISTA_acceleration) is not supported with largeDim!')
@@ -3370,8 +3381,18 @@ class projectorClass:
                 # dimensions. Keep shifted low/high slabs asymmetric so their
                 # shared boundary remains aligned with the centered fine slab.
                 legacyEFOV = getattr(self, 'legacyEFOV', False)
+                # As in MATLAB's setUpCorrections: projector type 6 and the
+                # legacy EFOV give the side volumes exactly the coarse voxel
+                # size (one shared coarse lattice; the side lengths are rounded
+                # up to whole coarse voxels for type 6 and to the nearest whole
+                # number for the legacy EFOV). The other projectors keep the
+                # requested side lengths and use the nearest whole number of
+                # coarse voxels, so the voxel size of a side volume is its
+                # length divided by that number.
+                type6MultiRes = self.projector_type == 6
+                coarseSlabSpacing = type6MultiRes or legacyEFOV
                 def slab_voxels(length, spacing):
-                    if legacyEFOV:
+                    if legacyEFOV or not coarseSlabSpacing:
                         return int(matlabRound(length / spacing))
                     return sideVoxels(length, spacing)
                 NxM = max(1, int(matlabRound(self.NxOrig * self.multiResolutionScale)))
@@ -3397,7 +3418,8 @@ class projectorClass:
                         self.axial_fov = self.axialFOVOrig
                         self.Nz = self.NzOrig
                     else:
-                        zLowFOV, zHighFOV = (count * dzM for count in zSideCounts)
+                        if coarseSlabSpacing:
+                            zLowFOV, zHighFOV = (count * dzM for count in zSideCounts)
                         sideLowFOV[2], sideHighFOV[2] = zLowFOV, zHighFOV
                 if self.transaxialEFOV:
                     xLowFOV = (self.FOVa_x - self.FOVxOrig) / 2 - self.eFOVShift[0]
@@ -3418,14 +3440,15 @@ class projectorClass:
                         self.FOVa_x = self.FOVxOrig
                         self.FOVa_y = self.FOVyOrig
                     else:
-                        xLowFOV, xHighFOV, yLowFOV, yHighFOV = (
-                            sideCounts[0] * dxM, sideCounts[1] * dxM,
-                            sideCounts[2] * dyM, sideCounts[3] * dyM,
-                        )
+                        if coarseSlabSpacing:
+                            xLowFOV, xHighFOV, yLowFOV, yHighFOV = (
+                                sideCounts[0] * dxM, sideCounts[1] * dxM,
+                                sideCounts[2] * dyM, sideCounts[3] * dyM,
+                            )
                         sideLowFOV[:2] = (xLowFOV, yLowFOV)
                         sideHighFOV[:2] = (xHighFOV, yHighFOV)
 
-                if not legacyEFOV and (self.axialEFOV or self.transaxialEFOV):
+                if type6MultiRes and not legacyEFOV and (self.axialEFOV or self.transaxialEFOV):
                     # Extend each requested outer edge only by the amount
                     # needed to finish a coarse voxel; retain the independent
                     # low/high SPECT shifts in the packed volume origins.
@@ -3473,6 +3496,9 @@ class projectorClass:
                     self.maskPrior = np.ones((int(self.Nx), int(self.Ny)), dtype=np.uint8)
                     if self.useMaskBP and self.maskBP.size > 1:
                         self.maskPrior += 1 - self.maskBP
+                    # Plain ints (the C struct fields are uint32). Nx/Ny/Nz may still be Python
+                    # ints here (they are converted to arrays later in addProjector) or already
+                    # arrays (repeated calls), so take the first element in either case.
                     self.NxPrior = int(np.asarray(self.Nx).ravel()[0])
                     self.NyPrior = int(np.asarray(self.Ny).ravel()[0])
                     self.NzPrior = int(np.asarray(self.Nz).ravel()[0])
@@ -3492,15 +3518,18 @@ class projectorClass:
                         NxM3, NxM4 = sideCounts[0], sideCounts[1]
                         FOVxM5 = FOVxM6 = self.FOVxOrig
                         NxM5 = NxM6 = NxM
-                        # The full-y transaxial slabs must use the same union of
-                        # the coarse central slab and the two shifted side slabs
-                        # as MATLAB type 6. Rounding FOVa_y/dyM directly can
-                        # lose one voxel when the shifted sides each round up.
-                        if legacyEFOV or self.projector_type == 6:
+                        # With the coarse lattice the full-y transaxial slabs
+                        # are the union of the coarse central slab and the two
+                        # shifted side slabs, as in MATLAB. Rounding
+                        # FOVa_y/dyM directly can lose one voxel when the
+                        # shifted sides each round up. Otherwise they span the
+                        # requested y FOV, as in MATLAB.
+                        if coarseSlabSpacing:
                             NyM3 = NyM4 = NyM + sideCounts[2] + sideCounts[3]
+                            FOVyM3 = FOVyM4 = NyM3 * dyM
                         else:
-                            NyM3 = NyM4 = sideVoxels(self.FOVa_y, dyM)
-                        FOVyM3 = FOVyM4 = NyM3 * dyM
+                            FOVyM3 = FOVyM4 = self.FOVa_y
+                            NyM3 = NyM4 = int(matlabRound(FOVyM3 / dyM))
                         FOVyM5, FOVyM6 = yLowFOV, yHighFOV
                         NyM5, NyM6 = sideCounts[2], sideCounts[3]
 
@@ -3514,10 +3543,17 @@ class projectorClass:
                                                   FOVyM3, FOVyM4, FOVyM5, FOVyM6], dtype=np.float32)
                         self.Ny = np.asarray([NyM0, NyM1, NyM2,
                                               NyM3, NyM4, NyM5, NyM6], dtype=np.uint32)
-                        self.axial_fov = np.asarray([FOVzM0, FOVzM1, FOVzM2] + [self.axialFOVOrig + FOVzM1 + FOVzM2] * 4, dtype=np.float32)
-                        # The four transverse slabs cover the complete axial FOV.
-                        self.axial_fov[3:] = np.float32(self.axial_fov[0] + self.axial_fov[1] + self.axial_fov[2])
-                        NzMFull = int(matlabRound(self.axial_fov[3] / dzM))
+                        if coarseSlabSpacing:
+                            self.axial_fov = np.asarray([FOVzM0, FOVzM1, FOVzM2] + [self.axialFOVOrig + FOVzM1 + FOVzM2] * 4, dtype=np.float32)
+                            # The four transverse slabs cover the complete axial FOV.
+                            self.axial_fov[3:] = np.float32(self.axial_fov[0] + self.axial_fov[1] + self.axial_fov[2])
+                            NzMFull = int(matlabRound(self.axial_fov[3] / dzM))
+                        else:
+                            # As in MATLAB: the four transverse slabs span the
+                            # requested axial FOV.
+                            FOVzMFull = float(np.asarray(self.axial_fov).reshape(-1)[0])
+                            NzMFull = int(matlabRound(FOVzMFull / dzM))
+                            self.axial_fov = np.asarray([FOVzM0, FOVzM1, FOVzM2] + [FOVzMFull] * 4, dtype=np.float32)
                         self.Nz = np.asarray([NzM0, NzM1, NzM2] + [NzMFull] * 4, dtype=np.uint32)
                     elif self.transaxialEFOV:
                         self.nMultiVolumes = 4
@@ -3562,6 +3598,8 @@ class projectorClass:
                     self.NyPrior = self.Ny[0].item()
                     self.NzPrior = self.Nz[0].item()
             else:
+                # The regularization is not computed in the extended region: the prior region starts at eFOVCropStart
+                # (the shifted crop) and spans the original NxOrig/NyOrig/NzOrig voxels, as in MATLAB setUpCorrections.m
                 NxE = int(np.asarray(self.Nx).ravel()[0])
                 NyE = int(np.asarray(self.Ny).ravel()[0])
                 NzE = int(np.asarray(self.Nz).ravel()[0])
@@ -3718,9 +3756,9 @@ class projectorClass:
     @property
     def _TVweight(self):
         # Anatomical TV weight options.T. The class-level T is the transpose (backprojection) operator method,
-        # so only a numeric value set on the instance (as in the main files) is used; 0.5 otherwise
-        T = self.__dict__.get('T', 0.5)
-        return 0.5 if callable(T) else T
+        # so only a numeric value set on the instance (as in the main files) is used; 0.01 otherwise (same as MATLAB)
+        T = self.__dict__.get('T', 0.01)
+        return 0.01 if callable(T) else T
         
     
     def __imul__(self, B):
@@ -4107,6 +4145,8 @@ class projectorClass:
             ('CDRFCoeffs6', ctypes.POINTER(ctypes.c_float)),
             ('CDRFOnTheFly', ctypes.c_bool),
             ('type6Cache', ctypes.c_float),
+            ('type6AttenuationMode', ctypes.c_int32),
+            ('type6RotationCompensation', ctypes.c_bool),
             ('cdrfModel6', ctypes.c_uint32),
             ('bpRot6', ctypes.c_uint32),
             ('radiusPerProj', ctypes.POINTER(ctypes.c_float)),
@@ -4120,4 +4160,5 @@ class projectorClass:
             ('PWLSElectronicNoise', ctypes.c_float),
             ('curvatureRefresh', ctypes.c_uint32),
             ('sizeMaskBP', ctypes.c_uint64),
+            ('geomViews6', ctypes.c_int64),
         ]
