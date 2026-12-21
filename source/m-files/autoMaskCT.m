@@ -137,7 +137,9 @@ function res = autoMaskCT(options, varargin)
 %           1 = voxel is reconstructed
 %           maskFP = uint8 ray mask, nRowsD x nColsD x nProjections, 1 = ray
 %           is kept (empty if computeMaskFP is false)
-%           bbox = 1-based inclusive [ix0 ix1 iy0 iy1 iz0 iz1] of the mask
+%           bbox = 1-based inclusive [ix0 ix1 iy0 iy1 iz0 iz1] of the mask.
+%           With a transaxial mask (mask3D false) the axial range is that of
+%           the 3D mask the transaxial mask was made from
 %           info = Struct with threshold, airLevel, airSigma, airFraction,
 %           keptFraction, keptFraction2D, mask3D (the resolved value), coarseDims, detDilation, subsets,
 %           viewStep, carveViews, airModel (the model that produced the
@@ -701,12 +703,9 @@ if P.mask3D
 else
     vx = any(kc2, 2);
     vy = any(kc2, 1);
-    if anyKept
-        bz = [1 N(3)];
-    else
-        bz = [0 0];
-    end
-    bbox = [boxRange(vx(pos{1}), []), boxRange(vy(pos{2}), []), bz];
+    % the axial range is that of the 3D mask the transaxial mask was made from (cropToMask can crop axially)
+    vz = any(any(kc, 1), 2);
+    bbox = [boxRange(vx(pos{1}), []), boxRange(vy(pos{2}), []), boxRange(vz(pos{3}), [])];
 end
 if ~anyKept
     warning('autoMaskCT: the mask is empty (no voxel kept).')
@@ -1266,13 +1265,13 @@ end
 
 
 %% ------------------------------------------------------------------------
-% Mask cache: signature, save and load. MASK_VERSION (the 2 in maskSignature) is raised whenever the algorithm changes: a
+% Mask cache: signature, save and load. MASK_VERSION (the 3 in maskSignature) is raised whenever the algorithm changes: a
 % cache file of another version is refused.
 function sig = maskSignature(options, P)
 % Signature of a mask calculation: a struct of strings and numbers. All values are stored as text (numbers with 17 digits, arrays
 % as class, size and two checksums, a plain and an index-weighted sum in double) so that the comparison is exact and portable.
 sig = struct();
-sig.version = '2';
+sig.version = '3';
 sig.kind = 'autoMaskCT';
 pn = fieldnames(P);
 for kk = 1 : numel(pn)
