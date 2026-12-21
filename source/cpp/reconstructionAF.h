@@ -154,6 +154,7 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 
 
 	if (MethodList.COSEM || MethodList.ACOSEM || MethodList.OSLCOSEM > 0 || MethodList.ECOSEM) {
+		// Complete data
 		vec.C_co.resize(inputScalars.Nt);
 		vec.C_coSum.resize(inputScalars.Nt);
 		for (uint32_t tt = 0; tt < inputScalars.Nt; tt++) {
@@ -249,10 +250,16 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 	// The CT OSEM-type subset sensitivities are backprojections of measured data.
 	const bool sensCTDataPerTimestep = inputScalars.CT && (MethodList.OSEM || MethodList.ROSEM || MethodList.OSLOSEM || MethodList.ROSEMMAP);
 	const bool frameSpecificOperator = sensAttenPerTimestep || sensCorrVectorPerTimestep || sensNormPerTimestep || sensGeomPerTimestep || frameProjectionMask;
+	// List-mode data without a precomputed sensitivity image: the sensitivity image (Summ) and D are backprojections of ones over the
+	// events of the frame, and the frames have different events, so both differ per frame
+	const bool sensListmodeEventsPerTimestep = inputScalars.listmode > 0 && !inputScalars.computeSensImag;
 	inputScalars.sensPerTimestep = inputScalars.Nt > 1U && !sensListmodePrecomputeOnly &&
-		(frameSpecificOperator || frameSpecificSPECTSensitivity || sensCTDataPerTimestep);
+		(frameSpecificOperator || frameSpecificSPECTSensitivity || sensCTDataPerTimestep || sensListmodeEventsPerTimestep);
+	// The full sensitivity image D is computed for every timestep only when the frame-specific operator (attenuation, scatter/corrVector,
+	// normalization, geometry or forward projection mask), the SPECT list-mode sensitivity or the list-mode events (without a precomputed
+	// sensitivity image) differ per frame. The CT data term is deliberately excluded, because D does not depend on the data
 	inputScalars.DPerTimestep = inputScalars.Nt > 1U && !inputScalars.largeDim && !sensListmodePrecomputeOnly &&
-		(frameSpecificOperator || frameSpecificSPECTSensitivity);
+		(frameSpecificOperator || frameSpecificSPECTSensitivity || sensListmodeEventsPerTimestep);
 
 	// For the sensitivity-image-needed memory check below: with a shared sensitivity image the memory
 	// footprint is unchanged from the Nt == 1 case (one slot reused by every timestep); with per-timestep
@@ -350,12 +357,12 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 		E = af::constant(1.f, inputScalars.kokoTOF, 1);
 
 	inputScalars.subsetsUsed = inputScalars.subsets;
-	// The number of image subvolumes of largeDim is independent of the number of measurement subsets. The value 1 (not set) uses 32 subvolumes
+	// The number of image subvolumes of largeDim is independent of the number of measurement subsets. The value 0 (not set) uses 32 subvolumes
 	// (at most one for each slice). Every later use reads the resolved value
 	inputScalars.nSlabFP = 0U;
 	inputScalars.slabPrior = false;
 	if (inputScalars.largeDim) {
-		if (inputScalars.nChunks <= 1U)
+		if (inputScalars.nChunks == 0U)
 			inputScalars.nChunks = std::min<uint32_t>(32U, inputScalars.Nz[0]);
 	}
 	else {
@@ -682,6 +689,16 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 		// instead of the length of the whole ray
 		if (!inputScalars.CT && !inputScalars.useTotLength) {
 			mexPrint("useTotLength = false is not supported with largeDim for PET and SPECT data!\n");
+			return -1;
+		}
+		// largeDim always needs at least two subvolumes; an explicit nChunks of 1, or an image of one slice, is rejected
+		if (inputScalars.nChunks < 2U) {
+			mexPrint("largeDim needs at least two subvolumes: set options.nChunks above 1, or leave it unset (0) for 32 subvolumes. The image must also have at least two slices!\n");
+			return -1;
+		}
+		// A 3D backprojection/prior mask is read with the slice indices of the subvolume, i.e. the wrong slices (2D masks are fine)
+		if ((inputScalars.maskBP || inputScalars.maskPriorOnly) && inputScalars.maskBPZ > 1U) {
+			mexPrint("A 3D backprojection/prior mask is not supported with largeDim! Use a 2D (transaxial) mask instead.\n");
 			return -1;
 		}
 		if (inputScalars.Nz[0] / inputScalars.nChunks == 0U) {
@@ -1931,6 +1948,9 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                             return - 1;
                         }
                     }
+                    // The type-6 projection is a 3-D array (nRowsD x nColsD x views), M is a vector
+                    if (inputScalars.projector_type == 6)
+                        oneInput = af::flat(oneInput);
                     w_vec.M[timestep][ll] += oneInput;
                     if (DEBUG) {
                         mexPrintBase("w_vec.M[timestep][ll] = %f\n", af::sum<float>(w_vec.M[timestep][ll]));
@@ -2313,7 +2333,7 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                 const int64_t uu = inputScalars.projector_type == 6
                     ? pituus[indD] - pituus[tt * inputScalars.subsets]
                     : 0;
-                uint32_t timestepData = tt; // Streamed largeDim data uses slot 0.
+                uint32_t timestepData = tt; // Data is indexed by timestepData. Streamed largeDim data uses slot 0.
 
                 // Sensitivity image slot for this timestep, and whether this (subset, timestep) pass is
                 // the one that should actually (re)compute it. With a shared sensitivity image (the
@@ -2735,7 +2755,15 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                             return -1;
                         fProj.eval();
                         fProj = af::flat(fProj);
-                        fProj = af::select(fProj < inputScalars.epps, inputScalars.epps, fProj);
+                        // The floor only guards the divisions of the measurements by the forward projection (EM/Poisson family). The
+                        // least-squares and primal-dual algorithms form a residual with signed projections, which the floor would destroy
+                        const bool divideByFP = MethodList.OSEM || MethodList.MRAMLA || MethodList.RAMLA || MethodList.ROSEM || MethodList.RBI || MethodList.DRAMA ||
+                            MethodList.COSEM || MethodList.ECOSEM || MethodList.ACOSEM || MethodList.OSLCOSEM > 0 || MethodList.OSLOSEM || MethodList.ROSEMMAP ||
+                            MethodList.RBIOSL || MethodList.MBSREM || MethodList.BSREM || MethodList.PKMA || MethodList.SPS || MethodList.SAGA;
+                        const bool residualForm = MethodList.LSQR || MethodList.CGLS || MethodList.BB || MethodList.SART || MethodList.POCS || MethodList.CPType ||
+                            MethodList.PDHG || MethodList.PDDY || MethodList.PDHGKL || MethodList.PDHGL1 || MethodList.FISTA || MethodList.FISTAL1;
+                        if (divideByFP || !residualForm)
+                            fProj = af::select(fProj < inputScalars.epps, inputScalars.epps, fProj);
                         if (inputScalars.storeFP) {
                             fProj.eval();
                             FPEstimates[iter][osa_iter + tt * inputScalars.subsets].resize(fProj.elements());
@@ -2999,7 +3027,7 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                                 vec.im_os[tt][0] = vec.im_os[tt][0](af::seq(inputScalars.lDimStruct.startPr[ii], af::end));
                         }
                         status = computeOSEstimates(vec, w_vec, MethodList, iter, osa_iter, inputScalars, length, break_iter,
-                            pituus, g, proj, mData[0], m_size, compute_norm_matrix, 0, inputScalars.largeDim, ii);
+                            pituus, g, proj, mData[0], m_size, compute_norm_matrix, 0, inputScalars.largeDim, ii, atten);
                         if (status != 0)
                             return -1;
                         if (inputScalars.enforcePositivity && inputScalars.subsetsUsed > 1 && !MethodList.CPType) {
@@ -3087,7 +3115,7 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                             }
                         }
                         status = computeOSEstimates(vec, w_vec, MethodList, iter, osa_iter, inputScalars, length, break_iter,
-                            pituus, g, proj, mData[0], m_size, compute_norm_matrix, 1);
+                            pituus, g, proj, mData[0], m_size, compute_norm_matrix, 1, false, 0, atten);
                         if (status != 0)
                             return -1;
                         for (int ii = 1; ii <= inputScalars.nMultiVolumes; ii++) {
@@ -3137,7 +3165,7 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
 
             if (!inputScalars.largeDim) {
                 // Update estimate for subset-based algorithms
-                status = computeOSEstimates(vec, w_vec, MethodList, iter, osa_iter, inputScalars, length, break_iter, pituus, g, proj, mData[subIter], m_size, compute_norm_matrix);
+                status = computeOSEstimates(vec, w_vec, MethodList, iter, osa_iter, inputScalars, length, break_iter, pituus, g, proj, mData[subIter], m_size, compute_norm_matrix, 0, false, 0, atten);
                 if (status != 0) return -1;
 
                 // Enforce positivity if applicable (all timesteps)
@@ -3241,6 +3269,7 @@ int reconstructionAF(const float* z_det, const float* x, const F* Sin, const R* 
                 mexPrintBase("Iteration %d complete\n", iter + 1u);
             mexEval();
         }
+        // No per-iteration deviceGC: ArrayFire frees its cached buffers when an allocation needs them, and per-iteration GC cost up to ~0.2 ms (CUDA) / 0.8 ms (OpenCL) per iteration in benchmarks (2026-11)
         if (break_iter)
             break;
     } // End main loop
