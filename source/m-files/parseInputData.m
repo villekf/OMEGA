@@ -10,8 +10,11 @@ elseif isfield(options,'Nt') && options.Nt > 1
 else
     partitions = options.partitions;
 end
+% The measurement data can be empty when only the corrections are reordered (e.g. the projectorClass initCorrections),
+% in which case the measurement data reordering is skipped
+hasSinM = isfield(options, 'SinM') && ~isempty(options.SinM) && ~(iscell(options.SinM) && all(cellfun(@isempty, options.SinM)));
 if options.subsets > 1 && options.subset_type > 0
-    if ~options.largeDim
+    if ~options.largeDim && hasSinM
         if partitions > 1
             for ff = 1 : partitions
                 if ~options.use_raw_data
