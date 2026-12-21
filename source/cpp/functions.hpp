@@ -514,6 +514,17 @@ inline bool prepareMaskBPType6(const scalarStruct& inputScalars, Weighting& w_ve
 	return true;
 }
 
+// Euclidean norm of an array, returned as float. The ArrayFire CPU backend accumulates af::norm serially in float32, which for
+// long arrays (for example a 2e7-element sinogram) gives a norm that is up to about 1 % too small. In the CPU build the
+// accumulation is therefore done in double precision. In the other builds this is exactly af::norm.
+inline float normAcc(const af::array& x) {
+#ifdef CPU
+	return static_cast<float>(af::norm(x.as(f64)));
+#else
+	return af::norm(x);
+#endif
+}
+
 inline bool hasPackedSpectMaskBP(const scalarStruct& inputScalars) {
 	return inputScalars.SPECT && inputScalars.FPType <= 2 && inputScalars.BPType <= 2 &&
 		(inputScalars.FPType == 2 || inputScalars.BPType == 2) &&
@@ -1950,8 +1961,8 @@ inline int forwardProjectionAFOpenCL(AF_im_vectors& vec, scalarStruct& inputScal
 		largeDimLast(inputScalars, proj);
 		vec.im_os[timestep][0].unlock();
 		delete imMem;
-		outputFP.unlock();
-		return status;
+		// Unlocks the output and applies the square-root offset weights when they are used
+		return finishFP();
 	}
 #endif
 #if defined(CUDA) || defined(HIP) || defined(OPENCL)
@@ -2280,6 +2291,7 @@ inline int bindPriorInput(const af::array& im, const scalarStruct& inputScalars,
 		const size_t originalRegionZ = proj.region[2];
 		int status = CL_SUCCESS;
 		if (inputScalars.largeDim) {
+			// The largeDim subvolume must match the predetermined (padded) size
 			proj.region[2] = priorDepth;
 			proj.d_inputI = cl::Image3D(proj.CLContext, CL_MEM_READ_ONLY, proj.format,
 				proj.region[0], proj.region[1], proj.region[2], 0, 0, NULL, &status);
@@ -2408,6 +2420,8 @@ inline int RDPAF(af::array& grad, const af::array& im, const scalarStruct& input
 			if (!proj.RDPRefPersistent) {
 				refLocked = true;
 				const auto reference = transferAF(RDPref);
+				// The reference image is a full volume (it was created with depth 1 before, so every slice read the reference's first
+				// slice) and has its own array so it does not overwrite imArray of the FPType 5 copy
 				status = proj.transferTex(inputScalars, reference, true, inputScalars.Nz[0]);
 			}
 #elif defined(METAL)
@@ -2874,11 +2888,15 @@ inline int rotateCustomAF(af::array& imrot, const af::array& im, const scalarStr
 			AFDEVBUFF_t input = transferAF(im);
 			status = proj.transferRotTex(inputScalars, input, win, texSlot);
 			im.unlock();
-			if (status != 0)
+			if (status != 0) {
+				proj.type6Error = true;
 				return -1;
+			}
 #elif defined(OPENCL)
-			if (proj.ensureRotImage(win, texSlot) != 0)
+			if (proj.ensureRotImage(win, texSlot) != 0) {
+				proj.type6Error = true;
 				return -1;
+			}
 			const cl::detail::size_t_array rotOrigin = { { static_cast<::size_t>(win.srcX), static_cast<::size_t>(win.srcY), static_cast<::size_t>(win.srcZ) } };
 			const cl::detail::size_t_array rotRegion = { { static_cast<::size_t>(win.srcNxB), static_cast<::size_t>(win.srcNy), static_cast<::size_t>(win.srcNz) } };
 			status = proj.CLCommandQueue[0].enqueueCopyBufferToImage(cl::Buffer(*im.device<cl_mem>(), true), proj.d_rotI[texSlot], 0, rotOrigin, rotRegion);
@@ -3119,6 +3137,7 @@ inline void rotateAccumulateType6(af::array& output, const af::array& im, const 
     const float angleRad = angleDeg * static_cast<float>(M_PI) / 180.f;
     if (static_cast<int64_t>(output.elements()) != static_cast<int64_t>(win.outNxW > 0 ? win.outNxW : win.outNx) * win.outNy * win.outNz) {
         mexPrint("The rotation accumulates into an array of the wrong size");
+        proj.type6Error = true;
         return;
     }
     rotateCustomAF(output, im, inputScalars, proj, angleRad, offX, offY, win, ii, 0, true, true);
@@ -3411,6 +3430,8 @@ typedef struct PSFType6_ {
     bool fused = false;
     int firstPlane = 0;
     int radius = 0;
+    // The largest radius that the shared-memory kernels handle (ProjectorClass::cdrfRMax of the projector in use)
+    int rMax = 48;
 } PSFType6;
 
 // The attenuation that the axial kernel applies to a region of the grid (N0 x N1 x N2), from an array that may be larger than the
@@ -3458,7 +3479,8 @@ constexpr int64_t type6WeightsThreshold = 1000000;
 
 // The attenuation of one batch of views (the views k0 ... k0 + nb - 1 of the call that starts at projection uu and has length views): the
 // accumulated attenuation of every group (acc) and where the volumes read it (refs[view][volume], whose arr point to acc). sig is what the
-// arrays depend on (see attBatchSigType6), which is compared before they are reused
+// arrays depend on (see attBatchSigType6), which is compared before they are reused. inCache is set when the cache holds the batch, persistent
+// when it is in the persistent tier of the cache (see AttCacheType6). The arrays of a batch that the cache holds are never written to
 typedef struct AttBatchType6_ {
 	int64_t uu = 0, length = 0, k0 = 0;
 	int nb = 0;
@@ -3466,6 +3488,8 @@ typedef struct AttBatchType6_ {
 	std::vector<af::array> acc;
 	std::vector<std::vector<AttRefType6>> refs;
 	int64_t bytes = 0;
+	bool persistent = false;
+	bool inCache = false;
 } AttBatchType6;
 
 // The cache of a ProjectorClass (ProjectorClass::type6AttCache), so that it is released with the projector, which exists for one reconstruction
@@ -3485,9 +3509,19 @@ typedef struct AttCacheType6_ {
 	// The attenuation sources of the volume-by-volume projector (a volume each, the volume ii of the map f is volSrc[f * (nMultiVolumes + 1) + ii]), and their keys
 	std::vector<std::vector<double>> volKey;
 	std::vector<af::array> volSrc;
-	// The attenuation of the batches of views that the forward projection of the latest subset made, and the bytes of the arrays
+	// The attenuation of the batches of views that the forward projections made and kept, in two tiers (the arrays are a function of the geometry of
+	// the views, the map and its frame only, see attBatchSigType6). The persistent batches stay in the cache from one call to the next, so that the
+	// attenuation of a subset is made once for the whole reconstruction instead of once for every iteration: they are kept within persistBudget bytes
+	// (persistBytes of them used), which is fixed (half of attBudgetType6) when it is first needed, persistBudget < 0 meaning that it is not yet, and is
+	// dropped together with the batches when the source of a map is replaced. The transient batches are those that the forward projection of the latest
+	// subset made after that for the backprojection of the same subset (the next forward projection drops them), batchBytes bytes of them, within the rest of
+	// the budget (transientBudget, the budget of the latest forward projection). The forward projection takes a batch of either tier that matches (there is
+	// nothing to launch then), the backprojection too, and removes it only if it is transient
 	std::vector<std::shared_ptr<AttBatchType6>> batches;
 	int64_t batchBytes = 0;
+	int64_t persistBytes = 0;
+	int64_t persistBudget = -1;
+	int64_t transientBudget = 0;
 } AttCacheType6;
 
 inline AttCacheType6& attCacheType6(ProjectorClass& proj) {
@@ -3545,16 +3579,20 @@ inline int64_t attBudgetType6(ProjectorClass& proj, const scalarStruct& inputSca
     const double mib = inputScalars.type6Cache;
     if (mib >= 0.)
         return static_cast<int64_t>((std::min)(mib * 1048576., static_cast<double>(proj.getGlobalMem())));
-	int64_t avail = proj.getGlobalMem();
+	// On OpenCL, Metal and CPU only the total device memory is known, not the free memory (other buffers and the images of the reconstruction
+	// already occupy part of it), so the budget is a smaller fraction of it: 0.4 of the total. On CUDA and HIP the free memory (plus the
+	// ArrayFire memory that is allocated but not locked) is known and half of it is used
+	int64_t budget = static_cast<int64_t>(0.4 * static_cast<double>(proj.getGlobalMem()));
 #if defined(CUDA) || defined(HIP)
 	size_t memFree = 0ULL, memTotal = 0ULL;
 	if (cuMemGetInfo(&memFree, &memTotal) == 0) {
 		size_t allocBytes = 0, allocBuffers = 0, lockBytes = 0, lockBuffers = 0;
 		af::deviceMemInfo(&allocBytes, &allocBuffers, &lockBytes, &lockBuffers);
-		avail = static_cast<int64_t>(memFree) + static_cast<int64_t>(allocBytes > lockBytes ? allocBytes - lockBytes : 0);
+		const int64_t avail = static_cast<int64_t>(memFree) + static_cast<int64_t>(allocBytes > lockBytes ? allocBytes - lockBytes : 0);
+		budget = avail / 2;
 	}
 #endif
-    return (std::max<int64_t>)(0, (std::min<int64_t>)(avail / 2, 13LL << 30));
+    return (std::max<int64_t>)(0, (std::min<int64_t>)(budget, 13LL << 30));
 }
 
 
@@ -3585,6 +3623,43 @@ inline int type6BatchSize() {
         return b;
     }();
     return batch;
+}
+
+// Switches of the forward projection of the fused pipeline, read once like TYPE6_BATCH (a variable that is not set or is empty gives the default of
+// the switch; otherwise 0 is off and any other value is on):
+// TYPE6_ATT_PREPASS (default on): 1 = the attenuation of the forward projection is applied to the rotated region once per element by a kernel of its own
+// (cdrfAttenuate and cdrfAttenuateB) before the axial pass, which is then launched without the attenuation; 0 = the previous behaviour, where
+// the axial kernels multiply every element they load by the attenuation (about 1 + 2 * rg / 32 times per element with the tiled kernels, once
+// per tap with cdrfAxialDirect). Both give the same projections.
+// TYPE6_ATT_PERSIST (default off, the previous per-subset behaviour): 1 = the attenuation of the batches of views is kept from one call to the next
+// (a persistent tier of the attenuation cache, see AttCacheType6) within half of the type6Cache budget, which trades device memory (several GB)
+// for a few percent of the time; 0 or not set = only the batches of the latest subset are kept
+inline bool type6EnvFlag(const char* name, bool defaultOn = true) {
+    bool on = defaultOn;
+#ifdef _WIN32
+    char* val = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&val, &len, name) == 0 && val != nullptr) {
+        if (val[0] != '\0')
+            on = std::strtol(val, nullptr, 10) != 0;
+        free(val);
+    }
+#else
+    const char* val = std::getenv(name);
+    if (val != nullptr && val[0] != '\0')
+        on = std::strtol(val, nullptr, 10) != 0;
+#endif
+    return on;
+}
+
+inline bool type6AttPrepass() {
+    static const bool on = type6EnvFlag("TYPE6_ATT_PREPASS");
+    return on;
+}
+
+inline bool type6AttPersist() {
+    static const bool on = type6EnvFlag("TYPE6_ATT_PERSIST", false);
+    return on;
 }
 
 // The largest number of elements that one of the stacked arrays of a batch of views may have (the kernels index them with 32 bits and
@@ -3646,7 +3721,7 @@ typedef struct GridType6_ {
     // Whether the projection of the grid is on the detector lattice or has to be resampled onto it
     bool resample = false;
     // The variance (voxels^2) that the rotation of the view adds transaxially (rotVarType6, plus that of the resampling onto the detector
-    // with resample), which the transaxial response is narrowed by. Negative: the constant sigmaCoeff^2 of before (TYPE6_ROTCOMP=0, Metal)
+    // with resample), which the transaxial response is narrowed by. Negative: the constant sigmaCoeff^2 of before (type6RotationCompensation = false, Metal)
     float rotVar = -1.f;
 } GridType6;
 
@@ -3682,7 +3757,7 @@ inline GridType6 gridType6(const Weighting& w_vec, const scalarStruct& inputScal
         grid.axisX = (cx - (inputScalars.bx[ii] + .5f * static_cast<float>(inputScalars.Nx[ii]) * inputScalars.dx[ii])) / inputScalars.dx[ii];
         grid.axisY = (cy - (inputScalars.by[ii] + .5f * static_cast<float>(inputScalars.Ny[ii]) * inputScalars.dy[ii])) / inputScalars.dy[ii];
     }
-    if (type6RotComp()) {
+    if (inputScalars.type6RotationCompensation) {
         // The transaxial variance of the interpolation of the rotation of this view (see rotVarType6), with the very values that the rotation
         // kernel is given (type6PutRotation, rotateCustomAF): the rotation by -swivel, the offsets of offsetsFPType6, the volume rotated
         // into the grid. The backprojection and the sensitivity image use the same grid, so the response of the two directions stays the same
@@ -4044,7 +4119,7 @@ inline PSFType6 psfHelperType6(const Weighting& w_vec, const scalarStruct& input
 // The precomputed bank is sampled at the voxel size of the main volume and can only be shifted by an
 // integer number of voxels, so it is not applicable to the multi-resolution volumes. Those always use
 // the on-the-fly response, which the setup makes sure is available
-inline PSFType6 getPSFType6(const Weighting& w_vec, const scalarStruct& inputScalars, const GridType6& grid, const int64_t u1, const int ii = 0) {
+inline PSFType6 getPSFType6(const Weighting& w_vec, const scalarStruct& inputScalars, const GridType6& grid, const int64_t u1, const int ii, const int rMax) {
     // The same goes for a grid that is not the volume itself, that is an off-centre main volume, which is
     // rotated into an axis-centered grid as well
     if (onTheFlyPSFType6(inputScalars, ii)) {
@@ -4052,6 +4127,7 @@ inline PSFType6 getPSFType6(const Weighting& w_vec, const scalarStruct& inputSca
         const bool fused = type6FusedAllowed(inputScalars, ii);
         PSFType6 psf = psfHelperType6(w_vec, inputScalars, grid, ii, !fused);
         psf.fused = fused;
+        psf.rMax = rMax;
         return psf;
     }
     /* w_vec.distInt[u1] interpretation
@@ -4065,6 +4141,7 @@ inline PSFType6 getPSFType6(const Weighting& w_vec, const scalarStruct& inputSca
     psf.full = PSF(af::span, af::span, af::seq(0, grid.Nx - 1));
     // A user supplied filter can be of any size, so round the radius up
     psf.radius = static_cast<int>(((std::max)(psf.full.dims(0), psf.full.dims(1)) + 1) / 2);
+    psf.rMax = rMax;
     return psf;
 }
 
@@ -4171,6 +4248,29 @@ inline int cdrfAxialAF(af::array& output, const af::array& input, const AttRefTy
     }
     if (att != nullptr)
         att->arr->unlock();
+    return status;
+}
+
+// The attenuation pre-pass of the forward projection: multiplies the axial rows zFirst ... zFirst + nZ - 1 of the region N0 x N1 of the
+// array input in place by the attenuation att (see AttRefType6), once for every element, so that the axial pass that follows can be
+// launched with attMode 0 (cdrfAxialAF). The elements are multiplied in the same way as the axial kernels do with attMode 1. Returns
+// non-zero if the kernel could not be launched, in which case the array is not changed
+inline int cdrfAttenuateAF(const af::array& input, const AttRefType6* att, const int N0, const int N1, const int zFirst, const int nZ, const scalarStruct& inputScalars, ProjectorClass& proj) {
+    proj.d_im = transferAF(input);
+    CDRFLayout6 lay;
+    lay.inSx = static_cast<int>(input.dims(0));
+    lay.inSy = static_cast<int>(input.dims(1));
+    const af::array& attRef = *att->arr;
+    proj.d_cdrfAtt = transferAF(attRef);
+    lay.attX0 = att->x0;
+    lay.attY0 = att->y0;
+    lay.attZ0 = att->z0 + att->slice * att->zStride;
+    lay.attSx = static_cast<int>(att->arr->dims(0));
+    lay.attSy = static_cast<int>(att->arr->dims(1));
+    lay.attDx = att->dx;
+    const int status = proj.cdrfAttenuate(inputScalars, N0, N1, zFirst, nZ, lay);
+    input.unlock();
+    att->arr->unlock();
     return status;
 }
 
@@ -4493,11 +4593,11 @@ inline const af::array& attenuationSourceCachedType6(af::array& local, Projector
 
 // The attenuation factors of the voxels of a rotated attenuation map (the attenuation in 1/mm, the planes along dimension 0 from the
 // detector side, voxel size dx): the accumulation along the depth and the conversion of the accumulated attenuation S_k to the factor
-// as type6AttConv says (TYPE6_ATTCONV, the same as the fused kernels, see cdrfAttAt): 0 = exp(-dx * S_k), 1 = exp(-dx * (S_(k-1) + S_k) / 2),
+// as type6AttConv says (option type6AttenuationMode, the same as the fused kernels, see cdrfAttAt): 0 = exp(-dx * S_k), 1 = exp(-dx * (S_(k-1) + S_k) / 2),
 // 2 = exp(-dx * S_(k-1)) * (1 - exp(-t)) / t, t = dx * (S_k - S_(k-1)). S_(-1) = 0
-inline af::array attenuationFactorType6(const af::array& attenuation, const float dx) {
+inline af::array attenuationFactorType6(const af::array& attenuation, const float dx, const int attMode) {
     const af::array acc = af::accum(attenuation, 0);
-    const int mode = type6AttConv();
+    const int mode = type6AttConv(attMode);
     if (mode == 0)
         return af::exp(-dx * acc);
     // The accumulated attenuation of the previous plane, zero for the first one
@@ -4568,7 +4668,7 @@ inline af::array attenuationPlanesType6(const af::array& attenSrc, const Weighti
         return af::array();
     }
     // Accumulate the attenuation, multiply each accumulated element by the voxel size and exponentiate
-    attenuationImage = attenuationFactorType6(attenuationImage, inputScalars.dx[ii]);
+    attenuationImage = attenuationFactorType6(attenuationImage, inputScalars.dx[ii], inputScalars.type6AttenuationMode);
     if (depthWindow) {
         if (xoff + xOffE != 0 || xoff + xEndE != static_cast<int>(attenuationImage.dims(0)))
             attenuationImage = attenuationImage(af::seq(xoff + xOffE, xoff + xEndE - 1), af::span, af::span);
@@ -4593,8 +4693,8 @@ inline float normalizationType6(const scalarStruct& inputScalars, const int ii) 
 // least type6WeightsThreshold voxels. It depends on the geometry of the view and volume only, so the forward
 // projection, and the backprojections of the measurement and of the sensitivity image, which share the weights,
 // make the same choice
-inline bool type6GlobalWeights(const int radius, const DepthWindowType6& dw, const CropType6& crop) {
-    if (radius > ProjectorClass::cdrfRMax)
+inline bool type6GlobalWeights(const int radius, const DepthWindowType6& dw, const CropType6& crop, const int rMax) {
+    if (radius > rMax)
         return true;
     const int64_t voxels = static_cast<int64_t>(dw.xEnd - dw.xOff) * static_cast<int64_t>(crop.transLength) * static_cast<int64_t>(crop.axialLength);
     return voxels >= type6WeightsThreshold;
@@ -4606,7 +4706,7 @@ inline CDRFParams6 cdrfParamsType6(const scalarStruct& inputScalars, const GridT
     const CropType6& crop) {
     CDRFParams6 prm;
     prm.xOff = dw.xOff;
-    prm.globalW = type6GlobalWeights(psf.radius, dw, crop);
+    prm.globalW = type6GlobalWeights(psf.radius, dw, crop, psf.rMax);
     prm.firstPlane = psf.firstPlane;
     prm.radius = psf.radius;
     prm.dist = grid.dist;
@@ -4635,8 +4735,10 @@ inline void prepareFusedType6(PSFType6& PSF, const GridType6& grid, const scalar
     const CDRFParams6 prm = cdrfParamsType6(inputScalars, grid, PSF, ii, dw, crop);
     if (!prm.globalW)
         return;
-    if (cdrfWeightsAF(PSF, prm, dw.xEnd - dw.xOff, inputScalars, proj) != 0)
+    if (cdrfWeightsAF(PSF, prm, dw.xEnd - dw.xOff, inputScalars, proj) != 0) {
         mexPrint("Failed to compute the collimator response weights");
+        proj.type6Error = true;
+    }
 }
 
 // Fused forward projection of one view: from the rotated (and, if att is not null, to be attenuated) region
@@ -4656,6 +4758,7 @@ inline void forwardViewFusedType6(af::array& fProj, const int view, const af::ar
     const int N2 = crop.axialLength;
     if (kuvaRot.dims(0) < N0 || kuvaRot.dims(1) < N1 || kuvaRot.dims(2) < N2) {
         mexPrint("The rotated region does not match its window");
+        proj.type6Error = true;
         return;
     }
     // Without multi-resolution the output is cut to the detector window here, instead of afterwards
@@ -4665,8 +4768,20 @@ inline void forwardViewFusedType6(af::array& fProj, const int view, const af::ar
     const int yStart = windowed ? crop.transOffset : 0;
     const int nY = windowed ? static_cast<int>(inputScalars.nRowsD) : N1;
     af::array axial(af::dim4(roundUpType6(N0, allocQ), roundUpType6(N1, allocQ), roundUpType6(nZ, allocQ)), f32);
-    if (cdrfAxialAF(axial, kuvaRot, att, 1, N0, N1, N2, zStart, nZ, prm, PSF, inputScalars, proj) != 0) {
+    // The attenuation is applied once for every element by a kernel of its own, in place: kuvaRot is the temporary that the callers made with
+    // the rotation for this view (and volume) only, nothing reads it after this function. The axial pass reads the rows zStart - radius ...
+    // zStart + nZ + radius - 1 (clipped to the region) of it, and only those are multiplied. If the kernel cannot be launched the array is
+    // unchanged and the axial kernel applies the attenuation (TYPE6_ATT_PREPASS = 0 does that always)
+    int attMode = 1;
+    if (att != nullptr && type6AttPrepass()) {
+        const int zLo = (std::max)(0, zStart - prm.radius);
+        const int zHi = (std::min)(N2, zStart + nZ + prm.radius);
+        if (cdrfAttenuateAF(kuvaRot, att, N0, N1, zLo, zHi - zLo, inputScalars, proj) == 0)
+            attMode = 0;
+    }
+    if (cdrfAxialAF(axial, kuvaRot, att, attMode, N0, N1, N2, zStart, nZ, prm, PSF, inputScalars, proj) != 0) {
         mexPrint("Failed to apply the fused collimator response");
+        proj.type6Error = true;
         return;
     }
     // The transaxial pass sums over the depth too (the planes behind the collimator are zero and are left out)
@@ -4674,18 +4789,23 @@ inline void forwardViewFusedType6(af::array& fProj, const int view, const af::ar
         // The projection is on the lattice of the detector, which is the size of the window
         if (nY != static_cast<int>(inputScalars.nRowsD) || nZ != static_cast<int>(inputScalars.nColsD)) {
             mexPrint("The projection does not match the detector");
+            proj.type6Error = true;
             return;
         }
-        if (cdrfTransFPAF(fProj, axial, N0, N1, nZ, yStart, nY, view, true, prm, PSF, inputScalars, proj) != 0)
+        if (cdrfTransFPAF(fProj, axial, N0, N1, nZ, yStart, nY, view, true, prm, PSF, inputScalars, proj) != 0) {
             mexPrint("Failed to apply the fused collimator response");
+            proj.type6Error = true;
+        }
         return;
     }
     // The projection (trans x axial) is resampled onto the detector: D = Wtr * P * Wax^T, see
     // toDetectorType6, and added to fProj by the resampling kernel
     af::array summed(af::dim4(nY, nZ), f32);
     if (cdrfTransFPAF(summed, axial, N0, N1, nZ, yStart, nY, 0, false, prm, PSF, inputScalars, proj) != 0
-        || resampleToDetectorAF(fProj, summed, view, map, inputScalars, proj) != 0)
+        || resampleToDetectorAF(fProj, summed, view, map, inputScalars, proj) != 0) {
         mexPrint("Failed to resample the projection onto the detector");
+        proj.type6Error = true;
+    }
 }
 
 // Fused backprojection of one view: from the view'th projection (trans x axial) of fp (nRowsD x nColsD x
@@ -4709,8 +4829,11 @@ inline af::array backViewFusedType6(const af::array& fp, const int view, const A
     if (grid.resample && !resampleInKernel) {
         // Wtr^T * M * Wax is the transpose of fromDetectorType6
         resampled = af::array(af::dim4(N1, N2), f32);
-        if (resampleFromDetectorAF(resampled, fp, view, map, inputScalars, proj) != 0)
+        if (resampleFromDetectorAF(resampled, fp, view, map, inputScalars, proj) != 0) {
             mexPrint("Failed to resample the measurements onto the grid");
+            proj.type6Error = true;
+            return af::array();
+        }
         P = &resampled;
         pView = 0;
     }
@@ -4724,8 +4847,11 @@ inline af::array backViewFusedType6(const af::array& fp, const int view, const A
     af::array spread(af::dim4(roundUpType6(N0, allocQ), roundUpType6(N1, allocQ), roundUpType6(N2, allocQ)), f32);
     af::array output(af::dim4(N0, N1, N2), f32);
     if (cdrfTransBPAF(spread, *P, N0, N1, N2, pView, pY0, pZ0, prm, PSF, inputScalars, proj, resampleInKernel ? &map : nullptr) != 0
-        || cdrfAxialAF(output, spread, att, 2, N0, N1, N2, 0, N2, prm, PSF, inputScalars, proj) != 0)
+        || cdrfAxialAF(output, spread, att, 2, N0, N1, N2, 0, N2, prm, PSF, inputScalars, proj) != 0) {
         mexPrint("Failed to apply the fused collimator response");
+        proj.type6Error = true;
+        return af::array();
+    }
     return output;
 }
 #endif
@@ -4861,14 +4987,33 @@ inline af::array type6Weights(const scalarStruct& inputScalars, const Weighting&
 			// One normalization image per detector head: the head of each view (the same indexing as in the kernels of the projector types 1-3)
 			for (int64_t kk = 0; kk < length; kk++) {
 				const size_t head = w_vec.detectorVector != nullptr ? static_cast<size_t>(w_vec.detectorVector[geomViewStartType6(w_vec, timestep) + uu + kk]) : 0ULL;
+				if ((head + 1ULL) * nDet > static_cast<size_t>(inputScalars.size_norm)) {
+					mexPrint("Type-6 normalization correction does not cover the detector head of the view");
+					proj.type6Error = true;
+					return af::array();
+				}
 				const float* src = &w_vec.normHost[head * nDet];
 				float* dst = &wh[static_cast<size_t>(kk) * nDet];
 				for (size_t dd = 0; dd < nDet; dd++)
 					dst[dd] *= src[dd];
 			}
 		}
+		else if (static_cast<size_t>(inputScalars.size_norm) == nDet) {
+			// One normalization image for every view
+			for (int64_t kk = 0; kk < length; kk++) {
+				float* dst = &wh[static_cast<size_t>(kk) * nDet];
+				for (size_t dd = 0; dd < nDet; dd++)
+					dst[dd] *= w_vec.normHost[dd];
+			}
+		}
 		else {
-			const float* src = &w_vec.normHost[static_cast<size_t>(normViewStartType6(w_vec, timestep) + uu) * nDet];
+			const size_t normStart = static_cast<size_t>(normViewStartType6(w_vec, timestep) + uu) * nDet;
+			if (normStart + wh.size() > static_cast<size_t>(inputScalars.size_norm)) {
+				mexPrint("Type-6 normalization correction does not cover the requested frame and subset");
+				proj.type6Error = true;
+				return af::array();
+			}
+			const float* src = &w_vec.normHost[normStart];
 			for (size_t dd = 0; dd < wh.size(); dd++)
 				wh[dd] *= src[dd];
 		}
@@ -4929,10 +5074,12 @@ inline void forwardProjectionType6Raw(af::array& fProj, const Weighting& w_vec, 
 #ifdef CPU
 	if (inputScalars.nMultiVolumes > 0) {
 		mexPrint("Multi-resolution volumes are not supported with the SPECT projector type 6 on the CPU backend");
+		proj.type6Error = true;
 		return;
 	}
 	if (!mainCenteredType6(inputScalars)) {
 		mexPrint("An off-centre FOV is not supported with the SPECT projector type 6 on the CPU backend");
+		proj.type6Error = true;
 		return;
 	}
 #endif
@@ -4971,7 +5118,7 @@ inline void forwardProjectionType6Raw(af::array& fProj, const Weighting& w_vec, 
 
         // The CDRF is needed already here since its radius determines how much of the volume can reach
         // the detector when the projections are cropped
-        PSFType6 PSF = getPSFType6(w_vec, inputScalars, grid, u1, ii);
+        PSFType6 PSF = getPSFType6(w_vec, inputScalars, grid, u1, ii, proj.cdrfRMax);
         const CropType6 crop = cropType6(inputScalars, PSF, grid, ii);
         // A multi-resolution volume that is entirely outside the axial coverage of the detector cannot
         // contribute to this projection
@@ -5020,6 +5167,8 @@ inline void forwardProjectionType6Raw(af::array& fProj, const Weighting& w_vec, 
             // Steps 4 to 6 in a few kernel launches, which add the projection to the kk'th one of fProj
             prepareFusedType6(PSF, grid, inputScalars, proj, ii, dw, crop);
             forwardViewFusedType6(fProj, kk, kuvaRot, useAtten ? &attFusedRef : nullptr, grid, PSF, crop, map, inputScalars, proj, ii, dw);
+            if (type6Status(proj) != 0)
+                return;
             if (DEBUG || inputScalars.verbose > 2)
                 mexPrint("Projector 6 FP steps 4 to 6 complete");
             u1++;
@@ -5096,6 +5245,9 @@ inline void backProjectionType6Angle(af::array& output, const af::array& fp, con
         // Steps 1 to 3 in a few kernel launches, then rotate back as below. The rotation reads the region
         // and adds it to the whole image
         kuvaRot = backViewFusedType6(fp, view, useAtten ? &attenuation : nullptr, grid, PSF, crop, map, inputScalars, proj, ii, dw, allocQ);
+        // A failed view returns an empty array and sets the status: there is nothing to rotate back
+        if (kuvaRot.isempty() || type6Status(proj) != 0)
+            return;
         rotateAccumulateType6(output, kuvaRot, inputScalars, proj, w_vec.swivelAngles[u1], offX, offY, ii, rotWindowIn(crop, grid, inputScalars, ii, dw.xOff, dw.xEnd));
         return;
     }
@@ -5177,7 +5329,7 @@ inline af::array backProjectionType6Helper(const af::array &fProj, const Weighti
         if (type6Status(proj) != 0)
             return output;
         const GridType6 grid = gridType6(w_vec, inputScalars, u1, ii);
-        PSFType6 PSF = getPSFType6(w_vec, inputScalars, grid, u1, ii);
+        PSFType6 PSF = getPSFType6(w_vec, inputScalars, grid, u1, ii, proj.cdrfRMax);
         const CropType6 crop = cropType6(inputScalars, PSF, grid, ii);
         if (crop.empty) {
             u1++;
@@ -5220,8 +5372,10 @@ inline af::array backProjectionType6Helper(const af::array &fProj, const Weighti
 
     // The mask of every volume (see prepareMaskBPType6)
     if (w_vec.maskBP != nullptr) {
-        if (!applyMaskBP(output, compSens ? outputSens : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep)))
+        if (!applyMaskBP(output, compSens ? outputSens : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep))) {
+            proj.type6Error = true;
             return af::array();
+        }
     }
 
     return output;
@@ -5240,10 +5394,12 @@ inline void backprojectionType6(af::array& fProj, const Weighting& w_vec, AF_im_
 #ifdef CPU
 	if (inputScalars.nMultiVolumes > 0) {
 		mexPrint("Multi-resolution volumes are not supported with the SPECT projector type 6 on the CPU backend");
+		proj.type6Error = true;
 		return;
 	}
 	if (!mainCenteredType6(inputScalars)) {
 		mexPrint("An off-centre FOV is not supported with the SPECT projector type 6 on the CPU backend");
+		proj.type6Error = true;
 		return;
 	}
 #endif
@@ -5285,8 +5441,10 @@ inline void backprojectionType6(af::array& fProj, const Weighting& w_vec, AF_im_
 			mexPrint("Sensitivity image computed");
 	}
 	if (w_vec.maskBP != nullptr) {
-		if (!resetMaskedBP(vec.rhs_os[timestep][ii], compSens ? &vec.Summ[sensIdx][ii][compute_norm_matrix == 2 ? osa_iter : 0] : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep)))
+		if (!resetMaskedBP(vec.rhs_os[timestep][ii], compSens ? &vec.Summ[sensIdx][ii][compute_norm_matrix == 2 ? osa_iter : 0] : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep))) {
+			proj.type6Error = true;
 			return;
+		}
 	}
 	if (DEBUG || inputScalars.verbose >= 3)
 		mexPrint("SPECT backprojection complete");
@@ -5310,10 +5468,10 @@ typedef struct ViewVolumeType6_ {
 	MapType6 map;
 } ViewVolumeType6;
 
-inline ViewVolumeType6 viewVolumeType6(const Weighting& w_vec, const scalarStruct& inputScalars, const int64_t u1, const int ii) {
+inline ViewVolumeType6 viewVolumeType6(const Weighting& w_vec, const scalarStruct& inputScalars, const int64_t u1, const int ii, const int rMax) {
 	ViewVolumeType6 vv;
 	vv.grid = gridType6(w_vec, inputScalars, u1, ii);
-	vv.PSF = getPSFType6(w_vec, inputScalars, vv.grid, u1, ii);
+	vv.PSF = getPSFType6(w_vec, inputScalars, vv.grid, u1, ii, rMax);
 	vv.crop = cropType6(inputScalars, vv.PSF, vv.grid, ii);
 	// A multi-resolution volume that is entirely outside the axial coverage of the detector cannot contribute to the view
 	if (vv.crop.empty)
@@ -5460,12 +5618,19 @@ inline void attenuationSourcesCachedType6(AttSourcesType6& out, ProjectorClass& 
 	}
 	const std::vector<double> key = attGroupKeyType6(map.atten, inputScalars, groups);
 	if (cache.src[fr].size() != groups.size() || cache.srcKey[fr] != key) {
-		// Another map or lattice: the sources are rebuilt, and everything that was made from the previous ones is dropped
+		// Another map or lattice: the sources are rebuilt, and everything that was made from the previous ones is dropped. The first sources of a frame
+		// (nothing is replaced) do not invalidate the batches, which are made from the sources of their own frame (the frame is a part of their signature):
+		// a dynamic scan with a map for every frame keeps the batches of the frames that it has projected
+		const bool replaced = !cache.src[fr].empty();
 		cache.src[fr] = attenuationSourcesType6(map.atten, inputScalars, groups);
 		cache.srcKey[fr] = key;
 		cache.upFrame = -1;
-		cache.batches.clear();
-		cache.batchBytes = 0;
+		if (replaced) {
+			cache.batches.clear();
+			cache.batchBytes = 0;
+			cache.persistBytes = 0;
+			cache.persistBudget = -1;
+		}
 	}
 	if (cache.uploaded.size() != groups.size() || cache.upFrame != map.frame) {
 		cache.uploaded.assign(groups.size(), 0);
@@ -5527,7 +5692,7 @@ inline void forwardProjectionType6AllRaw(af::array& fProj, const Weighting& w_ve
 			return;
 		std::vector<ViewVolumeType6> vv(nV);
 		for (int ii = 0; ii < nV; ii++)
-			vv[ii] = viewVolumeType6(w_vec, inputScalars, u1, ii);
+			vv[ii] = viewVolumeType6(w_vec, inputScalars, u1, ii, proj.cdrfRMax);
 		// The attenuation of the volumes that are active, which the convolution kernel applies (it reads it in the arrays of the groups)
 		std::vector<AttRefType6> attRefs(nV);
 		std::vector<af::array> attAcc(groups.size());
@@ -5550,6 +5715,8 @@ inline void forwardProjectionType6AllRaw(af::array& fProj, const Weighting& w_ve
 			prepareFusedType6(vv[ii].PSF, vv[ii].grid, inputScalars, proj, ii, vv[ii].dw, vv[ii].crop);
 			forwardViewFusedType6(fProj, kk, kuvaRot, useAtten ? &attRefs[ii] : nullptr, vv[ii].grid, vv[ii].PSF, vv[ii].crop, vv[ii].map, inputScalars, proj, ii, vv[ii].dw,
 				type6AllocQuantum);
+			if (type6Status(proj) != 0)
+				return;
 		}
 		if (DEBUG || inputScalars.verbose > 2)
 			mexPrint("Projector 6 FP of all volumes, view complete");
@@ -5558,7 +5725,7 @@ inline void forwardProjectionType6AllRaw(af::array& fProj, const Weighting& w_ve
 	if (DEBUG || inputScalars.verbose >= 3) {
 		proj.tEndLocal = std::chrono::steady_clock::now();
 		const std::chrono::duration<double> tDiff = proj.tEndLocal - proj.tStartLocal;
-		mexPrintBase("SPECT forward projection of all volumes completed in %f seconds\n", tDiff);
+		mexPrintBase("SPECT forward projection of all volumes completed in %f seconds\n", tDiff.count());
 		mexEval();
 	}
 }
@@ -5619,7 +5786,7 @@ inline void backprojectionType6AllOptimized(af::array& fProj, const Weighting& w
 			return;
 		std::vector<ViewVolumeType6> vv(nV);
 		for (int ii = 0; ii < nV; ii++) {
-			vv[ii] = viewVolumeType6(w_vec, inputScalars, u1, ii);
+			vv[ii] = viewVolumeType6(w_vec, inputScalars, u1, ii, proj.cdrfRMax);
 			// The response weights are shared by the measurement and the sensitivity image
 			if (vv[ii].active)
 				prepareFusedType6(vv[ii].PSF, vv[ii].grid, inputScalars, proj, ii, vv[ii].dw, vv[ii].crop);
@@ -5638,14 +5805,18 @@ inline void backprojectionType6AllOptimized(af::array& fProj, const Weighting& w
 			if (compSens)
 				backProjectionType6Angle(outputSens[ii], fpSens, kk, vv[ii].grid, vv[ii].PSF, vv[ii].crop, vv[ii].map, attenuation, useAtten, w_vec, inputScalars, proj, u1, ii, vv[ii].dw,
 					type6AllocQuantum);
+			if (type6Status(proj) != 0)
+				return;
 		}
 		u1++;
 	}
 	for (int ii = 0; ii < nV; ii++) {
 		// The mask of every volume (see prepareMaskBPType6)
 		if (w_vec.maskBP != nullptr) {
-			if (!applyMaskBP(output[ii], compSens ? &outputSens[ii] : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep)))
+			if (!applyMaskBP(output[ii], compSens ? &outputSens[ii] : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep))) {
+				proj.type6Error = true;
 				return;
+			}
 		}
 		vec.rhs_os[timestep][ii] = output[ii];
 		vec.rhs_os[timestep][ii](vec.rhs_os[timestep][ii] < inputScalars.epps && vec.rhs_os[timestep][ii] >= 0.f) = inputScalars.epps;
@@ -5662,8 +5833,10 @@ inline void backprojectionType6AllOptimized(af::array& fProj, const Weighting& w
 				mexPrint("Sensitivity image computed");
 		}
 		if (w_vec.maskBP != nullptr) {
-			if (!resetMaskedBP(vec.rhs_os[timestep][ii], compSens ? &vec.Summ[sensIdx][ii][compute_norm_matrix == 2 ? osa_iter : 0] : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep)))
+			if (!resetMaskedBP(vec.rhs_os[timestep][ii], compSens ? &vec.Summ[sensIdx][ii][compute_norm_matrix == 2 ? osa_iter : 0] : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep))) {
+				proj.type6Error = true;
 				return;
+			}
 		}
 	}
 	if (DEBUG || inputScalars.verbose >= 3)
@@ -5704,11 +5877,15 @@ inline int rotUploadType6(const af::array& im, RotWindow win, const scalarStruct
 	AFDEVBUFF_t input = transferAF(im);
 	status = proj.transferRotTex(inputScalars, input, win, texSlot);
 	im.unlock();
-	if (status != 0)
+	if (status != 0) {
+		proj.type6Error = true;
 		return -1;
+	}
 #elif defined(OPENCL)
-	if (proj.ensureRotImage(win, texSlot) != 0)
+	if (proj.ensureRotImage(win, texSlot) != 0) {
+		proj.type6Error = true;
 		return -1;
+	}
 	const cl::detail::size_t_array rotOrigin = { { static_cast<::size_t>(win.srcX), static_cast<::size_t>(win.srcY), static_cast<::size_t>(win.srcZ) } };
 	const cl::detail::size_t_array rotRegion = { { static_cast<::size_t>(win.srcNxB), static_cast<::size_t>(win.srcNy), static_cast<::size_t>(win.srcNz) } };
 	status = proj.CLCommandQueue[0].enqueueCopyBufferToImage(cl::Buffer(*im.device<cl_mem>(), true), proj.d_rotI[texSlot], 0, rotOrigin, rotRegion);
@@ -6051,13 +6228,16 @@ inline void forwardRunType6(af::array& fProj, const std::vector<BatchItemType6>&
 		type6RunInclude(ext, run[jj]);
 	if (!resample && (ext.ny != nRowsD || ext.nz != nColsD)) {
 		mexPrint("The projection does not match the detector");
+		proj.type6Error = true;
 		return;
 	}
 	proj.prmOffBlocks = blockOff;
 	// 1. Rotate the volume to the windows of the views
 	if (!inputScalars.useBuffers && !uploaded) {
-		if (rotUploadType6(source, run[0].win, inputScalars, proj, texSlot) != 0)
+		if (rotUploadType6(source, run[0].win, inputScalars, proj, texSlot) != 0) {
+			proj.type6Error = true;
 			return;
+		}
 	}
 	uploaded = 1;
 	const int sXr = roundUpType6(ext.n0, Q), sYr = roundUpType6(ext.wy, Q), sZr = roundUpType6(ext.iz, Q);
@@ -6072,6 +6252,7 @@ inline void forwardRunType6(af::array& fProj, const std::vector<BatchItemType6>&
 		source.unlock();
 	if (status != 0) {
 		mexPrint("Failed to rotate the batch of views");
+		proj.type6Error = true;
 		return;
 	}
 	// 2. The axial pass (with the attenuation of the views)
@@ -6089,13 +6270,20 @@ inline void forwardRunType6(af::array& fProj, const std::vector<BatchItemType6>&
 	}
 	else
 		proj.d_cdrfAtt = proj.d_im;
-	status = proj.cdrfAxialBatch(inputScalars, nb, ext.n0, ext.wy, ext.nz, useAtten ? 1 : 0, run[0].prm, sXr, sYr, bsR, sXa, sYa, bsA, attSx, attSy);
+	// The attenuation is applied to the stack of the rotated regions in place, once for every element, by a kernel of its own (see
+	// forwardViewFusedType6): the stack is a temporary of this function that nothing reads after the axial pass. cdrfAxialB then applies
+	// none of it. If the kernel cannot be launched the stack is unchanged and cdrfAxialB applies the attenuation (TYPE6_ATT_PREPASS = 0 does that always)
+	int attModeB = useAtten ? 1 : 0;
+	if (useAtten && type6AttPrepass() && proj.cdrfAttenuateBatch(inputScalars, nb, ext.n0, ext.wy, sXr, sYr, bsR, attSx, attSy) == 0)
+		attModeB = 0;
+	status = proj.cdrfAxialBatch(inputScalars, nb, ext.n0, ext.wy, ext.nz, attModeB, run[0].prm, sXr, sYr, bsR, sXa, sYa, bsA, attSx, attSy);
 	rotated.unlock();
 	axial.unlock();
 	if (useAtten)
 		run[0].att->arr->unlock();
 	if (status != 0) {
 		mexPrint("Failed to apply the fused collimator response");
+		proj.type6Error = true;
 		return;
 	}
 	// 3. The transaxial pass, with the sum over the depth. Without resampling the projections are added to those of fProj
@@ -6105,8 +6293,10 @@ inline void forwardRunType6(af::array& fProj, const std::vector<BatchItemType6>&
 		status = proj.cdrfTransFPBatch(inputScalars, nb, ext.ny, ext.nz, sXa, sYa, bsA, nRowsD * nColsD, nRowsD, 1, run[0].prm);
 		axial.unlock();
 		fProj.unlock();
-		if (status != 0)
+		if (status != 0) {
 			mexPrint("Failed to apply the fused collimator response");
+			proj.type6Error = true;
+		}
 		return;
 	}
 	// The projections on the lattice of the rotated grids are resampled onto the detector and added to fProj
@@ -6123,8 +6313,10 @@ inline void forwardRunType6(af::array& fProj, const std::vector<BatchItemType6>&
 		summed.unlock();
 		fProj.unlock();
 	}
-	if (status != 0)
+	if (status != 0) {
 		mexPrint("Failed to resample the projection onto the detector");
+		proj.type6Error = true;
+	}
 }
 
 // The parameter blocks (one for each view, type6BatchStride floats) of the backprojection of a run, see backRunType6
@@ -6169,6 +6361,7 @@ inline void backRunType6(af::array& output, const af::array& fp, const std::vect
 	const int nvx = static_cast<int>(inputScalars.Nx[ii]), nvy = static_cast<int>(inputScalars.Ny[ii]), nvz = static_cast<int>(inputScalars.Nz[ii]);
 	if (static_cast<int64_t>(output.elements()) != static_cast<int64_t>(nvx) * nvy * nvz) {
 		mexPrint("The rotation accumulates into an array of the wrong size");
+		proj.type6Error = true;
 		return;
 	}
 	RunExtType6 ext;
@@ -6188,6 +6381,7 @@ inline void backRunType6(af::array& output, const af::array& fp, const std::vect
 	spread.unlock();
 	if (status != 0) {
 		mexPrint("Failed to apply the fused collimator response");
+		proj.type6Error = true;
 		return;
 	}
 	// 2. The axial response and the attenuation
@@ -6210,6 +6404,7 @@ inline void backRunType6(af::array& output, const af::array& fp, const std::vect
 		run[0].att->arr->unlock();
 	if (status != 0) {
 		mexPrint("Failed to apply the fused collimator response");
+		proj.type6Error = true;
 		return;
 	}
 	// 3. Rotate the regions back into the image
@@ -6218,8 +6413,10 @@ inline void backRunType6(af::array& output, const af::array& fp, const std::vect
 	status = proj.rotateBackBatch(inputScalars, nb, nvx, nvy, nvz, sX, sY, bs);
 	region.unlock();
 	output.unlock();
-	if (status != 0)
+	if (status != 0) {
 		mexPrint("Failed to rotate the batch of views back");
+		proj.type6Error = true;
+	}
 }
 
 // The window of the rotation of the attenuation of group grp for one view (the views of vvb are those of the volumes), the union of those of the
@@ -6380,6 +6577,7 @@ inline bool attenuationGroupLaunchType6(af::array& attAcc, const AttLaunchType6&
 		attSrc.unlock();
 	if (status != 0) {
 		mexPrint("Failed to rotate the attenuation of the batch of views");
+		proj.type6Error = true;
 		return false;
 	}
 	// Accumulate the attenuation along the depth
@@ -6440,10 +6638,12 @@ inline std::vector<double> attBatchSigType6(const std::vector<AttGroupType6>& gr
 
 // The attenuation of a batch of views, in an AttBatchType6 (whose arrays and attRefs stay valid as long as it is held), planned: nothing is
 // launched, the parameter blocks of the rotations are in the stage of the batch and the launches in pending (attenuationBatchLaunchType6 makes
-// them after the stage has been uploaded). With the cache (cache is not null): the forward projection (store) keeps the batch for the
-// backprojection of its subset, as long as the kept batches stay within budget bytes; the backprojection takes the batch that the forward
-// projection kept when it is the same one (the same views, the same source and windows), and removes it from the cache (there is nothing to
-// launch then), otherwise makes it as without the cache. The kept arrays are exactly those that the backprojection would make
+// them after the stage has been uploaded). With the cache (cache is not null): both projections take the batch that the cache holds when it is
+// the same one (the same views, the same source and windows, there is nothing to launch then), the backprojection removes it from the cache if it is
+// transient (a persistent one stays for the next iteration), otherwise the batch is made as without the cache and the forward projection (store)
+// keeps it, in the persistent tier or for the backprojection of its subset, within the budgets (see attenuationBatchLaunchType6). The kept
+// arrays are exactly those that the backprojection would make. Nothing is looked up or kept (and the signature is not made) when the cache holds
+// no batches and has no budget
 inline std::shared_ptr<AttBatchType6> attenuationBatchPlanType6(const bool store, AttCacheType6* cache, const bool useAtten, const std::vector<AttGroupType6>& groups,
 	const std::vector<std::vector<ViewVolumeType6>>& vvb, const std::vector<int64_t>& u1s, const int64_t uu, const int64_t length, const int64_t k0, const int nb, const int nV,
 	const Weighting& w_vec, const scalarStruct& inputScalars, BatchStageType6& stage, std::vector<AttLaunchType6>& pending) {
@@ -6453,16 +6653,21 @@ inline std::shared_ptr<AttBatchType6> attenuationBatchPlanType6(const bool store
 	if (!useAtten)
 		return batch;
 	if (cache != nullptr) {
-		batch->uu = uu; batch->length = length; batch->k0 = k0; batch->nb = nb;
-		batch->sig = attBatchSigType6(groups, vvb, u1s, w_vec, inputScalars);
-		// The attenuation of a batch of views is made from the source of the map of the frame (see attenuationFrameType6)
-		batch->sig.push_back(static_cast<double>(cache->frame));
-		if (!store) {
+		const bool needSig = !cache->batches.empty() || (store && (cache->persistBudget > 0 || cache->transientBudget > 0));
+		if (needSig) {
+			batch->uu = uu; batch->length = length; batch->k0 = k0; batch->nb = nb;
+			batch->sig = attBatchSigType6(groups, vvb, u1s, w_vec, inputScalars);
+			// The attenuation of a batch of views is made from the source of the map of the frame (see attenuationFrameType6)
+			batch->sig.push_back(static_cast<double>(cache->frame));
 			for (size_t cc = 0; cc < cache->batches.size(); cc++) {
 				const std::shared_ptr<AttBatchType6> kept = cache->batches[cc];
 				if (kept->uu == uu && kept->length == length && kept->k0 == k0 && kept->nb == nb && kept->acc.size() == groups.size() && kept->sig == batch->sig) {
-					cache->batchBytes -= kept->bytes;
-					cache->batches.erase(cache->batches.begin() + static_cast<std::ptrdiff_t>(cc));
+					// A transient batch is for the backprojection of its subset, which is the last one to use it
+					if (!store && !kept->persistent) {
+						cache->batchBytes -= kept->bytes;
+						cache->batches.erase(cache->batches.begin() + static_cast<std::ptrdiff_t>(cc));
+						kept->inCache = false;
+					}
 					return kept;
 				}
 			}
@@ -6474,8 +6679,9 @@ inline std::shared_ptr<AttBatchType6> attenuationBatchPlanType6(const bool store
 }
 
 // The launches planned by attenuationBatchPlanType6 for the batch, one group at a time (baseOff: where the stage of the batch is in the device
-// buffer), and, with the cache, the keeping of the batch (the forward projection: store) when it fits within the budget. Nothing is done for
-// a batch that the backprojection took from the cache (pending is empty and store is not set)
+// buffer), and, with the cache, the keeping of the batch (the forward projection: store) when it is not already in the cache: in the persistent
+// tier if it fits in what is left of persistBudget, otherwise as a transient one if it fits in the rest of budget (the budget of the call,
+// less what the persistent tier holds). Nothing is done for a batch that was taken from the cache (pending is empty)
 inline void attenuationBatchLaunchType6(const std::shared_ptr<AttBatchType6>& batch, const std::vector<AttLaunchType6>& pending, const bool store, AttCacheType6* cache, const int64_t budget,
 	const bool useAtten, const int baseOff, const std::vector<af::array>& attenSrc, std::vector<char>& attUploaded, const scalarStruct& inputScalars, ProjectorClass& proj) {
 	if (!useAtten)
@@ -6484,12 +6690,22 @@ inline void attenuationBatchLaunchType6(const std::shared_ptr<AttBatchType6>& ba
 		const size_t gg = pending[pp].gg;
 		attenuationGroupLaunchType6(batch->acc[gg], pending[pp], baseOff, attenSrc[gg], inputScalars, proj, rotSlotAttenuationType6 + static_cast<int>(gg), attUploaded[gg]);
 	}
-	if (cache != nullptr && store) {
+	if (cache != nullptr && store && !batch->inCache) {
 		int64_t bytes = 0;
 		for (size_t gg = 0; gg < batch->acc.size(); gg++)
 			bytes += static_cast<int64_t>(batch->acc[gg].elements()) * static_cast<int64_t>(sizeof(float));
-		if (cache->batchBytes + bytes <= budget) {
+		const int64_t transientRoom = (std::max<int64_t>)(0, budget - cache->persistBytes);
+		if (cache->persistBytes + bytes <= cache->persistBudget) {
 			batch->bytes = bytes;
+			batch->persistent = true;
+			batch->inCache = true;
+			cache->batches.push_back(batch);
+			cache->persistBytes += bytes;
+		}
+		else if (cache->batchBytes + bytes <= transientRoom) {
+			batch->bytes = bytes;
+			batch->persistent = false;
+			batch->inCache = true;
 			cache->batches.push_back(batch);
 			cache->batchBytes += bytes;
 		}
@@ -6527,14 +6743,26 @@ inline void forwardProjectionType6AllBatched(af::array& fProj, const Weighting& 
 	const std::vector<af::array>& attenSrc = *attSources.src;
 	std::vector<char>& attUploaded = *attSources.uploaded;
 	std::vector<char> emUploaded(nV, 0);
-	// The attenuation of the batches of views of this subset is kept for the backprojection of the subset (see attenuationBatchSharedType6);
-	// what the previous subset kept is dropped
+	// The attenuation of the batches of views is kept (see AttCacheType6): in the persistent tier from one call to the next, up to half of the budget
+	// (TYPE6_ATT_PERSIST = 0: not at all), otherwise for the backprojection of this subset. The batches that the previous subset kept for its own
+	// backprojection (the transient ones) are dropped here, the persistent ones are not
 	AttCacheType6* attCache = useAtten ? &attCacheType6(proj) : nullptr;
 	int64_t attBudget = 0;
 	if (attCache != nullptr) {
-		attCache->batches.clear();
+		std::vector<std::shared_ptr<AttBatchType6>> persistent;
+		for (size_t cc = 0; cc < attCache->batches.size(); cc++) {
+			if (attCache->batches[cc]->persistent)
+				persistent.push_back(attCache->batches[cc]);
+			else
+				attCache->batches[cc]->inCache = false;
+		}
+		attCache->batches.swap(persistent);
 		attCache->batchBytes = 0;
 		attBudget = attBudgetType6(proj, inputScalars);
+		// Fixed when it is first needed, since the budget of a device that reports its free memory shrinks as the cache fills
+		if (attCache->persistBudget < 0)
+			attCache->persistBudget = type6AttPersist() ? attBudget / 2 : 0;
+		attCache->transientBudget = attBudget;
 	}
 	// The parameter blocks of all the launches of this call are in one device buffer (see beginBatchParams): at most one block for each view and
 	// volume, and one for each view and attenuation group
@@ -6550,7 +6778,7 @@ inline void forwardProjectionType6AllBatched(af::array& fProj, const Weighting& 
 		for (int jj = 0; jj < nb; jj++) {
 			u1s[jj] = uu + geomViewStartType6(w_vec, static_cast<int64_t>(timestep)) + k0 + jj;
 			for (int ii = 0; ii < nV; ii++)
-				vvb[jj][ii] = viewVolumeType6(w_vec, inputScalars, u1s[jj], ii);
+				vvb[jj][ii] = viewVolumeType6(w_vec, inputScalars, u1s[jj], ii, proj.cdrfRMax);
 		}
 		// The batch is planned first (the parameter blocks of the attenuation and of every run go into one stage, which is uploaded with one copy),
 		// then made
@@ -6639,7 +6867,7 @@ inline void forwardProjectionType6AllBatched(af::array& fProj, const Weighting& 
 	if (DEBUG || inputScalars.verbose >= 3) {
 		proj.tEndLocal = std::chrono::steady_clock::now();
 		const std::chrono::duration<double> tDiff = proj.tEndLocal - proj.tStartLocal;
-		mexPrintBase("SPECT forward projection of all volumes completed in %f seconds\n", tDiff);
+		mexPrintBase("SPECT forward projection of all volumes completed in %f seconds\n", tDiff.count());
 		mexEval();
 	}
 }
@@ -6698,7 +6926,7 @@ inline void backprojectionType6AllBatched(af::array& fProj, const Weighting& w_v
 		for (int jj = 0; jj < nb; jj++) {
 			u1s[jj] = uu + geomViewStartType6(w_vec, static_cast<int64_t>(timestep)) + k0 + jj;
 			for (int ii = 0; ii < nV; ii++)
-				vvb[jj][ii] = viewVolumeType6(w_vec, inputScalars, u1s[jj], ii);
+				vvb[jj][ii] = viewVolumeType6(w_vec, inputScalars, u1s[jj], ii, proj.cdrfRMax);
 		}
 		// The same transformation as in the forward projection, accumulated along the projection direction (the kernel exponentiates). The batch is
 		// planned first (one stage of parameter blocks, one copy), then made, as in the forward projection
@@ -6789,8 +7017,10 @@ inline void backprojectionType6AllBatched(af::array& fProj, const Weighting& w_v
 	for (int ii = 0; ii < nV; ii++) {
 		// The mask of every volume (see prepareMaskBPType6)
 		if (w_vec.maskBP != nullptr) {
-			if (!applyMaskBP(output[ii], compSens ? &outputSens[ii] : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep)))
+			if (!applyMaskBP(output[ii], compSens ? &outputSens[ii] : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep))) {
+				proj.type6Error = true;
 				return;
+			}
 		}
 		vec.rhs_os[timestep][ii] = output[ii];
 		vec.rhs_os[timestep][ii](vec.rhs_os[timestep][ii] < inputScalars.epps && vec.rhs_os[timestep][ii] >= 0.f) = inputScalars.epps;
@@ -6807,8 +7037,10 @@ inline void backprojectionType6AllBatched(af::array& fProj, const Weighting& w_v
 				mexPrint("Sensitivity image computed");
 		}
 		if (w_vec.maskBP != nullptr) {
-			if (!resetMaskedBP(vec.rhs_os[timestep][ii], compSens ? &vec.Summ[sensIdx][ii][compute_norm_matrix == 2 ? osa_iter : 0] : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep)))
+			if (!resetMaskedBP(vec.rhs_os[timestep][ii], compSens ? &vec.Summ[sensIdx][ii][compute_norm_matrix == 2 ? osa_iter : 0] : nullptr, inputScalars, w_vec, ii, static_cast<int>(timestep))) {
+				proj.type6Error = true;
 				return;
+			}
 		}
 	}
 	if (DEBUG || inputScalars.verbose >= 3)
@@ -7289,7 +7521,7 @@ inline int initializationStep(Weighting& w_vec, af::array& mData, AF_im_vectors&
 			if (ii == 0) {
 				if (!residual0.isempty())
 					mData = residual0.as(f32);
-				w_vec.betaLSQR[timestep] = af::norm(mData);
+				w_vec.betaLSQR[timestep] = normAcc(mData);
 				mData = mData / w_vec.betaLSQR[timestep];
 			}
 			if (DEBUG) {
@@ -7298,7 +7530,7 @@ inline int initializationStep(Weighting& w_vec, af::array& mData, AF_im_vectors&
 				mexEval();
 			}
 			if (inputScalars.projector_type == 6) {
-				backprojectionType6(mData, w_vec, vec, inputScalars, length[0], 0, proj, timestep, 0, 0, 0, 0, ii, atten);
+				backprojectionType6(mData, w_vec, vec, inputScalars, length[static_cast<size_t>(timestep) * inputScalars.subsets], 0, proj, timestep, 0, 0, 0, 0, ii, atten);
 				if (type6Status(proj) != 0)
 					return -1;
 			}
@@ -7349,7 +7581,7 @@ inline int initializationStep(Weighting& w_vec, af::array& mData, AF_im_vectors&
 			af::array bbTemp;
 			af::array& bbData = residual0.isempty() ? mData : (bbTemp = residual0.as(f32));
 			if (inputScalars.projector_type == 6) {
-				backprojectionType6(bbData, w_vec, vec, inputScalars, length[0], 0, proj, timestep, 0, 0, 0, 0, ii, atten);
+				backprojectionType6(bbData, w_vec, vec, inputScalars, length[static_cast<size_t>(timestep) * inputScalars.subsets], 0, proj, timestep, 0, 0, 0, 0, ii, atten);
 				if (type6Status(proj) != 0)
 					return -1;
 			}
@@ -7403,7 +7635,7 @@ inline int initializationStep(Weighting& w_vec, af::array& mData, AF_im_vectors&
 			vec.fCGLS.emplace_back(vec.im_os[timestep][ii].copy());
 			proj.memSize += (sizeof(float) * inputScalars.im_dim[ii]);
 			if (inputScalars.projector_type == 6) {
-				backprojectionType6(mDataApu, w_vec, vec, inputScalars, length[0], 0, proj, timestep, 0, 0, 0, 0, ii, atten);
+				backprojectionType6(mDataApu, w_vec, vec, inputScalars, length[static_cast<size_t>(timestep) * inputScalars.subsets], 0, proj, timestep, 0, 0, 0, 0, ii, atten);
 				if (type6Status(proj) != 0)
 					return -1;
 			}
@@ -7478,7 +7710,7 @@ inline int initializationStep(Weighting& w_vec, af::array& mData, AF_im_vectors&
 
 // Compute the specific weight needed by ACOSEM
 inline int computeACOSEMWeight(scalarStruct& inputScalars, std::vector<int64_t>& length, float& uu, uint32_t osa_iter, uint32_t timestep, const af::array& mData, uint64_t m_size, Weighting& w_vec, AF_im_vectors& vec,
-	ProjectorClass& proj, const int64_t* pituus, const af::array& g = af::constant(0.f, 1, 1)) { // TODO vectorize ACOSEM_rhs
+	ProjectorClass& proj, const int64_t* pituus, const af::array& g = af::constant(0.f, 1, 1), const float* atten = nullptr) { // TODO vectorize ACOSEM_rhs
 	if (inputScalars.verbose >= 3)
 		mexPrint("Computing ACOSEM weight");
 	int status = 0;
@@ -7502,7 +7734,8 @@ inline int computeACOSEMWeight(scalarStruct& inputScalars, std::vector<int64_t>&
 		const size_t subsetIndex = frameStart + osa_iter;
 		const int64_t subsetStart = pituus[subsetIndex] - pituus[frameStart];
 		outputFP = af::constant(0.f, inputScalars.nRowsD, inputScalars.nColsD, length[subsetIndex]);
-		forwardProjectionType6(outputFP, w_vec, vec, inputScalars, length[subsetIndex], subsetStart, proj, 0, nullptr, timestep);
+		// The same system model as in the iterations: every volume and the attenuation (atten is null without attenuation correction)
+		forwardProjectionType6All(outputFP, w_vec, vec, inputScalars, length[subsetIndex], subsetStart, proj, atten, timestep);
 		if (type6Status(proj) != 0)
 			return -1;
 	}
@@ -7525,8 +7758,9 @@ inline int powerMethod(scalarStruct& inputScalars, Weighting& w_vec, std::vector
 	int status = 0;
 	std::vector<af::array> Summ;
 	af::array meanBP;
-	const size_t firstSubsetIndex = inputScalars.projector_type == 6
-		? static_cast<size_t>(timestep) * inputScalars.subsets : 0;
+	// The first subset of this timestep: length is frame-major (subsets * Nt entries), and the frames can have different lengths
+	// (e.g. dynamic list-mode data), in which case the length of the first frame would project past the events of a shorter frame
+	const size_t firstSubsetIndex = static_cast<size_t>(timestep) * inputScalars.subsets;
 	const int64_t firstSubsetLength = length[firstSubsetIndex];
 	uint64_t m_size = firstSubsetLength;
 	if (inputScalars.verbose > 0) {
@@ -7701,7 +7935,7 @@ inline int powerMethod(scalarStruct& inputScalars, Weighting& w_vec, std::vector
 				proj.memSize += (sizeof(float) * m_size);
 				af::array outputFP;
 				if (inputScalars.projector_type == 6)
-					outputFP = af::constant(0.f, inputScalars.nRowsD, inputScalars.nColsD, length[0]);
+					outputFP = af::constant(0.f, inputScalars.nRowsD, inputScalars.nColsD, firstSubsetLength);
 				else
 					if (inputScalars.listmode && inputScalars.TOF)
 						outputFP = af::constant(0.f, m_size);
@@ -7712,15 +7946,20 @@ inline int powerMethod(scalarStruct& inputScalars, Weighting& w_vec, std::vector
 					return -1;
 				for (int ii = 1; ii <= inputScalars.nMultiVolumes; ii++) {
 					if (inputScalars.projector_type == 6) {
-						forwardProjectionType6(outputFP, w_vec, vec, inputScalars, length[0], 0, proj, ii, atten, timestep);
-						outputFP.eval();
-						outputFP = af::flat(outputFP);
+						forwardProjectionType6(outputFP, w_vec, vec, inputScalars, firstSubsetLength, 0, proj, ii, atten, timestep);
+						if (type6Status(proj) != 0)
+							return -1;
 					}
 					else {
 						status = forwardProjectionAFOpenCL(vec, inputScalars, w_vec, outputFP, 0, timestep, length, g, m_size, proj, ii, pituus);
 					}
 					if (status != 0)
 						return -1;
+				}
+				// Every volume projects into the same array shape (nRowsD x nColsD x views), so the type-6 projection is flattened after all of them
+				if (inputScalars.projector_type == 6) {
+					outputFP.eval();
+					outputFP = af::flat(outputFP);
 				}
 				if (DEBUG) {
 					mexPrintBase("m_size = %d\n", m_size);
@@ -7729,7 +7968,7 @@ inline int powerMethod(scalarStruct& inputScalars, Weighting& w_vec, std::vector
 				status = applyMeasPreconditioning(w_vec, inputScalars, outputFP, proj, timestep);
 				if (status != 0)
 					return -1;
-				computeIntegralImage(inputScalars, w_vec, length[0], outputFP, meanBP);
+				computeIntegralImage(inputScalars, w_vec, firstSubsetLength, outputFP, meanBP);
 				float upper = 0.f, lower = 0.f;
 				status = mainBPSweep(outputFP, kk, upper, lower);
 				if (status != 0)
@@ -7737,10 +7976,10 @@ inline int powerMethod(scalarStruct& inputScalars, Weighting& w_vec, std::vector
 				for (int ii = 1; ii <= inputScalars.nMultiVolumes; ii++) {
 					proj.memSize += (sizeof(float) * inputScalars.im_dim[ii]);
 					if (inputScalars.projector_type == 6)
-						backprojectionType6(outputFP, w_vec, vec, inputScalars, length[0], 0, proj, timestep, 0, 0, 0, 0, ii);
+						backprojectionType6(outputFP, w_vec, vec, inputScalars, firstSubsetLength, 0, proj, timestep, 0, 0, 0, 0, ii, atten);
 					else
 						status = backwardProjectionAFOpenCL(vec, inputScalars, w_vec, MethodList, outputFP, 0, timestep, length, m_size, meanBP, g, proj, false, ii, pituus);
-					if (status != 0)
+					if (status != 0 || (inputScalars.projector_type == 6 && type6Status(proj) != 0))
 						return -1;
 					tauCP[ii] = (af::dot<float>(vec.im_os[timestep][ii], vec.rhs_os[timestep][ii]) * static_cast<float>(inputScalars.subsets)) / (af::dot<float>(vec.im_os[timestep][ii], vec.im_os[timestep][ii]));
 					vec.im_os[timestep][ii] = vec.rhs_os[timestep][ii].copy();

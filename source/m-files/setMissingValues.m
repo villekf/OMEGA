@@ -1137,6 +1137,22 @@ end
 if ~isfield(options, 'sigma')
     options.sigma = 1;
 end
+% Same defaults as in Python
+if ~isfield(options, 'huber_delta')
+    options.huber_delta = 1;
+end
+if ~isfield(options, 'NLM_gauss')
+    options.NLM_gauss = 2;
+end
+if ~isfield(options, 'TimeStepAD')
+    options.TimeStepAD = 1;
+end
+if ~isfield(options, 'KAD')
+    options.KAD = 1;
+end
+if ~isfield(options, 'NiterAD')
+    options.NiterAD = 1;
+end
 if ~isfield(options, 'weights_RDP')
     options.weights_RDP = [];
 end

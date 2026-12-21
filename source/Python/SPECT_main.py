@@ -82,13 +82,11 @@ options.Nz = 64
 ### Flip the image (in vertical direction)?
 options.flip_image = True
 
-### How much is the image rotated?
-# You need to run the precompute phase again if you modify this
-# NOTE: The rotation is done in the detector space (before reconstruction).
-# This current setting is for systems whose detector blocks start from the
-# right hand side when viewing the device from front.
-# Positive values perform the rotation in counterclockwise direction
-options.offangle = (3*np.pi)/2
+### How much is the image rotated (in degrees)?
+# With SPECT data, the value is in degrees. It is added to the projection
+# angles (and the swivel angles) and the attenuation map, if used, is
+# rotated by the same amount. 0 means no rotation.
+options.offangle = 0
  
 ###########################################################################
 ###########################################################################

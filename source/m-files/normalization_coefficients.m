@@ -5,7 +5,8 @@ function [varargout] = normalization_coefficients(options)
 % yes = [inner_cylinder_radius (cm) cylinder_attenuation_constant (cm^2/m)] | no = empty)
 % If inner_cylinder_radius=inf, cylinder is assumed to cover entire FOV
 % If left empty uniform illumination for each LOR is assumed
-% options.normalization_scatter_correction: fit gaussian to scatter tail from cylinder
+% options.normalization_scatter_correction: fit a Gaussian plus a constant background to the
+% scatter tail outside the cylinder (1 cm beyond the cylinder edge is excluded)
 % normalization data (Too narrow scatter tail may lead to unaccurate fit).
 % Not supported for list-mode data.
 % options.normalization_options(1): apply axial geometric correction (yes = 1 | no = 0)
@@ -102,6 +103,11 @@ if ~options.use_raw_data
     y = single(y./10);
     x = x - min(x(:));
     y = y - min(y(:));
+    % Centre of the detector ring in the min-subtracted coordinates. The ring is centred at the
+    % origin before the subtraction, so the centre is half of the extent. It is not
+    % options.diameter/20, since the crystal end points include the DOI and the block corners.
+    xCentre = max(x(:))/2;
+    yCentre = max(y(:))/2;
     
     if options.det_w_pseudo > options.det_per_ring
         cryst_per_block = cryst_per_block + 1;
@@ -177,6 +183,11 @@ else
         normalization_attenuation_correction(2) = [];
     end
 end
+
+% Sinogram attenuation correction is active only for a finite phantom radius
+% and a nonzero attenuation value (an inf radius or a zero attenuation means
+% no correction; the Gaussian blur kernel exists only for a finite radius)
+useAttenuation = r ~= inf && numel(normalization_attenuation_correction) == 2 && normalization_attenuation_correction(2) > 0;
 
 
 %% Scale stacked data (when using sinograms)
@@ -755,8 +766,8 @@ if options.use_raw_data
     end
 else
     koko = options.detectors;
-    x0 = max(x(:))/2;
-    y0 = max(y(:))/2;
+    x0 = xCentre;
+    y0 = yCentre;
     
     distance = ((abs((y(:,1)-y(:,2))*x0 - (x(:,1) - x(:,2))*y0 + x(:,1).*y(:,2) - y(:,1).*x(:,2))./sqrt((y(:,1)-y(:,2)).^2 + (x(:,1)-x(:,2)).^2)));
     distance = reshape(distance, options.Ndist, Nang);
@@ -809,53 +820,20 @@ if ~isempty(normalization_attenuation_correction)
         
         if r~=inf
             
-            radius_in_cylinder=zeros(1,Nang*options.Ndist, 'single');
-            a=zeros(1,Nang*options.Ndist, 'single');
-            c=a;
-            intersects=zeros(Nang*options.Ndist,2, 'single');
-            
-            
-            for i=1:Nang*options.Ndist
-                
-                %each LOR detector coordinates
-                x_start=x(i,1);
-                x_end=x(i,2);
-                y_start=y(i,1);
-                y_end=y(i,2);
-                
-                if (x_end-x_start)~=0
-                    a(i)=(y_end-y_start)/(x_end-x_start);
-                    if x_start<x_end
-                        c(i)=y_start-a(i)*x_start;
-                    else
-                        c(i)=y_end-a(i)*x_end;
-                    end
-                else
-                    a(i)=NaN;
-                    c(i)=NaN;
-                end
-                
-                %intersection points with inner cylinder
-                if (x_end-x_start)~=0
-                    intersects(i,:)=roots([(a(i)^2+1) (2*a(i)*c(i)-2*R-2*R*a(i)) (c(i)^2+2*R^2-2*R*c(i)-r^2)]);
-                    
-                    if imag(intersects(i,1))<0.0001 && imag(intersects(i,2))<0.0001
-                        radius_in_cylinder(i)=sqrt((intersects(i,1)-intersects(i,2))^2+((intersects(i,1)-intersects(i,2))*a(i))^2);
-                    else
-                        radius_in_cylinder(i)=NaN;
-                    end
-                    
-                else
-                    intersects(i,:)=roots([1 -2*R (x_start-R)^2-r^2+R^2]);
-                    if imag(intersects(i,:))<0.0001
-                        radius_in_cylinder(i)=(intersects(i,1)-intersects(i,2));
-                    else
-                        radius_in_cylinder(i)=NaN;
-                    end
-                    
-                end
-                
-            end
+            % Exact chord length of every LOR through the cylinder (centre (xCentre,yCentre), radius r), in double
+            % precision. The former per-LOR quadratic with roots() was numerically noisy in single
+            % precision for near axis-parallel LORs.
+            P1x = double(x(:,1));
+            P1y = double(y(:,1));
+            P2x = double(x(:,2));
+            P2y = double(y(:,2));
+            dxl = P2x - P1x;
+            dyl = P2y - P1y;
+            % Perpendicular distance of the cylinder centre from each LOR
+            d_lor = abs(dxl.*(double(yCentre) - P1y) - dyl.*(double(xCentre) - P1x))./sqrt(dxl.^2 + dyl.^2);
+            chord = 2*sqrt(double(r)^2 - d_lor.^2);
+            chord(d_lor > double(r)) = NaN;
+            radius_in_cylinder = single(chord');
             true_radius=reshape(radius_in_cylinder,options.Ndist,Nang);
             
         end
@@ -875,7 +853,8 @@ if ~isempty(normalization_attenuation_correction)
             cut_off_start(j)=i;
             
         end
-        cut_off_start = cut_off_start(j);
+        % Exclude every radial bin that intersects the cylinder at any angle
+        cut_off_start = min(cut_off_start);
         
         
         for j=1:Nang
@@ -887,7 +866,7 @@ if ~isempty(normalization_attenuation_correction)
             end
             cut_off_end(j)=i-1;
         end
-        cut_off_end = cut_off_end(j);
+        cut_off_end = max(cut_off_end);
         
     elseif r~=inf && options.use_raw_data
         intersects=zeros(detectors_ring,detectors_ring,2, 'single');
@@ -1008,93 +987,118 @@ if (options.normalization_scatter_correction || ~isempty(normalization_attenuati
             
             tic
             
-            % Transaxial scatter counts
+            % Margin (cm) beyond the cylinder edge that is excluded from the scatter tail: edge-blurred
+            % true counts leak into the tail close to the edge
+            scatterMargin = 1.0;
             
-            Scatters=zeros(1,options.Ndist, 'single');
-            for j=1:options.Ndist
-                
-                if sum(isnan(true_radius(j,:)))==Nang
-                    
-                    Scatters(j)=sum(sum(SinDouble(j,:,:)));
-                    
-                end
-                
-            end
+            % Signed radial distance (cm) of every radial bin from the ring centre: the angle-mean
+            % perpendicular distance, negative before the bin closest to the centre
+            scat_dist = double(mean(distance, 2));
+            [~, scat_cbin] = min(scat_dist);
+            scat_sd = scat_dist;
+            scat_sd(1:scat_cbin-1) = -scat_sd(1:scat_cbin-1);
+            
+            % Transaxial counts per radial bin (sum over angles, averaged over sinograms)
+            scat_all = reshape(sum(sum(SinDouble, 2, 'double'), 3, 'double'), [], 1) ./ double(sino_amount);
+            
+            % Tail bins: outside the cylinder and the margin, with positive counts
+            scat_tail = abs(scat_sd) > double(r) + scatterMargin & scat_all > 0;
             
             Sino_counts=zeros(1,sino_amount, 'single');
+            fit_ok = true;
             
-            cut_pix=ceil(options.Ndist/100)+1;
-            Scatters=[Scatters(1:cut_off_start-cut_pix) Scatters(cut_off_end+cut_pix:end)]'./sino_amount;
-            
-            %fit gaussian to scatter tail (closest transaxial sums to cylinder are cut off)
-            
-            sigm=zeros(1,1000, 'single');
-            const=sigm;
-            [~ , mu]=max(max(true_radius, [], 'omitnan'));
-            xx=[1:cut_off_start-cut_pix cut_off_end+cut_pix:options.Ndist]';
-            [const(1), max_ind]=max(Scatters);
-            sigm(1)=sqrt((-(xx(max_ind)-mu)^2)/(2*log(1/3)));
-            yy=1:options.Ndist;
-            i=1;
-            old_coeffs=[0 0];
-            new_coeffs=old_coeffs;
-            
-            while (norm(new_coeffs-old_coeffs)>0.0001 || i==1) && i<1000
-                
-                old_coeffs=[sigm(i) ; const(i)];
-                
-                J_h(:,1)=const(i).*(xx-mu*ones(size(xx),'single')).^2/(sigm(i)^3).*exp(-(xx-mu*ones(size(xx),'single')).^2./(2*sigm(i)^2));
-                
-                J_h(:,2)=exp(-(xx-mu*ones(size(xx),'single')).^2./(2*sigm(i)^2));
-                
-                h_i=const(i).*exp(-(xx-mu*ones(size(xx),'single')).^2./(2*sigm(i)^2));
-                
-                new_coeffs=Gauss_Newton(Scatters,h_i,J_h,[sigm(i) ; const(i)],1);
-                sigm(i+1)=new_coeffs(1);
-                const(i+1)=new_coeffs(2);
-                
-                i=i+1;
-                
+            if nnz(scat_tail) < 4
+                warning('Too few scatter tail bins outside the cylinder, scatter correction skipped')
+                fit_ok = false;
             end
             
-            values=const(i).*exp(-(yy'-mu*ones(size(yy),'single')').^2./(2*sigm(i)^2));
-            
-            if i==1000
+            if fit_ok
                 
-                error('Gaussian fit for scatter not converging')
+                scat_x = scat_sd(scat_tail);
+                scat_y = scat_all(scat_tail);
                 
-            end
-            
-            for u=1:sino_amount
+                % Model s(x) = c*exp(-x^2/(2*sigma^2)) + b, c >= 0, b >= 0, sigma in [0.5 r, 4 r]
+                sig_lo = 0.5*double(r);
+                sig_hi = 4*double(r);
+                sig_grid = linspace(sig_lo, sig_hi, 400);
+                sse_grid = zeros(1, numel(sig_grid));
+                for k = 1:numel(sig_grid)
+                    [~, ~, sse_grid(k)] = scatterTailFit(scat_x, scat_y, sig_grid(k));
+                end
+                [sse_best, k_best] = min(sse_grid);
+                sigma_fit = sig_grid(k_best);
                 
+                % Golden-section refinement between the neighbouring grid values
+                g_lo = sig_grid(max(k_best-1, 1));
+                g_hi = sig_grid(min(k_best+1, numel(sig_grid)));
+                gr = (sqrt(5) - 1) / 2;
+                g_x1 = g_hi - gr*(g_hi - g_lo);
+                g_x2 = g_lo + gr*(g_hi - g_lo);
+                [~, ~, g_f1] = scatterTailFit(scat_x, scat_y, g_x1);
+                [~, ~, g_f2] = scatterTailFit(scat_x, scat_y, g_x2);
+                for it = 1:60
+                    if g_f1 <= g_f2
+                        g_hi = g_x2;
+                        g_x2 = g_x1;
+                        g_f2 = g_f1;
+                        g_x1 = g_hi - gr*(g_hi - g_lo);
+                        [~, ~, g_f1] = scatterTailFit(scat_x, scat_y, g_x1);
+                    else
+                        g_lo = g_x1;
+                        g_x1 = g_x2;
+                        g_f1 = g_f2;
+                        g_x2 = g_lo + gr*(g_hi - g_lo);
+                        [~, ~, g_f2] = scatterTailFit(scat_x, scat_y, g_x2);
+                    end
+                end
+                sigma_ref = (g_lo + g_hi) / 2;
+                [~, ~, sse_ref] = scatterTailFit(scat_x, scat_y, sigma_ref);
+                if sse_ref < sse_best
+                    sigma_fit = sigma_ref;
+                end
+                [scat_c, scat_b] = scatterTailFit(scat_x, scat_y, sigma_fit);
                 
-                if sum(isnan(true_radius(j,:)))==Nang
+                % Scatter plus background of every radial bin
+                values = single(scat_c .* exp(-scat_sd.^2 ./ (2*sigma_fit^2)) + scat_b);
+                
+                if options.verbose
+                    scat_fit_tail = scat_c .* exp(-scat_x.^2 ./ (2*sigma_fit^2)) + scat_b;
+                    disp(['Scatter fit: c = ', num2str(scat_c), ', sigma = ', num2str(sigma_fit), ' cm, b = ', num2str(scat_b), ...
+                        ', tail bins = ', num2str(numel(scat_x)), ', rms relative residual = ', num2str(sqrt(mean(((scat_fit_tail - scat_y)./scat_y).^2)))])
+                    if sigma_fit <= sig_lo*(1+1e-6) || sigma_fit >= sig_hi*(1-1e-6)
+                        disp('Scatter fit: sigma is at a bound')
+                    end
+                    disp(['Scatter plus background at the centre: ', num2str(100*(scat_c + scat_b)/scat_all(scat_cbin)), ' % of the counts'])
+                end
+                
+                % Scatter tail counts of every sinogram (same bins as the fit)
+                for u=1:sino_amount
                     
-                    Sino_counts(u)=sum(sum(SinDouble(1:cut_off_start-cut_pix,:,u)))+sum(sum(SinDouble(cut_off_end+cut_pix:end,:,u)));
+                    Sino_counts(u)=sum(sum(SinDouble(scat_tail,:,u)));
                     
                 end
                 
-            end
-            
-            Scaling_factors=Sino_counts./mean(Sino_counts);
-            
-            
-            %export scattered counts
-            Scatter_matrix=zeros(size(SinDouble), 'single');
-            for u=1:sino_amount
+                Scaling_factors=Sino_counts./mean(Sino_counts);
                 
-                Sino_gauss=Scaling_factors(u).*values'./Nang;
                 
-                Scatter_matrix(:,:,u)=repmat(Sino_gauss', 1, Nang);
+                %export scattered counts
+                Scatter_matrix=zeros(size(SinDouble), 'single');
+                for u=1:sino_amount
+                    
+                    Sino_gauss=Scaling_factors(u).*values'./Nang;
+                    
+                    Scatter_matrix(:,:,u)=repmat(Sino_gauss', 1, Nang);
+                    
+                end
+                SinDouble = SinDouble-Scatter_matrix;
                 
-            end
-            SinDouble = SinDouble-Scatter_matrix;
-            
-            SinDouble(SinDouble<0)=0;
-            
-            time=toc;
-            if options.verbose
-                disp(['Scatter correction done (', num2str(time),'s)'])
+                SinDouble(SinDouble<0)=0;
+                
+                time=toc;
+                if options.verbose
+                    disp(['Scatter correction done (', num2str(time),'s)'])
+                end
+                
             end
             
         else
@@ -1110,7 +1114,7 @@ if (options.normalization_scatter_correction || ~isempty(normalization_attenuati
     end
     
     
-    if ~isempty(normalization_attenuation_correction) && length(normalization_attenuation_correction)==2
+    if useAttenuation
         
         tic
         %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -1119,8 +1123,8 @@ if (options.normalization_scatter_correction || ~isempty(normalization_attenuati
         
         rad_coeff_matrix = zeros(size(SinDouble), 'single');
         
-        C = [x(:,1) - options.diameter/2/10 y(:,1) - options.diameter/2/10 zeros(size(x,1),1, 'single')]';
-        D = [x(:,2) - options.diameter/2/10 y(:,2) - options.diameter/2/10 zeros(size(x,1),1, 'single')]';
+        C = [x(:,1) - xCentre y(:,1) - yCentre zeros(size(x,1),1, 'single')]';
+        D = [x(:,2) - xCentre y(:,2) - yCentre zeros(size(x,1),1, 'single')]';
         t = (dot(C, (C-D)))./(dot((C - D), (C - D)));
         d = dot(C,C) - t.^2.*dot((C - D),(C-D));
         d(d < 0) = 0;
@@ -1148,8 +1152,8 @@ if (options.normalization_scatter_correction || ~isempty(normalization_attenuati
             end_ind=sum(options.segment_table(1:u));
             
             
-            C2 = [x(:,1) - options.diameter/2/10 y(:,1) - options.diameter/2/10 repmat(z(ring,1), 1, size(x,1))'];
-            D2 = [x(:,2) - options.diameter/2/10 y(:,2) - options.diameter/2/10 repmat(z(ring,2), 1, size(x,1))'];
+            C2 = [x(:,1) - xCentre y(:,1) - yCentre repmat(z(ring,1), 1, size(x,1))'];
+            D2 = [x(:,2) - xCentre y(:,2) - yCentre repmat(z(ring,2), 1, size(x,1))'];
             P1 = C2 + (t + k)' .* (D2 - C2);
             P2 = C2 + (t - k)' .* (D2 - C2);
             rad_profile_axial = sqrt(sum(abs((P1' - P2')).^2,1));
@@ -1159,13 +1163,11 @@ if (options.normalization_scatter_correction || ~isempty(normalization_attenuati
             
             %Blur attenuation coefficient sharp altering
             rad_coeffs=reshape(rad_coeffs,options.Ndist,Nang);
-            I=[rad_coeffs; (ones(sz+1,Nang,'single').*rad_coeffs(1:sz+1,:))];
-            I=I(:);
-            blurred=filter(Kernel,1,I');
-            %                 blurred = I;
-            
-            new_coeffs=reshape(blurred',options.Ndist+sz+1,Nang);
-            new_coeffs=new_coeffs(sz+2:end,:);
+            % Blur each angle column independently with a centred, unit-sum kernel and edge-value padding
+            % (the earlier causal filter over the concatenated columns shifted the profile by one bin,
+            % mixed neighbouring angles and lowered the values by the kernel sum of about 0.95)
+            padded = [repmat(rad_coeffs(1,:), sz, 1); rad_coeffs; repmat(rad_coeffs(end,:), sz, 1)];
+            new_coeffs = conv2(padded, single(Kernel(:) / sum(Kernel)), 'valid');
             
             
             rad_coeff_matrix(:,:,start_ind:end_ind)=repmat(new_coeffs,1,1,options.segment_table(u));
@@ -1495,8 +1497,8 @@ if options.normalization_options(1)==1
         %%%%%%%%% Sinogram %%%%%%%%%
         %%%%%%%%%%%%%%%%%%%%%%%%%%%%
         
-        if r ~= inf && length(normalization_attenuation_correction)==2
-            Sincounts = sum(sum(SinDouble ./ rad_coeff_matrix,2),1);
+        if useAttenuation
+            Sincounts = sum(sum(SinDouble ./ rad_coeff_matrix,2,'omitnan'),1,'omitnan');
         else
             if exist('OCTAVE_VERSION','builtin') == 5
                 if any(isnan(SinDouble))
@@ -1512,6 +1514,12 @@ if options.normalization_options(1)==1
             end
         end
         axial_block_profile = sqrt(mean(Sincounts(1:options.segment_table(1)))./Sincounts(1:options.segment_table(1)));
+        % Planes without counts give Inf/NaN; 1 is the neutral multiplicative factor
+        nonFinite = ~isfinite(axial_block_profile);
+        if any(nonFinite(:))
+            warning('Axial block profile: %d of %d planes have no counts, their factor is set to 1', nnz(nonFinite), numel(axial_block_profile))
+            axial_block_profile(nonFinite) = 1;
+        end
         index1 = round((z(:,1) + (z(2,1) - z(1,1))) / (z(2,1) - z(1,1)));
         index2 = round((z(:,2) + (z(2,2) - z(1,2))) / (z(2,2) - z(1,2)));
         if min(index1(:) > 1)
@@ -1523,8 +1531,8 @@ if options.normalization_options(1)==1
         SinDouble = bsxfun(@times, SinDouble, axial_block_profile(index1) .* axial_block_profile(index2));
         normalization = bsxfun(@times, normalization, axial_block_profile(index1) .* axial_block_profile(index2));
         
-        if r ~= inf && length(normalization_attenuation_correction)==2
-            Sincounts = sum(sum(SinDouble ./ rad_coeff_matrix,2),1);
+        if useAttenuation
+            Sincounts = sum(sum(SinDouble ./ rad_coeff_matrix,2,'omitnan'),1,'omitnan');
         else
             if exist('OCTAVE_VERSION','builtin') == 5
                 if any(isnan(SinDouble))
@@ -1541,6 +1549,12 @@ if options.normalization_options(1)==1
         end
         
         axial_geom_coeffs = mean(Sincounts)./Sincounts;
+        % Planes without counts give Inf/NaN; 1 is the neutral multiplicative factor
+        nonFinite = ~isfinite(axial_geom_coeffs);
+        if any(nonFinite(:))
+            warning('Axial geometric coefficients: %d of %d planes have no counts, their factor is set to 1', nnz(nonFinite), numel(axial_geom_coeffs))
+            axial_geom_coeffs(nonFinite) = 1;
+        end
         
         SinDouble = bsxfun(@times, SinDouble, axial_geom_coeffs);
         normalization = bsxfun(@times, normalization, axial_geom_coeffs);
@@ -1786,7 +1800,7 @@ if options.normalization_options(4)==1 || options.normalization_options(2)==1 ||
             
             avg_profile=zeros(size(avg_profile_LOR_amount), 'single');
             
-            if r ~= inf && length(normalization_attenuation_correction)==2
+            if useAttenuation
                 SinDouble = permute(SinDouble ./ rad_coeff_matrix, [2 1 3]);
             else
                 SinDouble = permute(SinDouble, [2 1 3]);
@@ -1805,8 +1819,12 @@ if options.normalization_options(4)==1 || options.normalization_options(2)==1 ||
             for j=1:options.Ndist*Nang
                 if avg_profile(index(j,1),index(j,2),ceil(j/Nang))==0
                     
-                    avg_profile(index(j,1),index(j,2),ceil(j/Nang))=...
-                        min(min(avg_profile(:,:,ceil(j/Nang))));
+                    % Replace by the smallest nonzero entry of the slice (the slice minimum is 0 itself)
+                    temp = avg_profile(:,:,ceil(j/Nang));
+                    temp = temp(temp > 0);
+                    if ~isempty(temp)
+                        avg_profile(index(j,1),index(j,2),ceil(j/Nang)) = min(temp);
+                    end
                     
                 end
             end
@@ -1844,16 +1862,17 @@ if options.normalization_options(4)==1 || options.normalization_options(2)==1 ||
                 end
             end
             
-            x = permute(reshape(x, Nang, options.Ndist, 2), [2 1 3]);
-            x = reshape(x, options.Ndist*Nang, 2);
-            y = permute(reshape(y, Nang, options.Ndist, 2), [2 1 3]);
-            y = reshape(y, options.Ndist*Nang, 2);
+            % x and y stay Nang-fastest, since the efficiency section indexes them that way
             
             block_profile_matrix=repmat(block_profile_matrix,1,1,sino_amount);
             
             SinDouble=SinDouble.*block_profile_matrix;
             
             SinDouble = permute(SinDouble, [2 1 3]);
+            if useAttenuation
+                % Undo the temporary division by rad_coeff_matrix used for the profile estimation; the efficiency section divides once itself
+                SinDouble = SinDouble .* rad_coeff_matrix;
+            end
             block_profile_matrix = permute(block_profile_matrix, [2 1 3]);
             normalization=normalization.*block_profile_matrix;
             
@@ -2192,7 +2211,7 @@ if options.normalization_options(2)~=0
         maksimi1 = max(testi1(:));
         maksimi2 = max(testi2(:));
         
-        if r ~= inf && length(normalization_attenuation_correction)==2
+        if useAttenuation
             counts_det(1:maksimi1) = accumarray(testi1, SinDouble(:) ./ rad_coeff_matrix(:));
             counts_det(1:maksimi2) = counts_det(1:maksimi2)' + accumarray(testi2, SinDouble(:) ./ rad_coeff_matrix(:));
         else
@@ -2206,7 +2225,11 @@ if options.normalization_options(2)~=0
         
         counts_det = counts_det./hits_det;
         if detectors_ring > options.det_per_ring
-            keskiarvo = mean(counts_det(any(counts_det,2),:),1);
+            % Unused pseudo detectors give 0/0 = NaN, which any() would count as nonzero
+            counts_valid = counts_det;
+            counts_valid(isnan(counts_valid)) = 0;
+            keskiarvo = mean(counts_det(any(counts_valid,2),:),1,'omitnan');
+            clear counts_valid
             coeffs_detectors = bsxfun(@rdivide, keskiarvo, counts_det);
             coeffs_detectors(isinf(coeffs_detectors)) = 0;
         else
@@ -2216,8 +2239,9 @@ if options.normalization_options(2)~=0
         
         if options.normalization_options(3) == 1 && options.normalization_options(2)~=2
             
-            detector_index_start=reshape(detector_index_start,options.Ndist,Nang);
-            detector_index_end=reshape(detector_index_end,options.Ndist,Nang);
+            % These were filled Nang-fastest, so transpose them to the (Ndist,Nang) layout of det_num and testi1
+            detector_index_start=reshape(detector_index_start,Nang,options.Ndist)';
+            detector_index_end=reshape(detector_index_end,Nang,options.Ndist)';
             det_number_block=zeros(1,detectors_ring,'single');
             
             block_profile_counts = accumarray(repmat(detector_index_start(:), sino_amount, 1), coeffs_detectors(testi1));
@@ -3543,7 +3567,7 @@ if options.normalization_options(4)==1
                 k = cryst_per_block;
             end
             for phi = 1 : Ns
-                if r ~= inf && length(normalization_attenuation_correction)==2
+                if useAttenuation
                     tr_geom_matrix(start_inds:end_inds,k,:) = tr_geom_matrix(start_inds:end_inds,k,:) + ...
                         SinDouble(start_inds:end_inds, k + (phi - 1)*cryst_per_block, :) ./ rad_coeff_matrix(start_inds:end_inds, k + (phi - 1)*cryst_per_block, :);
                 else
@@ -3555,7 +3579,8 @@ if options.normalization_options(4)==1
         tr_geom_matrix(tr_geom_matrix == 0) = NaN;
         if r ~= inf
             tr_geom_matrix2 = tr_geom_matrix;
-            tr_geom_matrix2(tr_geom_matrix2 < mean(tr_geom_matrix2,1)/2) = NaN;
+            % omitnan so that the masking of low values inside the cylinder region takes effect
+            tr_geom_matrix2(tr_geom_matrix2 < mean(tr_geom_matrix2,1,'omitnan')/2) = NaN;
             keskiarvo = mean(tr_geom_matrix2, 1, 'omitnan');
             tr_geom_matrix = bsxfun(@rdivide, keskiarvo, tr_geom_matrix);
             tr_geom_matrix(isinf(tr_geom_matrix(:))) = 1;
@@ -3708,3 +3733,37 @@ if nargout >= 2
 end
 
 disp('Normalization complete')
+
+function [c, b, sse] = scatterTailFit(xs, ys, sigma)
+% Non-negative least squares fit ys ~ c*exp(-xs.^2/(2*sigma^2)) + b with c >= 0, b >= 0
+g = exp(-xs.^2 ./ (2*sigma^2));
+n = numel(xs);
+sg = sum(g);
+sgg = sum(g.^2);
+sy = sum(ys);
+sgy = sum(g.*ys);
+det_m = n*sgg - sg^2;
+feasible = false;
+if det_m > 0
+    c = (n*sgy - sg*sy) / det_m;
+    b = (sy - c*sg) / n;
+    feasible = c >= 0 && b >= 0;
+end
+if ~feasible
+    % One-parameter solutions with the other parameter fixed at zero
+    c1 = 0;
+    if sgg > 0
+        c1 = max(sgy/sgg, 0);
+    end
+    sse1 = sum((ys - c1*g).^2);
+    b2 = max(sy/n, 0);
+    sse2 = sum((ys - b2).^2);
+    if sse1 <= sse2
+        c = c1;
+        b = 0;
+    else
+        c = 0;
+        b = b2;
+    end
+end
+sse = sum((ys - c*g - b).^2);
