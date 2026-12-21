@@ -73,13 +73,11 @@ options.Nz = 128;
 %%% Flip the image (in vertical direction)?
 options.flip_image = false;
 
-%%% How much is the image rotated?
-% You need to run the precompute phase again if you modify this
-% NOTE: The rotation is done in the detector space (before reconstruction).
-% This current setting is for systems whose detector blocks start from the
-% right hand side when viewing the device from front.
-% Positive values perform the rotation in counterclockwise direction
-options.offangle = (3*pi)/2;
+%%% How much is the image rotated (in degrees)?
+% With SPECT data, the value is in degrees. It is added to the projection
+% angles (and the swivel angles) and the attenuation map, if used, is
+% rotated by the same amount. 0 means no rotation.
+options.offangle = 0;
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -233,18 +231,15 @@ options.saveNIter = [];
 options.subsets = 8;
 
 %%% Subset type (n = subsets)
-% For SPECT, the supported types depend on the projector type.
-% projector_type = 1 supports subset_type 0, 1 and 3
-% projector_type = 6 supports types 8-11
-% 0 = Divide the data into N segments with the original data ordering
-% 1 = Every nth (column) measurement is taken
-% 3 = Measurements are selected randomly (recommended for projector_type = 1)
-% 8 = Use every nth projection image (recommended for projector_type = 6)
+% With SPECT projection data (all projector types), only the subset types
+% 8-11 are supported if the number of subsets is larger than 1. These
+% subsets are formed from whole projection images.
+% 8 = Use every nth projection image
 % 9 = Randomly select the projection images
-% 10 = Use golden angle sampling to select the subsets (not recommended for
-% PET)
+% 10 = Use golden angle sampling to select the subsets
 % 11 = Use prime factor sampling to select the projection images
-options.subset_type = 3;
+% Most of the time subset_type 8 is sufficient.
+options.subset_type = 8;
 
 %%% Initial value for the reconstruction
 options.x0 = ones(options.Nx, options.Ny, options.Nz);

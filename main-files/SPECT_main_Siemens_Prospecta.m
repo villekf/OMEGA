@@ -71,7 +71,7 @@ options.flipImageX = false;
 options.flipImageY = false;
 options.flipImageZ = false;
 
-%%% How much is the image rotated (in radians)?
+%%% How much is the image rotated (in degrees)?
 % NOTE: The rotation is done in the detector space (before reconstruction).
 % This current setting is for systems whose detector blocks start from the
 % right hand side when viewing the device from front.
