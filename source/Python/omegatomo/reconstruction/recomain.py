@@ -110,6 +110,9 @@ def _spect_listmode_sensitivity_weights(options, n_views):
     raise ValueError('Dynamic listmode SPECT sensitivity requires view timing, temporalBinIndex, or explicit sensitivityViewWeights.')
 
 def _saved_image_count(options):
+    # Number of saved image volumes per timestep: options.saveNIter/save_iter
+    # cause the native code to store one volume per requested iteration
+    # (plus the initial estimate), in addition to the per-timestep volumes.
     if options.save_iter:
         return int(options.Niter) + 1
     if options.saveNIter.size > 0:
@@ -508,7 +511,8 @@ def transferData(options):
             setattr(options.param, name, ctype(value))
         setFields.add(name)
 
-    # Native reconstruction reads the detector-head indices in frame and subset order.
+    # Native reconstruction reads the detector-head indices in frame and subset order (the concatenation of the per-frame
+    # vectors, as MATLAB's DetectorVector(index) replicated for each frame), not in the original order.
     # Keep the packed buffer alive separately from the original geometry order.
     detectorFrames = getattr(options, 'DetectorVectorFrames', None)
     if options.SPECT and detectorFrames is not None and len(detectorFrames) > 0:
@@ -537,6 +541,8 @@ def transferData(options):
         options.CDRFCoeffs6 = np.ascontiguousarray(np.asarray(options.CDRFCoeffs6, dtype=np.float32).reshape(-1))
         options.param.blurPlanesF = options.blurPlanesF[0].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         options.param.blurPlanes2F = options.blurPlanes2F[0].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        # Number of entries of the per-view geometry arrays passed above (all frames of a dynamic acquisition)
+        options.param.geomViews6 = int(options.blurPlanesF[0].size)
         options.param.CDRFCoeffs6 = options.CDRFCoeffs6.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         options.radiusPerProj = np.ascontiguousarray(options.radiusPerProj, dtype=np.float32).reshape(-1)
         options.param.radiusPerProj = options.radiusPerProj.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if options.radiusPerProj.size else None
@@ -558,6 +564,7 @@ def transferData(options):
         options.param.gFilter = None
         options.param.blurPlanesF = None
         options.param.blurPlanes2F = None
+        options.param.geomViews6 = 0
         options.param.CDRFCoeffs6 = None
         options.param.CDRFOnTheFly = False
         options.param.cdrfModel6 = 0
@@ -780,17 +787,6 @@ def _selectPrecorrectedMeasurement(options, getKey, appliedCorrections=None):
             # New arrays are created: the measurement arrays can be shared with the caller
             sinM = _gapFillMeasurement(options, sinM)
     return sinM
-
-
-def _nativeLibPath(libdir, name):
-    """
-    Returns the full path to the native reconstruction library `name` inside
-    `libdir`, using the platform-appropriate shared-library extension
-    ('.dll' on Windows, '.so' everywhere else).
-    """
-    import os
-    ext = '.dll' if os.name == 'nt' else '.so'
-    return str(os.path.join(libdir, name + ext))
 
 
 def _delayedVariableName(options, names, allowFirst):
@@ -1227,7 +1223,9 @@ def reconstructions_main(options):
     try:
         if not options.listmode:
             if isinstance(options.SinM, list):
-                # Preserve each dynamic frame as one contiguous Fortran-ordered block.
+                # Preserve each dynamic frame as one contiguous Fortran-ordered block. Frames must be contiguous (frame 1, then
+                # frame 2, ...), like MATLAB's cell2mat(cellfun(@(x) x(:), ...)); np.reshape on a list would stack the
+                # frames along a new leading axis and interleave them in F order.
                 options.SinM = np.concatenate([np.asarray(frame).ravel(order='F') for frame in options.SinM])
             options.SinM = np.reshape(
                 options.SinM,
@@ -1247,6 +1245,7 @@ def reconstructions_main(options):
                     and hasattr(options, 'zSens') and np.size(options.zSens) > 0):
                 options.uV = np.float32(np.asfortranarray(options.xSens))
                 options.z = np.float32(np.asfortranarray(options.zSens))
+                # xSens and zSens contain the coordinates of all layers
                 options.det_per_ring = options.uV.size // 2 // options.nLayers
                 options.rings = options.z.size // options.nLayers
             else:
@@ -1306,7 +1305,6 @@ def reconstructions_main(options):
         if options.FDK:
             options.precondTypeMeas[1] = True
         prepassPhase(options)
-        options.tau = 2.5
         # 32/64-bit atomics are not used with NVIDIA, AMD or POCL OpenCL devices (same as MATLAB's computeImplementation23)
         if (options.use_64bit_atomics or options.use_32bit_atomics) and options.useAF and not options.useCPU and not options.useCUDA and not getattr(options, 'useMetal', False):
             try:
@@ -1384,25 +1382,25 @@ def reconstructions_main(options):
         if options.SinM.ndim > 1:
             options.SinM = options.SinM.ravel('F')
         if options.useCUDA:
+            # The HIP build is preferred, the CUDA build is the fallback if the HIP library is missing, cannot be loaded or is outdated
             if options.SinM.dtype == 'uint16':
-                libN = 'CUDA_matrixfree_uint16_lib'
+                libBase = 'matrixfree_uint16_lib'
             elif options.SinM.dtype == 'uint8':
-                libN = 'CUDA_matrixfree_uint8_lib'
+                libBase = 'matrixfree_uint8_lib'
             else:
-                libN = 'CUDA_matrixfree_lib'
-            libname = _nativeLibPath(libdir, libN)
+                libBase = 'matrixfree_lib'
+            libNames = ['HIP_' + libBase, 'CUDA_' + libBase]
         elif options.useCPU:
             if options.SinM.dtype != np.float32:
                 options.SinM = options.SinM.astype(np.float32)
-            libname = _nativeLibPath(libdir, 'CPU_matrixfree_lib')
+            libNames = ['CPU_matrixfree_lib']
         else:
             if options.SinM.dtype == 'uint16':
-                libN = 'OpenCL_matrixfree_uint16_lib'
+                libNames = ['OpenCL_matrixfree_uint16_lib']
             elif options.SinM.dtype == 'uint8':
-                libN = 'OpenCL_matrixfree_uint8_lib'
+                libNames = ['OpenCL_matrixfree_uint8_lib']
             else:
-                libN = 'OpenCL_matrixfree_lib'
-            libname = _nativeLibPath(libdir, libN)
+                libNames = ['OpenCL_matrixfree_lib']
         residualP = residual.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         if options.SinM.dtype == 'uint16':
             SinoP = options.SinM.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
@@ -1412,9 +1410,8 @@ def reconstructions_main(options):
             SinoP = options.SinM.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         outputP = output.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         FPOutputP = FPOutput.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        from omegatomo.util.dllpath import addDLLDirectories
-        addDLLDirectories()
-        c_lib = ctypes.CDLL(libname)
+        from omegatomo.util.nativelib import loadOmegaLibrary
+        c_lib = loadOmegaLibrary(libdir, libNames)
         status = c_lib.omegaMain(options.param, ctypes.c_char_p(inStr), SinoP, outputP, FPOutputP, residualP)
     finally:
         # Put back the user-visible options (nRowsD, x, SinM, offsetCorrection, ...) that the offset FDK preprocessing changed. This covers
