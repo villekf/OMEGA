@@ -15,7 +15,7 @@
 *                                            nScatter, nT, nZ, Ndist, Nang, NSinos, coarse, ...
 *                                            E_LLD, E_UHD, Delta_E, detDim, spVolume, sigmaKN511, tailMargin, scatterScale, useDSS, nDSSpairs, DSSRs, device, verbose, header_directory, eff, maskAtten, detEffExp, dssAngleStep, dssPlaneStep);
 *
-* NOTE: this file is built by install_mex.m alongside the other implementation-2 sources (as SSS_matrixfree / CUDA_SSS_matrixfree).
+* NOTE: this file is built by install_mex.m alongside the other implementation-2 sources (as SSS_matrixfree / CUDA_SSS_matrixfree / HIP_SSS_matrixfree).
 *
 * Copyright (C) 2026 Ville-Veikko Wettenhovi
 *
