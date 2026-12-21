@@ -435,6 +435,9 @@ classdef projectorClass
                         sinogramSizeRows = canvasRows;
                         sinogramSizeCols = canvasCols;
                     end
+                    % The detector grid of the measurement-domain corrections below
+                    type6Grid.measRows = double(obj.param.nRowsD);
+                    type6Grid.measCols = double(obj.param.nColsD);
                     obj.param.nRowsD = obj.param.Nx; % Set new sinogram size
                     obj.param.nColsD = obj.param.Nz; % Set new sinogram size
 
@@ -456,6 +459,43 @@ classdef projectorClass
                     if obj.param.cropProjections
                         obj.param.nRowsD = newRows; % Set new sinogram size
                         obj.param.nColsD = newCols; % Set new sinogram size
+                    end
+
+                    % The measurement-domain corrections (ScatterC, SinDelayed, normalization, corrVector and maskFP) follow one
+                    % rule, the same as in Python: an array on the original detector grid (first two dimensions nRowsD x nColsD
+                    % of the input, or a vector of one detector image per projection, per frame, per detector head or of a single
+                    % image) is resampled as SinM above, the forward projection mask with nearest-neighbor sampling so that it
+                    % stays binary. An array that is already on the resampled grid (the new nRowsD x nColsD) is used as it is. Any
+                    % other size is an error. If the two grids have the same dimensions, an array with those dimensions is taken to
+                    % be on the detector grid, as SinM, while a vector whose length fits both grids is used as it is
+                    type6Grid.newRows = double(obj.param.nRowsD);
+                    type6Grid.newCols = double(obj.param.nColsD);
+                    type6Grid.outRows = double(sinogramSizeRows);
+                    type6Grid.outCols = double(sinogramSizeCols);
+                    type6Grid.endRows = endSinogramRows;
+                    type6Grid.endCols = endSinogramCols;
+                    type6Grid.crop = obj.param.cropProjections;
+                    if obj.param.cropProjections
+                        type6Grid.rowWindow = rowWindow;
+                        type6Grid.colWindow = colWindow;
+                    end
+                    correctionDepths = [1, double(obj.param.nProjections)];
+                    if isfield(obj.param, 'nHeads') && ~isempty(obj.param.nHeads)
+                        correctionDepths = [correctionDepths, double(obj.param.nHeads)];
+                    end
+                    if iscell(obj.param.SinM)
+                        frameDepths = cellfun(@(x) size(x, 3), obj.param.SinM(:)');
+                        correctionDepths = [correctionDepths, frameDepths, sum(frameDepths)];
+                    elseif ndims(obj.param.SinM) == 4
+                        correctionDepths = [correctionDepths, double(obj.param.nProjections) * size(obj.param.SinM, 4)];
+                    end
+                    type6Grid.depths = unique(correctionDepths);
+                    correctionNames = {'ScatterC', 'SinDelayed', 'normalization', 'corrVector', 'maskFP'};
+                    for kk = 1 : numel(correctionNames)
+                        if isfield(obj.param, correctionNames{kk})
+                            obj.param.(correctionNames{kk}) = resampleType6Correction(obj.param.(correctionNames{kk}), ...
+                                correctionNames{kk}, type6Grid);
+                        end
                     end
                 end
                 %% Other SPECT preprocessing
@@ -630,7 +670,7 @@ classdef projectorClass
             if obj.param.usePriorMask && (~isfield(obj.param, 'maskBP') || ...
                     (~iscell(obj.param.maskBP) && numel(obj.param.maskBP) <= 1) || ...
                     (iscell(obj.param.maskBP) && (isempty(obj.param.maskBP) || all(cellfun(@(mask) numel(mask) <= 1, obj.param.maskBP)))))
-                obj.param.usePriorMask = false;
+                obj.param.usePriorMask = false; % no valid maskBP: nothing to use as a prior mask
             end
             if numel(obj.param.partitions) > 1
                 partitions = numel(obj.param.partitions);
@@ -669,6 +709,7 @@ classdef projectorClass
                         maskBPZ = 1;
                     end
                 end
+                % With usePriorMask the mask is used only by the prior, not in the backprojection
                 if obj.param.usePriorMask
                     obj.param.useMaskBP = false;
                     obj.param.maskBPZ = maskBPZ;
@@ -1529,8 +1570,10 @@ classdef projectorClass
                         lor2 = [];
                     end
                     nMeasInput = obj.nMeas(end);
-                    if obj.param.listmode && obj.param.partitions > 1
-                        nMeasInput = obj.nMeas;
+                    if obj.param.listmode && obj.param.Nt > 1
+                        % Cumulative event counts of the time steps (all the subsets of a frame together), the MEX selects the
+                        % frame with currentTimestep. obj.nMeas holds one entry for each subset of each frame
+                        nMeasInput = obj.nMeas(1 : apu : end);
                     end
                     [y, ~] = forwardProjection(obj.param, input, obj.x, obj.z, obj.param.totMeas, nMeasInput, obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, lor2, ...
                         obj.param.lor_a(:), sum(obj.param.summa), loopVar, 0);
@@ -1689,8 +1732,9 @@ classdef projectorClass
                     obj.param.subsets = 1;
                 end
                 nMeasInput = obj.nMeas(end);
-                if obj.param.listmode && obj.param.partitions > 1
-                    nMeasInput = obj.nMeas;
+                if obj.param.listmode && obj.param.Nt > 1
+                    % Cumulative event counts of the time steps (all the subsets of a frame together), see forwardProject
+                    nMeasInput = obj.nMeas(1 : apu : end);
                 end
                 if nargout == 2
                     [f, varargout{1}] = backwardProjection(obj.param, input, obj.x, obj.z, obj.param.totMeas, nMeasInput, obj.param.xy_index, obj.param.z_index, obj.param.normalization, corrVec, obj.param.LL, obj.param.TOF, noSensIm, 0);
@@ -1870,5 +1914,71 @@ if iscell(data)
     data = cellfun(@flipAxialSPECT, data, 'UniformOutput', false);
 else
     data = flip(data, 2);
+end
+end
+
+function value = resampleType6Correction(value, name, grid)
+% Resamples a measurement-domain correction of the rotation-based projector (type 6) from the detector grid to the resampled
+% projection grid, or keeps it if it is already on the resampled grid; any other size is an error (see the constructor). Cells
+% (DEW/TEW scatter windows, dynamic timeframes) are handled element by element
+if iscell(value)
+    for kk = 1 : numel(value)
+        value{kk} = resampleType6Correction(value{kk}, name, grid);
+    end
+    return
+end
+if numel(value) <= 1
+    return
+end
+isVector = ndims(value) == 2 && min(size(value)) == 1;
+onDetector = size(value, 1) == grid.measRows && size(value, 2) == grid.measCols;
+if onDetector
+    isVector = false;
+elseif size(value, 1) == grid.newRows && size(value, 2) == grid.newCols
+    return
+elseif isVector && any(numel(value) == grid.measRows * grid.measCols * grid.depths) && ...
+        ~any(numel(value) == grid.newRows * grid.newCols * grid.depths)
+    onDetector = true;
+elseif isVector && any(numel(value) == grid.newRows * grid.newCols * grid.depths)
+    return
+end
+if ~onDetector
+    error(['options.' name ' has the size [' num2str(size(value)) '], which is neither on the detector grid (' ...
+        num2str(grid.measRows) ' x ' num2str(grid.measCols) ' pixels) nor on the resampled type-6 projection grid (' ...
+        num2str(grid.newRows) ' x ' num2str(grid.newCols) ' pixels). Give it on either grid, as one image, one image per ' ...
+        'projection or one image per detector head (the first two dimensions are the detector rows and columns, or a vector of ' ...
+        'such images).'])
+end
+if isVector
+    value = reshape(value, grid.measRows, grid.measCols, []);
+end
+if strcmp(name, 'maskFP')
+    value = resampleType6Mask(value, grid);
+else
+    if ~isfloat(value)
+        value = single(value);
+    end
+    value = resizeType6Sinogram(value, grid.endRows, grid.endCols, grid.outRows, grid.outCols);
+    if grid.crop
+        value = value(grid.rowWindow, grid.colWindow, :, :);
+    end
+end
+if isVector && (strcmp(name, 'normalization') || strcmp(name, 'corrVector'))
+    value = value(:);
+end
+end
+
+function resampled = resampleType6Mask(mask, grid)
+% Nearest-neighbor resampling of a forward projection mask (detector rows x columns x images) to the resampled projection grid of
+% the rotation-based projector: each output pixel takes the detector pixel at its center, zero outside the detector
+mask = reshape(mask, grid.measRows, grid.measCols, []);
+rows = floor(((0 : grid.outRows - 1) + 0.5 - grid.outRows / 2) * (grid.endRows / grid.outRows) + grid.measRows / 2) + 1;
+cols = floor(((0 : grid.outCols - 1) + 0.5 - grid.outCols / 2) * (grid.endCols / grid.outCols) + grid.measCols / 2) + 1;
+validRows = rows >= 1 & rows <= grid.measRows;
+validCols = cols >= 1 & cols <= grid.measCols;
+resampled = zeros(grid.outRows, grid.outCols, size(mask, 3), 'uint8');
+resampled(validRows, validCols, :) = uint8(mask(rows(validRows), cols(validCols), :) ~= 0);
+if grid.crop
+    resampled = resampled(grid.rowWindow, grid.colWindow, :);
 end
 end
