@@ -1,6 +1,22 @@
 # -*- coding: utf-8 -*-
 
 
+def _buildCoordinates(x, y, z, pos1, num1, pos2, num2):
+    # Equivalent to np.array([x[pos1], y[pos1], z[num1], x[pos2], y[pos2], z[num2]], order='F'),
+    # but the (6, n) result is preallocated and filled row by row so that only one
+    # temporary row is alive at a time (the np.array form holds all six temporaries
+    # and then a second full copy).
+    import numpy as np
+    coordinate = np.empty((6, pos1.shape[0]), dtype=np.result_type(x, y, z), order='F')
+    coordinate[0, :] = x[pos1]
+    coordinate[1, :] = y[pos1]
+    coordinate[2, :] = z[num1]
+    coordinate[3, :] = x[pos2]
+    coordinate[4, :] = y[pos2]
+    coordinate[5, :] = z[num2]
+    return coordinate
+
+
 def loadInveonData(options, store_coordinates = False):
     import os
     import ctypes
@@ -164,11 +180,9 @@ def loadInveonData(options, store_coordinates = False):
                 tempPos2 = ring_pos2[ind1:ind2 + 1]
                 tempNum1 = ring_number1[ind1:ind2 + 1]
                 tempNum2 = ring_number2[ind1:ind2 + 1]
-                coordinate[uu] = np.array([x[tempPos1], y[tempPos1], z[tempNum1],
-                                           x[tempPos2], y[tempPos2], z[tempNum2]], order='F')
+                coordinate[uu] = _buildCoordinates(x, y, z, tempPos1, tempNum1, tempPos2, tempNum2)
         else:
-            coordinate = np.array([x[ring_pos1], y[ring_pos1], z[ring_number1],
-                                   x[ring_pos2], y[ring_pos2], z[ring_number2]], order='F')
+            coordinate = _buildCoordinates(x, y, z, ring_pos1, ring_number1, ring_pos2, ring_number2)
         del LL1, LL2
 
         if options.randoms_correction:
@@ -180,7 +194,7 @@ def loadInveonData(options, store_coordinates = False):
             ring_pos1 = np.uint16(np.mod(DD1 - 1, options.det_per_ring))
             ring_pos2 = np.uint16(np.mod(DD2 - 1, options.det_per_ring))
             
-            Rcoordinate = np.array([x[ring_pos1], y[ring_pos1], z[ring_number1], x[ring_pos2], y[ring_pos2], z[ring_number2]], order='F')
+            Rcoordinate = _buildCoordinates(x, y, z, ring_pos1, ring_number1, ring_pos2, ring_number2)
             del DD1, DD2
     elif options.useIndexBasedReconstruction:
         if Nt > 1:
