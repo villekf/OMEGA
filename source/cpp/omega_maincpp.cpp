@@ -2,6 +2,12 @@
 #define DLL_FUNCTION __declspec(dllexport)
 #endif
 #include "libHeader.h"
+
+// OMEGA version the library was built for (see libHeader.h), checked by the Python loader
+int omegaVersion() {
+	return OMEGA_VERSION_MAJOR * 1000000 + OMEGA_VERSION_MINOR * 1000 + OMEGA_VERSION_PATCH;
+}
+
 #if defined(MTYPE) && !defined(MTYPE2)
 int omegaMain(inputStruct options, const char* header_directory, const uint16_t* Sino, float* outputPtr, float* FPptr, float* residual) {
 #elif !defined(MTYPE) && defined(MTYPE2)
