@@ -196,19 +196,26 @@ def _resampleType6Measurements(options):
     centered on the scanner axis, then cropped to that window. This preserves the detector's absolute
     location while aligning the data to the type-6 voxel lattice.
 
-    The following are resampled when they have the measurement grid (first two dimensions equal to that of
-    options.SinM): options.SinM, options.ScatterC (a single array or the DEW/TEW energy window list, also
-    per-timestep lists) and options.SinDelayed. Forward mask planes use nearest-neighbor sampling on the
-    same grid. Dynamic data (a list of frames or a 4-D array) is supported.
-    Integer data is returned as float32 (resampled counts are not integers).
+    options.SinM is always resampled. The measurement-domain corrections options.ScatterC (a single array or
+    the DEW/TEW energy window list, also per-timestep lists), options.SinDelayed, options.normalization,
+    options.corrVector and options.maskFP follow one rule, the same as in MATLAB's projectorClass.m: an
+    array on the original detector grid (first two dimensions equal to those of options.SinM, or a vector
+    of one detector image per projection, per frame, per detector head or of a single image) is resampled
+    with the same resampling as options.SinM, the forward projection mask with nearest-neighbor sampling
+    so that it stays binary. An array that is already on the resampled grid (the voxel lattice, i.e. the
+    detector size after this function) is used as it is. Any other size is an error. If the two grids have
+    the same dimensions, an array with those dimensions is taken to be on the detector grid, as options.SinM,
+    while a vector whose length fits both grids is used as it is. Dynamic data (a list of frames or a 4-D
+    array) is supported. Integer data is returned as float32 (resampled counts are not integers).
 
     Run before addProjector() derives subset sizes and before corrections are applied.
-    Normalization is supplied on the resulting grid.
+    The measurement arrays are rebound, never written in place (the arrays can be shared with the caller).
 
     Parameters
     ----------
     options : class object
-        The (private copy of the) OMEGA options.
+        The (private copy of the) OMEGA options. Modified: SinM, ScatterC, SinDelayed, normalization, corrVector, maskFP,
+        cropProjections, nRowsD, nColsD.
     """
     if getattr(options, '_type6MeasurementsResampled', False):
         return
@@ -308,34 +315,67 @@ def _resampleType6Measurements(options):
     projectionDepths = {1, projections, totalProjections}
     inputSizes = {measRows * measCols * depth for depth in projectionDepths}
     outputSizes = {newRows * newCols * depth for depth in projectionDepths}
+    # The vector sizes accepted for the corrections: also one image per detector head and per frame
+    correctionDepths = projectionDepths | {int(getattr(options, 'nHeads', 1))}
+    if isinstance(sinM, (list, tuple)):
+        correctionDepths |= {frame.shape[2] if frame.ndim >= 3 else 1 for frame in sinM}
+    correctionInputSizes = {measRows * measCols * depth for depth in correctionDepths}
+    correctionOutputSizes = {newRows * newCols * depth for depth in correctionDepths}
 
-    def resample(value, isSinM):
+    def isVector(array):
+        return array.ndim == 1 or (array.ndim == 2 and min(array.shape) == 1)
+
+    def correctionGrid(array, name):
+        """'detector' (resample), 'resampled' (use as it is) or an error, see the docstring."""
+        if array.ndim >= 2 and array.shape[0] == measRows and array.shape[1] == measCols:
+            return 'detector'
+        if array.ndim >= 2 and array.shape[0] == newRows and array.shape[1] == newCols:
+            return 'resampled'
+        if isVector(array):
+            if array.size in correctionInputSizes and array.size not in correctionOutputSizes:
+                return 'detector'
+            if array.size in correctionOutputSizes:
+                return 'resampled'
+        raise ValueError('options.' + name + ' has the size ' + str(array.shape) + ', which is neither on the detector grid (' +
+                         str(measRows) + ' x ' + str(measCols) + ' pixels) nor on the resampled type-6 projection grid (' +
+                         str(newRows) + ' x ' + str(newCols) + ' pixels). Give it on either grid, as one image, one image per '
+                         'projection or one image per detector head (the first two dimensions are the detector rows and columns, '
+                         'or a vector of such images).')
+
+    def resample(value, isSinM, name='SinM', keepVector=False):
         if isinstance(value, list):
-            return [resample(v, isSinM) for v in value]
+            return [resample(v, isSinM, name, keepVector) for v in value]
         if isinstance(value, tuple):
-            return tuple(resample(v, isSinM) for v in value)
-        if isinstance(value, np.ndarray) and value.size > 0:
-            if isSinM and value.ndim <= 2:
-                if value.size % (measRows * measCols) != 0:
-                    raise ValueError('The number of elements in options.SinM is not a multiple of nRowsD * nColsD!')
+            return tuple(resample(v, isSinM, name, keepVector) for v in value)
+        if isSinM:
+            if isinstance(value, np.ndarray) and value.size > 0:
+                if value.ndim <= 2:
+                    if value.size % (measRows * measCols) != 0:
+                        raise ValueError('The number of elements in options.SinM is not a multiple of nRowsD * nColsD!')
+                    value = np.reshape(value, (measRows, measCols, -1), order='F')
+                if matches(value):
+                    value = _resampleArray(value, endRows, endCols, outputRows, outputCols)
+                    if crop:
+                        value = value[rowStart:rowStart + newRows, colStart:colStart + newCols, ...]
+                    return np.asfortranarray(value)
+            return value
+        if isinstance(value, np.ndarray) and value.size > 1:
+            if correctionGrid(value, name) == 'resampled':
+                return value
+            vector = isVector(value) and not matches(value)
+            if vector:
                 value = np.reshape(value, (measRows, measCols, -1), order='F')
-            if value.ndim == 1 and value.size in inputSizes and value.size not in outputSizes:
-                value = value.reshape((measRows, measCols, -1), order='F')
-            if matches(value):
-                value = _resampleArray(value, endRows, endCols, outputRows, outputCols)
-                if crop:
-                    value = value[rowStart:rowStart + newRows, colStart:colStart + newCols, ...]
-                return np.asfortranarray(value)
+            value = _resampleArray(value, endRows, endCols, outputRows, outputCols)
+            if crop:
+                value = value[rowStart:rowStart + newRows, colStart:colStart + newCols, ...]
+            if vector and keepVector:
+                return value.ravel(order='F')
+            return np.asfortranarray(value)
         return value
 
     mask = np.asarray(getattr(options, 'maskFP', np.empty(0)))
     if mask.size > 1:
-        heads = int(getattr(options, 'nHeads', 1))
-        inputSizes.add(measRows * measCols * heads)
-        outputSizes.add(newRows * newCols * heads)
-        onInputGrid = (mask.shape[:2] == (measRows, measCols) if mask.ndim >= 2
-                       else mask.size in inputSizes and mask.size not in outputSizes)
-        if onInputGrid:
+        if correctionGrid(mask, 'maskFP') == 'detector':
             mask = mask.reshape((measRows, measCols, -1), order='F')
             mask = _resampleDetectorMask(
                 mask, outputRows, outputCols, endRows / outputRows, endCols / outputCols,
@@ -347,11 +387,13 @@ def _resampleType6Measurements(options):
         print('Type-6 SPECT: resampling measurements from %d x %d to %d x %d pixels%s' %
               (measRows, measCols, newRows, newCols, suffix))
     options.SinM = resample(options.SinM, True)
-    options.ScatterC = resample(options.ScatterC, False)
+    options.ScatterC = resample(options.ScatterC, False, 'ScatterC')
     if hasattr(options, 'corrVector'):
-        options.corrVector = np.asarray(resample(options.corrVector, False), dtype=np.float32).ravel(order='F')
+        options.corrVector = np.asarray(resample(options.corrVector, False, 'corrVector'), dtype=np.float32).ravel(order='F')
     if hasattr(options, 'SinDelayed'):
-        options.SinDelayed = resample(options.SinDelayed, False)
+        options.SinDelayed = resample(options.SinDelayed, False, 'SinDelayed')
+    if hasattr(options, 'normalization'):
+        options.normalization = resample(options.normalization, False, 'normalization', keepVector=True)
     options.cropProjections = crop
     options.nRowsD = newRows
     options.nColsD = newCols
