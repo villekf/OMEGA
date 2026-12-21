@@ -346,7 +346,6 @@ void projectorType123(
 #elif defined(SENS) && defined(SPECT)
 	size_t idx = i.x + i.y * d_size_x + i.z * d_size_x * d_sizey;
 	if (i.x >= d_size_x || i.y >= d_sizey || i.z >= d_nProjections)
-		return;
 #elif defined(SENS)
 	int2 indz;
 	indz.x = i.z / rings;
@@ -550,6 +549,7 @@ void projectorType123(
 #ifdef NORM // Normalization included
 #if defined(SENS) && defined(NORMSENS)
 	// Lookup normalization for the list-mode sensitivity image using detector and ring-pair tables.
+	// Pairs outside the sinogram, or with zero normalization, do not contribute
 	local_norm = getNormSens(d_norm, d_sensXY, d_sensZ, i.x, i.y, indz, d_det_per_ring, rings);
 	if (local_norm == FLOAT_ZERO)
 		return;
