@@ -15,6 +15,26 @@ end
 % grids. Keep that layout inside this shared preparation entry point.
 if isfield(options, 'projector_type') && options.projector_type == 6
     options = regridAttenuationToUnionGrid(options);
+    % The SPECT map orientation (offangle, flipImageX/Y/Z) is skipped in projectorClass for multi-resolution maps, apply it here
+    % once: the regridding above is idempotent, so a marker keeps repeated calls from rotating/flipping the map again
+    if isfield(options, 'SPECT') && options.SPECT && ~(isfield(options, 'type6AttenuationOrientationApplied') && ...
+            options.type6AttenuationOrientationApplied)
+        if isfield(options, 'type6AttenuationGridDims')
+            mapDims = double(options.type6AttenuationGridDims(:).');
+        elseif isfield(options, 'multiResUnionDims')
+            mapDims = double(options.multiResUnionDims(:).');
+        else
+            mapDims = [];
+        end
+        if iscell(options.vaimennus)
+            for kk = 1 : numel(options.vaimennus)
+                options.vaimennus{kk} = orientType6Attenuation(options.vaimennus{kk}, mapDims, options);
+            end
+        else
+            options.vaimennus = orientType6Attenuation(options.vaimennus, mapDims, options);
+        end
+        options.type6AttenuationOrientationApplied = true;
+    end
     return
 end
 
@@ -353,6 +373,54 @@ options.multiResAttenuationPadded = true;
 options.type6AttenuationGridOrigin = targetOrigin;
 options.type6AttenuationGridSpacing = targetSpacing;
 options.type6AttenuationGridDims = targetDims;
+end
+
+function out = orientType6Attenuation(vol, mapDims, options)
+% Apply the SPECT map orientation controls (offangle, flipImageX/Y/Z) to every frame of a map that is on the union grid,
+% in the same order and with the same calls as for the other projectors below.
+out = vol;
+if isempty(vol)
+    return
+end
+doRotate = isfield(options, 'offangle') && options.offangle ~= 0;
+doFlipX = isfield(options, 'flipImageX') && options.flipImageX;
+doFlipY = isfield(options, 'flipImageY') && options.flipImageY;
+doFlipZ = isfield(options, 'flipImageZ') && options.flipImageZ;
+if ~(doRotate || doFlipX || doFlipY || doFlipZ)
+    return
+end
+isVec = isvector(vol);
+if isVec
+    if isempty(mapDims) || mod(numel(vol), prod(mapDims)) ~= 0
+        error('The type-6 attenuation map does not match the union grid, it cannot be rotated or flipped.');
+    end
+    dims = mapDims;
+else
+    dims = [size(vol, 1), size(vol, 2), size(vol, 3)];
+end
+nFrames = numel(vol) / prod(dims);
+frames = reshape(vol, [dims, nFrames]);
+for tt = 1 : nFrames
+    frame = frames(:, :, :, tt);
+    if doRotate
+        frame = imrotate(frame, options.offangle, 'bilinear', 'crop');
+    end
+    if doFlipX
+        frame = flip(frame, 2);
+    end
+    if doFlipY
+        frame = flip(frame, 1);
+    end
+    if doFlipZ
+        frame = flip(frame, 3);
+    end
+    frames(:, :, :, tt) = frame;
+end
+if isVec
+    out = frames(:);
+else
+    out = reshape(frames, size(vol));
+end
 end
 
 function valid = isMapSize(count, frameSize, nt)
