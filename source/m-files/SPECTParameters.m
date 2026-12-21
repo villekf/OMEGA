@@ -313,7 +313,7 @@ if options.projector_type == 6
         rowE = max(rowE);
         colE = max(colE);
         options.gFilter = options.gFilter(rowS:rowE, colS:colE, :);
-        options.gFilter = options.gFilter ./ sum(sum(options.gFilter, 1), 2);
+        options.gFilter = options.gFilter ./ sum(sum(options.gFilter, 1), 2); % Due to truncation the sum of every slice is not 1. Thus normalize by slice.
     end
 
     options.blurPlanes = (options.FOVa_x(1)/2 - (options.radiusPerProj .* cosd(panelTilt) - options.CORtoDetectorSurface)) / options.dx(1); % PSF shift
