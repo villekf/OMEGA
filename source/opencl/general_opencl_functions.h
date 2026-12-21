@@ -4067,16 +4067,17 @@ DEVICE void fastPDHGUpdate(
         }
         }
 #endif // defined(FASTNLM) || defined(FASTRDP) || defined(FASTGGMRF) || defined(FASTHYPER) || defined(FASTTV)
-        // Image-based preconditioning. The extra (multi-resolution) volumes are not preconditioned, as in the non-fused
-        // path and the power method
+        // Image-based preconditioning. With PDHG (FASTALG == 0) the extra (multi-resolution) volumes are not
+        // preconditioned, as in its non-fused path and the power method. The Poisson algorithms (FASTALG == 1:
+        // PKMA/MBSREM/BSREM) precondition every volume, as in their non-fused path
 #if FASTPRECOND == 1
         // Diagonal normalization preconditioner (type 0)
-        if (ii == 0) {
+        if (FASTALG == 1 || ii == 0) {
             rhs /= d_precond[idx];
         }
 #elif FASTPRECOND == 2
         // EM preconditioner (type 1)
-        if (ii == 0) {
+        if (FASTALG == 1 || ii == 0) {
 #if defined(MBSREM) && FASTALG == 1
             // MBSREM feeds the EM preconditioner the image mirrored about U/2 (alpha == U here)
             const float precEst = (curEst >= fastAlpha * FLOAT_HALF) ? (fastAlpha - curEst) : curEst;
