@@ -698,6 +698,34 @@ void projectorType4Forward(
 	const uint imNxy = d_N.x * d_N.y;
 	const uint imNvox = imNxy * d_N.z;
 #endif
+#if defined(CT) && defined(FP)
+    // End-point correction. The sample k stands for the ray segment [t_k - tStep / 2, t_k + tStep / 2], but the segments of the first and the last
+    // sample of the ray do not end at the entry and exit points of the volume. Without the correction the sum over- or undershoots the line integral
+    // by up to half a step at both ends, which matters when the image is not zero at the boundary (truncated objects, multi-resolution volumes).
+    // The weights of these two samples are thus corrected such that the segments cover the ray inside the volume exactly. With LARGEDIM the entry and
+    // exit points are those of the whole volume, i.e. nothing is done at the boundaries between the subvolumes and the correction is applied in the
+    // subvolume that has the first or the last sample of the whole ray
+    if (nSteps > 0U) {
+#ifdef LARGEDIM
+        const float tStartV = FMAX(tStartG, FLOAT_ZERO);
+        const float tEndV = FMIN(FMIN(FMIN(tMax.x, tMax.y), FMAX(tFrontZG, tBackZG)), FLOAT_ONE);
+#else
+        const float tStartV = tStart;
+        const float tEndV = tEnd;
+#endif
+        const float tLast = t0 + CFLOAT(nSteps - 1U) * tStep;
+        if (t0 - tStep < tStartV) {
+            const float wFirst = FMAX(FMIN((t0 - tStartV) / tStep - FLOAT_HALF, FLOAT_HALF), -FLOAT_HALF);
+            const float3 pFirst = (v * t0 + s - bmin) * d_scale;
+            denominator(axP, pFirst, stepLen * wFirst, d_OSEM);
+        }
+        if (tLast + tStep > tEndV) {
+            const float wLast = FMAX(FMIN((tEndV - tLast) / tStep - FLOAT_HALF, FLOAT_HALF), -FLOAT_HALF);
+            const float3 pLast = (v * tLast + s - bmin) * d_scale;
+            denominator(axP, pLast, stepLen * wLast, d_OSEM);
+        }
+    }
+#endif
     float3 p = MFLOAT3(FLOAT_ZERO, FLOAT_ZERO, FLOAT_ZERO);
 #ifdef TOF_CLIP
     if ((iiStart & 63u) != 0u) {
@@ -1073,7 +1101,7 @@ void projectorType4Backward(
     , IMAGE3D d_urefNLM TEX12
 #endif
 #if !defined(METAL)
-    // The NLM parameters are always passed as a fixed block so the host does not need matching NLTYPE conditionals.
+    // The NLM parameters (h, gamma, p, q, c, adaptive constant) are always passed as a fixed block so the host does not need matching NLTYPE conditionals.
     , const float fastNLMh, const float fastNLMgamma, const float fastNLMp, const float fastNLMq, const float fastNLMc, const float fastNLMs
 #endif
 #endif
@@ -1117,6 +1145,7 @@ void projectorType4Backward(
     , const float fastLambda, const float fastAlpha
 #endif
     , const float fastBeta, const float fastEpps, const uchar fastPositivity
+    // largeDim offsets
     , const LONG fastImOffset, const int fastPriorZOffset, const uchar fastStep
 #endif
 #ifdef FASTREGREUSE
