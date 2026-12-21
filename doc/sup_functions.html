@@ -1,61 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
 <html><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"><meta http-equiv="X-UA-Compatible" content="IE=edge,IE=9,chrome=1"><meta name="generator" content="MATLAB R2019a"><title>Supplementary functions</title><style type="text/css">.rtcContent { padding: 30px; } .S0 { margin: 3px 10px 5px 4px; padding: 0px; line-height: 28.7999992370605px; min-height: 0px; white-space: pre-wrap; color: rgb(213, 80, 0); font-family: Helvetica, Arial, sans-serif; font-style: normal; font-size: 24px; font-weight: normal; text-align: left;  }
-.S1 { margin: 2px 10px 9px 4px; padding: 0px; line-height: 21px; min-height: 0px; white-space: pre-wrap; color: rgb(0, 0, 0); font-family: Helvetica, Arial, sans-serif; font-style: normal; font-size: 14px; font-weight: normal; text-align: left;  }</style></head><body><div class = rtcContent><h1  class = 'S0'><span>Supplementary functions</span></h1><div  class = 'S1'><a href = "saveImage.html"><span>saveImage</span></a></div><div  class = 'S1'><span>Saves the output image to NIfTI, DICOM, Analyze, Interfile, MetaImage or raw format.</span></div><div  class = 'S1'><a href = "saveSinogram.html"><span>saveSinogram</span></a></div><div  class = 'S1'><span>Same as above, but for sinogram.</span></div><div  class = 'S1'><a href = "importData.html"><span>importData</span></a></div><div  class = 'S1'><span>Import NIfTI, DICOM, Analyze, Interfile, MetaImage or raw format data.</span></div><div  class = 'S1'><a href = "attenuationCT_to_511.html"><span>attenuationCT_to_511</span></a></div><div  class = 'S1'><span>Convert CT/HU values to 511 keV attenuation values.</span></div><div  class = 'S1'><a href = "create_atten_matrix_CT.html"><span>create_atten_matrix_CT</span></a></div><div  class = 'S1'><span>Automatically convert CT DICOM images to 511 keV attenuation values.</span></div><div  class = 'S1'><a href = "siddon_atten.html"><span>siddon_atten</span></a></div><div  class = 'S1'><span>Pure MATLAB code for Siddon.</span></div><div  class = 'S1'><a href = "plotMichelogram.html"><span>plotMichelogram</span></a></div><div  class = 'S1'><span>Plot a Michelogram with specified span and ring difference.</span></div><div  class = 'S1'><a href = "visualizeRawData.html"><span>visualizeRawData</span></a></div><div  class = 'S1'><span>Visualize raw list-mode data</span></div><div  class = 'S1'><a href = "improved_siddon_atten.html"><span>improved_siddon_atten</span></a></div><div  class = 'S1'><span>Pure MATLAB code for improved Siddon.</span></div><div  class = 'S1'><a href = "Siddon_algorithm.html"><span>Siddon_algorithm</span></a></div><div  class = 'S1'><span>C++ code for regular Siddon.</span></div><div  class = 'S1'><a href = "system_matrix_openCL.html"><span>system_matrix_openCL</span></a></div><div  class = 'S1'><span>System matrix creation in OpenCL.</span></div><div  class = 'S1'><a href = "Voxelized_phantom_handle.html"><span>Voxelized_phantom_handle</span></a></div><div  class = 'S1'><span>Convert an image into a GATE voxelized phantom.</span></div><div  class = 'S1'><a href = "Voxelized_source_handle.html"><span>Voxelized_source_handle</span></a></div><div  class = 'S1'><span>Convert and image into a GATE voxelized source.</span></div></div>
+.S1 { margin: 10px 10px 5px 4px; padding: 0px; line-height: 18px; min-height: 0px; white-space: pre-wrap; color: rgb(60, 60, 60); font-family: Helvetica, Arial, sans-serif; font-style: normal; font-size: 15px; font-weight: bold; text-align: left;  }
+.S2 { margin: 2px 10px 9px 4px; padding: 0px; line-height: 21px; min-height: 0px; white-space: pre-wrap; color: rgb(0, 0, 0); font-family: Helvetica, Arial, sans-serif; font-style: normal; font-size: 14px; font-weight: normal; text-align: left;  }</style></head><body><div class = rtcContent><a name="2"></a><h1  class = 'S0'><span>Supplementary functions</span></h1><div  class = 'S2'><span>Functions that are useful but not needed in a basic reconstruction. MATLAB/GNU Octave functions only. For details of a function, type </span><span style=' font-family: monospace;'>help name</span><span> or </span><span style=' font-family: monospace;'>doc name</span><span> in MATLAB. The Python API is documented on Read the Docs: </span><a href = "https://omega-doc.readthedocs.io/latest/index.html"><span>https://omega-doc.readthedocs.io/latest/index.html</span></a><span>.</span></div><h4  class = 'S1'><span>Saving and importing</span></h4><div  class = 'S2'><span style=' font-family: monospace;'>saveImage</span><span> - Saves reconstructed images in DICOM, NIfTI, Analyze 7.5, Interfile, MetaImage or raw format.</span></div><div  class = 'S2'><span style=' font-family: monospace;'>saveSinogram</span><span> - Saves a sinogram in DICOM, NIfTI, Analyze 7.5 or raw binary format.</span></div><div  class = 'S2'><span style=' font-family: monospace;'>saveInterfile</span><span> - Saves a 3D or 4D image in Interfile format.</span></div><div  class = 'S2'><span style=' font-family: monospace;'>saveMetaImage</span><span> - Saves a 3D or 4D image in MetaImage format.</span></div><div  class = 'S2'><span style=' font-family: monospace;'>importData</span><span> - Imports DICOM, NIfTI, Analyze 7.5, Interfile, MetaImage or raw data into a matrix.</span></div><h4  class = 'S1'><span>Conversions</span></h4><div  class = 'S2'><span style=' font-family: monospace;'>attenuationCT_to_511</span><span> - Scales CT (HU) values to 511 keV attenuation coefficients.</span></div><div  class = 'S2'><span style=' font-family: monospace;'>attenuation122_to_511</span><span> - Scales 122 keV attenuation coefficients to 511 keV.</span></div><div  class = 'S2'><span style=' font-family: monospace;'>HU_to_mu</span><span> - Converts CT (HU) values to linear attenuation coefficients at a given energy (keV).</span></div><div  class = 'S2'><span style=' font-family: monospace;'>warpToReference</span><span> - Resamples a volume from one imref3d grid to another.</span></div><div  class = 'S2'><span style=' font-family: monospace;'>scaleImages</span><span> - Scales reconstructed images to Bq/mL.</span></div><div  class = 'S2'><span style=' font-family: monospace;'>quantificationFactorBiograph</span><span> - Computes the factor that converts a Biograph Vision image reconstructed with OMEGA to Bq/mL.</span></div><h4  class = 'S1'><span>Visualization</span></h4><div  class = 'S2'><span style=' font-family: monospace;'>volume3Dviewer</span><span> - Visualizes a stack of slices from a 3D or 4D grayscale volume.</span></div><div  class = 'S2'><span style=' font-family: monospace;'>visualize_pet</span><span> - Visualization of PET reconstructions (no longer maintained, use volume3Dviewer).</span></div><div  class = 'S2'><span style=' font-family: monospace;'>visualizeRawData</span><span> - Visualizes raw list-mode data created by load_data.</span></div><div  class = 'S2'><span style=' font-family: monospace;'>plotMichelogram</span><span> - Plots a Michelogram for the given ring count, span and ring difference.</span></div><h4  class = 'S1'><span>Other utilities</span></h4><div  class = 'S2'><span style=' font-family: monospace;'>ndist_max</span><span> - Determines suggested Ndist values.</span></div><div  class = 'S2'><span style=' font-family: monospace;'>repeat_elem</span><span> - Repeats the elements of a vector or matrix by the values in a vector.</span></div><div  class = 'S2'><span>For the usage of these functions in a reconstruction, see the usage page on Read the Docs: </span><a href = "https://omega-doc.readthedocs.io/latest/usage.html"><span>https://omega-doc.readthedocs.io/latest/usage.html</span></a><span>.</span></div></div>
 <br>
-<!-- 
-##### SOURCE BEGIN #####
-%% Supplementary functions
-% <saveImage.html saveImage>
-% 
-% Saves the output image to NIfTI, DICOM, Analyze, Interfile, MetaImage or raw 
-% format.
-% 
-% <saveSinogram.html saveSinogram>
-% 
-% Same as above, but for sinogram.
-% 
-% <importData.html importData>
-% 
-% Import NIfTI, DICOM, Analyze, Interfile, MetaImage or raw format data.
-% 
-% <attenuationCT_to_511.html attenuationCT_to_511>
-% 
-% Convert CT/HU values to 511 keV attenuation values.
-% 
-% <create_atten_matrix_CT.html create_atten_matrix_CT>
-% 
-% Automatically convert CT DICOM images to 511 keV attenuation values.
-% 
-% <siddon_atten.html siddon_atten>
-% 
-% Pure MATLAB code for Siddon.
-% 
-% <plotMichelogram.html plotMichelogram>
-% 
-% Plot a Michelogram with specified span and ring difference.
-% 
-% <visualizeRawData.html visualizeRawData>
-% 
-% Visualize raw list-mode data
-% 
-% <improved_siddon_atten.html improved_siddon_atten>
-% 
-% Pure MATLAB code for improved Siddon.
-% 
-% <Siddon_algorithm.html Siddon_algorithm>
-% 
-% C++ code for regular Siddon.
-% 
-% <system_matrix_openCL.html system_matrix_openCL>
-% 
-% System matrix creation in OpenCL.
-% 
-% <Voxelized_phantom_handle.html Voxelized_phantom_handle>
-% 
-% Convert an image into a GATE voxelized phantom.
-% 
-% <Voxelized_source_handle.html Voxelized_source_handle>
-% 
-% Convert and image into a GATE voxelized source.
-##### SOURCE END #####
---></body></html>
+</body></html>
