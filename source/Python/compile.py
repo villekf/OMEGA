@@ -9,7 +9,9 @@ def CommandLine(args=None):
     parser.add_argument("-A", "--AF", help = "Example: -A /path/to/ArrayFire", required = False, default = "")
     parser.add_argument("-O", "--OpenCL", help = "Example: -O /path/to/OpenCL", required = False, default = "")
     parser.add_argument("-R", "--Root", help = "Example: -R /path/to/ROOT", required = False, default = "")
+    parser.add_argument("--no-hip", dest = "noHip", action = "store_true", help = "Do not build the HIP version even if ROCm is found (builds CUDA instead)")
     arg = parser.parse_args(args)
+    noHip = arg.noHip
     openclpath = arg.OpenCL
     rpath = arg.Root
     afpath = arg.AF
@@ -22,6 +24,24 @@ def CommandLine(args=None):
         outputPath = os.path.abspath(os.path.join(os.path.dirname( __file__ ), '..', 'libs'))
     else:
         outputPath = fPath
+
+    # OMEGA version, compiled into the libraries (omegaVersion()) so that the Python loader can detect libraries built for another version
+    versionFile = os.path.join(fPath, '..', '__init__.py') if os.path.exists(os.path.join(fPath, 'usingPyPi.py')) else os.path.join(fPath, 'omegatomo', '__init__.py')
+    verNum = [0, 0, 0]
+    try:
+        import re
+        with open(versionFile, 'r', encoding='utf-8') as vf:
+            verMatch = re.search(r"__version__\s*=\s*['\"]([^'\"]+)['\"]", vf.read())
+        if verMatch is None:
+            raise ValueError('__version__ not found')
+        verParts = re.findall(r'\d+', verMatch.group(1))
+        for ii in range(min(3, len(verParts))):
+            verNum[ii] = int(verParts[ii])
+    except (OSError, ValueError):
+        print('Warning: could not read the OMEGA version from ' + versionFile + '. The libraries are built without version information and will not be accepted by the Python loader.')
+        verNum = [0, 0, 0]
+    verDefsWin = ' /DOMEGA_VERSION_MAJOR=%d /DOMEGA_VERSION_MINOR=%d /DOMEGA_VERSION_PATCH=%d' % tuple(verNum)
+    verDefsList = ['-DOMEGA_VERSION_MAJOR=%d' % verNum[0], '-DOMEGA_VERSION_MINOR=%d' % verNum[1], '-DOMEGA_VERSION_PATCH=%d' % verNum[2]]
 
     if os.name == 'nt':
         def find_visual_studio():
@@ -161,15 +181,15 @@ def CommandLine(args=None):
             raise ValueError('ArrayFire not found! Please install ArrayFire and make sure that AF_PATH is set, or give the path with compile.py -A /path/to/ArrayFire')
         sdir = os.path.abspath(os.path.join(os.path.dirname( __file__ ), '..', 'cpp'))
         if len(openclpath) > 0:
-            options = '/O2 /DOPENCL /DAF /DAF_RELEASE /DAF_OPENCL /D__x86_64 /LD /EHsc /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + openclpath + '"'
+            options = '/O2 /DOPENCL /DAF /DAF_RELEASE /DAF_OPENCL /D__x86_64 /LD /EHsc' + verDefsWin + ' /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + openclpath + '"'
             libs = '"OpenCL.lib" "afopencl.lib"'
             link = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + opencllib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\OpenCL_matrixfree_lib.dll"'
             files = '"' + sdir + '\\omega_maincpp.cpp"'
             compile_command = compiler + ' ' + options + ' ' + files + ' ' + link
-            options2 = '/O2 /DOPENCL /DAF /DMTYPE /DAF_RELEASE /DAF_OPENCL /D__x86_64 /LD /EHsc /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + openclpath + '"'
+            options2 = '/O2 /DOPENCL /DAF /DMTYPE /DAF_RELEASE /DAF_OPENCL /D__x86_64 /LD /EHsc' + verDefsWin + ' /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + openclpath + '"'
             link2 = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + opencllib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\OpenCL_matrixfree_uint16_lib.dll"'
             compile_command2 = compiler + ' ' + options2 + ' ' + files + ' ' + link2
-            options3 = '/O2 /DOPENCL /DAF /DMTYPE2 /DAF_RELEASE /DAF_OPENCL /D__x86_64 /LD /EHsc /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + openclpath + '"'
+            options3 = '/O2 /DOPENCL /DAF /DMTYPE2 /DAF_RELEASE /DAF_OPENCL /D__x86_64 /LD /EHsc' + verDefsWin + ' /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + openclpath + '"'
             link3 = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + opencllib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\OpenCL_matrixfree_uint8_lib.dll"'
             compile_command3 = compiler + ' ' + options3 + ' ' + files + ' ' + link3
             if clfound:
@@ -189,7 +209,7 @@ def CommandLine(args=None):
                     result = compileWindows(compile_command3, 'OpenCL support compiled successfully!', "OpenCL build failed")
                     print(result)
         # HIP is tried first, CUDA is used only if the HIP build fails or ROCm is not found.
-        # Both produce the same CUDA_matrixfree_lib output names, see install_mex.m.
+        # HIP builds HIP_matrixfree_lib* and CUDA builds CUDA_matrixfree_lib* (see install_mex.m); the runtime uses the HIP build if it exists.
         hipRoot = ''
         hippath = ''
         hiplib = ''
@@ -209,17 +229,19 @@ def CommandLine(args=None):
         if len(hipRoot) > 0 and os.path.exists(os.path.join(hipRoot, 'include', 'hip')):
             hippath = os.path.join(hipRoot, 'include')
             hiplib = os.path.join(hipRoot, 'lib')
-        if len(hippath) > 0:
-            options = '/std:c++17 /O2 /DHIP /DAF /DAF_RELEASE /DAF_CUDA /D__HIP_PLATFORM_AMD__ /D__x86_64 /LD /EHsc /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + hippath + '"'
+        if noHip:
+            print('HIP skipped (--no-hip).')
+        elif len(hippath) > 0:
+            options = '/std:c++17 /O2 /DHIP /DAF /DAF_RELEASE /DAF_CUDA /D__HIP_PLATFORM_AMD__ /D__x86_64 /LD /EHsc' + verDefsWin + ' /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + hippath + '"'
             libs = '"amdhip64.lib" "hiprtc.lib" "afcuda.lib"'
-            link = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + hiplib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\CUDA_matrixfree_lib.dll"'
+            link = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + hiplib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\HIP_matrixfree_lib.dll"'
             files = '"' + sdir + '\\omega_maincpp.cpp"'
             compile_command = compiler + ' ' + options + ' ' + files + ' ' + link
-            options2 = '/std:c++17 /O2 /DHIP /DAF /DMTYPE /DAF_RELEASE /DAF_CUDA /D__HIP_PLATFORM_AMD__ /D__x86_64 /LD /EHsc /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + hippath + '"'
-            link2 = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + hiplib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\CUDA_matrixfree_uint16_lib.dll"'
+            options2 = '/std:c++17 /O2 /DHIP /DAF /DMTYPE /DAF_RELEASE /DAF_CUDA /D__HIP_PLATFORM_AMD__ /D__x86_64 /LD /EHsc' + verDefsWin + ' /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + hippath + '"'
+            link2 = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + hiplib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\HIP_matrixfree_uint16_lib.dll"'
             compile_command2 = compiler + ' ' + options2 + ' ' + files + ' ' + link2
-            options3 = '/std:c++17 /O2 /DHIP /DAF /DMTYPE2 /DAF_RELEASE /DAF_CUDA /D__HIP_PLATFORM_AMD__ /D__x86_64 /LD /EHsc /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + hippath + '"'
-            link3 = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + hiplib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\CUDA_matrixfree_uint8_lib.dll"'
+            options3 = '/std:c++17 /O2 /DHIP /DAF /DMTYPE2 /DAF_RELEASE /DAF_CUDA /D__HIP_PLATFORM_AMD__ /D__x86_64 /LD /EHsc' + verDefsWin + ' /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + hippath + '"'
+            link3 = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + hiplib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\HIP_matrixfree_uint8_lib.dll"'
             compile_command3 = compiler + ' ' + options3 + ' ' + files + ' ' + link3
             if clfound:
                     try:
@@ -243,15 +265,15 @@ def CommandLine(args=None):
             cudapath = os.environ['CUDA_PATH'] + '\\include'
             cudalib = os.environ['CUDA_PATH'] + '\\lib\\x64'
         if len(cudapath) > 0:
-            options = '/O2 /DCUDA /DAF /DAF_RELEASE /DAF_CUDA /D__x86_64 /LD /EHsc /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + cudapath + '"'
+            options = '/O2 /DCUDA /DAF /DAF_RELEASE /DAF_CUDA /D__x86_64 /LD /EHsc' + verDefsWin + ' /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + cudapath + '"'
             libs = '"cuda.lib" "nvrtc.lib" "afcuda.lib"'
             link = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + cudalib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\CUDA_matrixfree_lib.dll"'
             files = '"' + sdir + '\\omega_maincpp.cpp"'
             compile_command = compiler + ' ' + options + ' ' + files + ' ' + link
-            options2 = '/O2 /DCUDA /DAF /DMTYPE /DAF_RELEASE /DAF_CUDA /D__x86_64 /LD /EHsc /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + cudapath + '"'
+            options2 = '/O2 /DCUDA /DAF /DMTYPE /DAF_RELEASE /DAF_CUDA /D__x86_64 /LD /EHsc' + verDefsWin + ' /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + cudapath + '"'
             link2 = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + cudalib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\CUDA_matrixfree_uint16_lib.dll"'
             compile_command2 = compiler + ' ' + options2 + ' ' + files + ' ' + link2
-            options3 = '/O2 /DCUDA /DAF /DMTYPE2 /DAF_RELEASE /DAF_CUDA /D__x86_64 /LD /EHsc /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + cudapath + '"'
+            options3 = '/O2 /DCUDA /DAF /DMTYPE2 /DAF_RELEASE /DAF_CUDA /D__x86_64 /LD /EHsc' + verDefsWin + ' /I"' + sdir + '" /I"' + afpath + '"' + ' /I"' + cudapath + '"'
             link3 = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /LIBPATH:"' + cudalib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\CUDA_matrixfree_uint8_lib.dll"'
             compile_command3 = compiler + ' ' + options3 + ' ' + files + ' ' + link3
             if clfound:
@@ -309,7 +331,7 @@ def CommandLine(args=None):
 
 
 
-        options = '/O2 /openmp /DCPU /DAF /DAF_RELEASE /DAF_CPU /D__x86_64 /LD /EHsc /I"' + sdir + '" /I"' + afpath + '"'
+        options = '/O2 /openmp /DCPU /DAF /DAF_RELEASE /DAF_CPU /D__x86_64 /LD /EHsc' + verDefsWin + ' /I"' + sdir + '" /I"' + afpath + '"'
         libs = '"afcpu.lib"'
         link = '/link ' + libs + ' /LIBPATH:"' + aflib + '" /MACHINE:X64 /OUT:"' + outputPath + '\\CPU_matrixfree_lib.dll"'
         files = '"' + sdir + '\\omega_maincpp.cpp"'
@@ -411,6 +433,7 @@ def CommandLine(args=None):
                 '-fPIC',
                 '-DMETAL',
                 '-DAF',
+                *verDefsList,
                 '-I' + sdir,
                 '-I' + afpath,
 
@@ -439,6 +462,7 @@ def CommandLine(args=None):
                 '-fPIC',
                 '-DMETAL',
                 '-DAF',
+                *verDefsList,
                 '-DMTYPE',
                 '-I' + sdir,
                 '-I' + afpath,
@@ -466,6 +490,7 @@ def CommandLine(args=None):
                 '-fPIC',
                 '-DMETAL',
                 '-DAF',
+                *verDefsList,
                 '-DMTYPE2',
                 '-I' + sdir,
                 '-I' + afpath,
@@ -538,21 +563,21 @@ def CommandLine(args=None):
         # compile_command = [compiler, options, files, link]
         # print(compile_command)
         try:
-            result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DOPENCL', '-DAF', '-DAF_OPENCL', '-I' + sdir, '-I' + afpath, '-I' + openclpath,
+            result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DOPENCL', '-DAF', *verDefsList, '-DAF_OPENCL', '-I' + sdir, '-I' + afpath, '-I' + openclpath,
                                                 link1, link, files, lib1, lib2, lib3, lib4], check=True)
             if result.stderr is None:
                     link = '-o' + outputPath + '/OpenCL_matrixfree_uint16_lib.so'
-                    result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DOPENCL', '-DAF', '-DAF_OPENCL', '-DMTYPE', '-I' + sdir, '-I' + afpath, '-I' + openclpath,
+                    result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DOPENCL', '-DAF', *verDefsList, '-DAF_OPENCL', '-DMTYPE', '-I' + sdir, '-I' + afpath, '-I' + openclpath,
                                                     link1, link, files, lib1, lib2, lib3, lib4], check=True)
                     if result.stderr is None:
                         link = '-o' + outputPath + '/OpenCL_matrixfree_uint8_lib.so'
-                        result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DOPENCL', '-DAF', '-DAF_OPENCL', '-DMTYPE2', '-I' + sdir, '-I' + afpath, '-I' + openclpath,
+                        result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DOPENCL', '-DAF', *verDefsList, '-DAF_OPENCL', '-DMTYPE2', '-I' + sdir, '-I' + afpath, '-I' + openclpath,
                                                         link1, link, files, lib1, lib2, lib3, lib4], check=True)
                     print('OpenCL support compiled successfully!')
         except Exception:
             print("OpenCL build failed")
         # HIP is tried first, CUDA is used only if the HIP build fails or ROCm is not found.
-        # Both produce the same CUDA_matrixfree_lib output names, see install_mex.m.
+        # HIP builds HIP_matrixfree_lib* and CUDA builds CUDA_matrixfree_lib* (see install_mex.m); the runtime uses the HIP build if it exists.
         # NOTE: ROCm uses lib, not lib64.
         hipRoot = ''
         hippath = ''
@@ -567,21 +592,23 @@ def CommandLine(args=None):
         if len(hipRoot) > 0 and os.path.exists(os.path.join(hipRoot, 'include', 'hip')):
             hippath = os.path.join(hipRoot, 'include')
             hiplib = os.path.join(hipRoot, 'lib')
-        if len(hippath) > 0:
+        if noHip:
+            print('HIP skipped (--no-hip).')
+        elif len(hippath) > 0:
             lib1 = '-L' + hiplib
             lib3 = '-lamdhip64'
             lib4 = '-lafcuda'
             lib5 = '-lhiprtc'
-            link = '-o' + outputPath + '/CUDA_matrixfree_lib.so'
+            link = '-o' + outputPath + '/HIP_matrixfree_lib.so'
             files = '' + sdir + '/omega_maincpp.cpp'
             try:
-                    result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-std=c++17', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', '-I' + sdir, '-I' + afpath, '-I' + hippath,
+                    result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-std=c++17', '-DHIP', '-DAF', *verDefsList, '-D__HIP_PLATFORM_AMD__', '-I' + sdir, '-I' + afpath, '-I' + hippath,
                                                     link1, link, files, lib1, lib2, lib3, lib4, lib5], check=True)
-                    link = '-o' + outputPath + '/CUDA_matrixfree_uint16_lib.so'
-                    result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-std=c++17', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', '-DMTYPE', '-I' + sdir, '-I' + afpath, '-I' + hippath,
+                    link = '-o' + outputPath + '/HIP_matrixfree_uint16_lib.so'
+                    result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-std=c++17', '-DHIP', '-DAF', *verDefsList, '-D__HIP_PLATFORM_AMD__', '-DMTYPE', '-I' + sdir, '-I' + afpath, '-I' + hippath,
                                                     link1, link, files, lib1, lib2, lib3, lib4, lib5], check=True)
-                    link = '-o' + outputPath + '/CUDA_matrixfree_uint8_lib.so'
-                    result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-std=c++17', '-DHIP', '-DAF', '-D__HIP_PLATFORM_AMD__', '-DMTYPE2', '-I' + sdir, '-I' + afpath, '-I' + hippath,
+                    link = '-o' + outputPath + '/HIP_matrixfree_uint8_lib.so'
+                    result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-std=c++17', '-DHIP', '-DAF', *verDefsList, '-D__HIP_PLATFORM_AMD__', '-DMTYPE2', '-I' + sdir, '-I' + afpath, '-I' + hippath,
                                                     link1, link, files, lib1, lib2, lib3, lib4, lib5], check=True)
                     hipBuilt = True
                     print('HIP support compiled successfully!')
@@ -607,15 +634,15 @@ def CommandLine(args=None):
             link = '-o' + outputPath + '/CUDA_matrixfree_lib.so'
             files = '' + sdir + '/omega_maincpp.cpp'
             try:
-                    result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DCUDA', '-DAF', '-DAF_CUDA', '-I' + sdir, '-I' + afpath, '-I' + cudapath,
+                    result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DCUDA', '-DAF', *verDefsList, '-DAF_CUDA', '-I' + sdir, '-I' + afpath, '-I' + cudapath,
                                                     link1, link, files, lib1, lib2, lib3, lib4, lib5], check=True)
                     if result.stderr is None:
                         link = '-o' + outputPath + '/CUDA_matrixfree_uint16_lib.so'
-                        result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DCUDA', '-DAF', '-DAF_CUDA', '-DMTYPE', '-I' + sdir, '-I' + afpath, '-I' + cudapath,
+                        result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DCUDA', '-DAF', *verDefsList, '-DAF_CUDA', '-DMTYPE', '-I' + sdir, '-I' + afpath, '-I' + cudapath,
                                                         link1, link, files, lib1, lib2, lib3, lib4, lib5], check=True)
                         if result.stderr is None:
                             link = '-o' + outputPath + '/CUDA_matrixfree_uint8_lib.so'
-                            result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DCUDA', '-DAF', '-DAF_CUDA', '-DMTYPE2', '-I' + sdir, '-I' + afpath, '-I' + cudapath,
+                            result = subprocess.run([compiler, '-shared', '-O2', '-fPIC', '-DCUDA', '-DAF', *verDefsList, '-DAF_CUDA', '-DMTYPE2', '-I' + sdir, '-I' + afpath, '-I' + cudapath,
                                                                 link1, link, files, lib1, lib2, lib3, lib4, lib5], check=True)
                         print('CUDA support compiled successfully!')
             except Exception:
@@ -626,7 +653,7 @@ def CommandLine(args=None):
         link = '-o' + outputPath + '/CPU_matrixfree_lib.so'
         files = '' + sdir + '/omega_maincpp.cpp'
         try:
-            result = subprocess.run([compiler, '-shared', '-O2','-fopenmp', '-fPIC', '-DCPU', '-DAF', '-DAF_CPU', '-I' + sdir, '-I' + afpath,
+            result = subprocess.run([compiler, '-shared', '-O2','-fopenmp', '-fPIC', '-DCPU', '-DAF', *verDefsList, '-DAF_CPU', '-I' + sdir, '-I' + afpath,
                                                 link1, link, files, lib2, lib4], check=True)
             if result.stderr is None:
                     print('CPU support compiled successfully!')
