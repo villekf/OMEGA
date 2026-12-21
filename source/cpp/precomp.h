@@ -137,33 +137,24 @@ typedef struct CDRFLayout6_ {
 } CDRFLayout6;
 
 // How the fused type-6 kernels turn the accumulated attenuation S_k (the sum of the attenuation of the planes 0 ... k, including the plane
-// k itself, along the depth from the detector side) into the attenuation factor of the voxels of plane k, voxel size dx. The environment
-// variable TYPE6_ATTCONV: 2 (the default, variable not set or invalid) = exp(-dx * S_(k-1)) * (1 - exp(-t)) / t, t = dx * (S_k - S_(k-1)),
+// k itself, along the depth from the detector side) into the attenuation factor of the voxels of plane k, voxel size dx. The option
+// type6AttenuationMode (inputScalars.type6AttenuationMode): 2 (the default) = exp(-dx * S_(k-1)) * (1 - exp(-t)) / t, t = dx * (S_k - S_(k-1)),
 // the attenuation averaged exactly over the thickness of the emitting voxel (exact for a constant emission and attenuation within the
 // voxel); it is the default because it is independent of the voxel size, which is required for a consistent multi-resolution (verified
 // on CUDA: removes most of the multires attenuated-FP deficit); 0 = exp(-dx * S_k), the attenuation through the whole thickness of the
 // voxel (the behaviour before 2026-10, ~1.5% lower attenuated projections, depends on the voxel size); 1 = exp(-dx * (S_(k-1) + S_k) / 2),
 // the attenuation to the centre of the voxel (practically equal to 2). S_(-1) = 0. The ArrayFire pipeline (attenuationFactorType6) uses
-// the same one. It is read once, when first used
-inline int type6AttConv() {
-	static const int mode = []() {
-		int m = 2;
-#ifdef _WIN32
-		char* val = nullptr;
-		size_t len = 0;
-		if (_dupenv_s(&val, &len, "TYPE6_ATTCONV") == 0 && val != nullptr) {
-			if (val[0] == '0' || val[0] == '1' || val[0] == '2')
-				m = val[0] - '0';
-			free(val);
-		}
-#else
-		const char* val = std::getenv("TYPE6_ATTCONV");
-		if (val != nullptr && (val[0] == '0' || val[0] == '1' || val[0] == '2'))
-			m = val[0] - '0';
-#endif
-		return m;
-	}();
-	return mode;
+// the same one. A value other than 0, 1 or 2 is replaced by 2 with a warning (printed once)
+inline void mexPrint(const char* str);
+inline int type6AttConv(const int mode) {
+	if (mode >= 0 && mode <= 2)
+		return mode;
+	static bool warned = false;
+	if (!warned) {
+		warned = true;
+		mexPrint("WARNING: options.type6AttenuationMode must be 0 (whole voxel), 1 (centre) or 2 (average). Using 2.");
+	}
+	return 2;
 }
 
 // The per-view parameters of the batched fused type-6 kernels (rotateB, rotateBackB, cdrfAxialB, cdrfTransFPB, cdrfTransBPB,
@@ -312,30 +303,6 @@ inline double rotVarType6(const double cosa, const double sina, const double off
 	return v;
 }
 
-// Whether the transaxial response is narrowed by the variance that the rotation of the view adds (the default), or by the constant
-// sigmaCoeff^2 (= 0.18, a FWHM of one voxel) of before: the environment variable TYPE6_ROTCOMP = 0 gives the constant (for comparing).
-// It is read once
-inline bool type6RotComp() {
-	static const bool on = []() {
-		bool m = true;
-#ifdef _WIN32
-		char* val = nullptr;
-		size_t len = 0;
-		if (_dupenv_s(&val, &len, "TYPE6_ROTCOMP") == 0 && val != nullptr) {
-			if (val[0] == '0')
-				m = false;
-			free(val);
-		}
-#else
-		const char* val = std::getenv("TYPE6_ROTCOMP");
-		if (val != nullptr && val[0] == '0')
-			m = false;
-#endif
-		return m;
-	}();
-	return on;
-}
-
 // Test switch for the rotation images of the type-6 projector (the environment variable TYPE6_FORCE_TEX_FAIL), so that the paths of a
 // device that cannot make them can be tested on one that can: 1 makes the probe of ProjectorClass::addProjector report that the images
 // are not supported, and the projector falls back to buffers; 2 lets the probe pass but makes the creation of the first rotation image
@@ -391,10 +358,10 @@ typedef struct structForScalars {
 	// Internal: the forward projection writes the raw line integral of its input (no 1/L scaling or corrections). Used to precompute the
 	// attenuation factors of largeDim from the attenuation image. Not exposed to MATLAB or Python
 	bool largeDimAttenLI = false;
-	// Number of z-subvolumes (chunks). With largeDim the image is streamed in this many subvolumes, the value 1 (not set) is resolved to 32 (at most
+	// Number of z-subvolumes (chunks). With largeDim the image is streamed in this many subvolumes, the value 0 (not set) is resolved to 32 (at most
 	// the number of slices) in reconstructionAF(). Without largeDim a value above one is the requested number of z-slabs of the forward projection,
-	// see nSlabFP. 1 = off
-	uint32_t nChunks = 1U;
+	// see nSlabFP. 0 or 1 = off
+	uint32_t nChunks = 0U;
 	// Number of z-slabs of the regular-path (non-largeDim) forward projection of the projector types 1, 4 and 5, 0 if not used. Set once in reconstructionAF()
 	uint32_t nSlabFP = 0U;
 	// True if the z-slab forward projection is used together with a prior (NLM, RDP, hyperbolic, GGMRF, TV) that reads the forward projection image
@@ -500,6 +467,11 @@ typedef struct structForScalars {
 	float CDRFCoeffs6[5] = { 0.f, 0.f, 0.f, 0.f, 0.f };
 	// Type-6 cache limit in MiB. Negative selects automatic sizing.
 	float type6Cache = -1.f;
+	// Type-6 attenuation conversion (option type6AttenuationMode): 0 = through the whole voxel, 1 = to the voxel centre, 2 = averaged over the voxel
+	int type6AttenuationMode = 2;
+	// Whether the transaxial response of the type-6 on-the-fly CDRF is narrowed by the variance that the rotation of the view adds (option
+	// type6RotationCompensation, the default), or by the constant sigmaCoeff^2 (= 0.18, a FWHM of one voxel) of before (false, for comparing)
+	bool type6RotationCompensation = true;
 	// The largest absolute lateral shift of the detector panel over all projections of the rotation-based
 	// SPECT projector, in mm (the maximum of |blurPlanes2F| * dx[0]). Used to size the rotated grid of the
 	// main volume with multi-resolution, see rotGridType6
