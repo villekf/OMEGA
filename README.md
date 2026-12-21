@@ -95,22 +95,22 @@ Examples for MATLAB/GNU Octave are located in `/path/to/OMEGA/main-files` and fo
 ## System Requirements
 OMEGA can be run from either MATLAB, GNU Octave or Python.
 
-The software has been tested with MATLAB versions 2022a, 2023b, 2024a, 2024b and 2025a. For Octave, any version above 5.0 should be fine though io, statistics and image packages are required for some features. For Python 3.8 and above should work, though most likely earlier versions will work too. NumPy version 1.20 is required for the Python version, but newer versions of NumPy work fine too.
+The software has been tested with MATLAB versions 2024a, 2024b and 2026b. For Octave, any version above 5.0 should be fine though io, statistics and image packages are required for some features. For Python 3.9 and above should work, though most likely earlier versions will work too. NumPy version 1.20 is required for the Python version, but newer versions of NumPy work fine too.
 
-A C++11 compiler is required when manually compiling. On Windows, [Visual Studio](https://visualstudio.microsoft.com/) 2019 or 2022 is recommended with "Desktop development with C++", no other options are required. On Linux, use the g++ compiler that comes with your distribution whenever possible. Note that MATLAB only supports certain compiler versions, so please check the [supported compilers table](https://www.mathworks.com/support/requirements/supported-compilers-linux.html). On MacOS, [Xcode](https://apps.apple.com/us/app/xcode/id497799835?mt=12) should be used.
+A C++11 compiler is required when manually compiling. On Windows, [Visual Studio](https://visualstudio.microsoft.com/) 2022 or 2026 is recommended with "Desktop development with C++", no other options are required. On Linux, use the g++ compiler that comes with your distribution whenever possible. Note that MATLAB only supports certain compiler versions, so please check the [supported compilers table](https://www.mathworks.com/support/requirements/supported-compilers-linux.html). On MacOS, [Xcode](https://apps.apple.com/us/app/xcode/id497799835?mt=12) should be used.
 
-OpenCL functionality requires an OpenCL 1.2 (or higher) compatible device and driver, the OpenCL headers are bundled with OMEGA, but building requires the OpenCL library. CUDA functionality requires the CUDA toolkit and a CUDA-capable device. HIP (AMD GPUs) requires ROCm 7.0 or newer. On MacOS only Metal is supported (Apple Silicon). [ArrayFire](https://arrayfire.com/binaries/) libraries are required for the built-in algorithms (implementation 2) in MATLAB, Octave and Python. Python custom algorithms with the projection operators do not need ArrayFire.
+OpenCL functionality requires an OpenCL 1.2 (or higher) compatible device and driver, the OpenCL headers are bundled with OMEGA, but compilation requires the OpenCL library. CUDA functionality requires the CUDA toolkit and a CUDA-capable device. HIP (AMD GPUs) requires ROCm 7.0 or newer. On MacOS only Metal is supported (Apple Silicon). [ArrayFire](https://arrayfire.com/binaries/) libraries are required for the built-in algorithms (implementation 2) in MATLAB, Octave and Python. Python custom algorithms with the projection operators do not need ArrayFire.
 
 The following third-party MATLAB codes are NOT required, but can be useful in certain specialized cases as they can be optionally used:
-- [Shuffle](https://www.mathworks.com/matlabcentral/fileexchange/27076-shuffle), used for random subset sampling
-- [vol3d v2](https://www.mathworks.com/matlabcentral/fileexchange/22940-vol3d-v2), used for 3D visualization
+- [Shuffle](https://www.mathworks.com/matlabcentral/fileexchange/27076-shuffle), can used for random subset sampling
+- [vol3d v2](https://www.mathworks.com/matlabcentral/fileexchange/22940-vol3d-v2), can used for 3D visualization
 - [Tools for NIfTI and ANALYZE image](https://www.mathworks.com/matlabcentral/fileexchange/8797-tools-for-nifti-and-analyze-image) to load/save Analyze files and also NIfTI files in absence of image processing toolbox.
 
 ## Installation
 
 For detailed installation instructions and troubleshooting, see the [installation page](https://omega-doc.readthedocs.io/latest/installation.html).
 
-**Precompiled binaries.** Precompiled libraries are included in the pip package (`pip install omegatomo`, no MacOS binaries), in the MATLAB toolbox file and in the [releases](https://github.com/villekf/OMEGA/releases). If they work, no compiler is needed, only the GPU driver (OpenCL/CUDA/HIP runtime) and, for the built-in algorithms (implementation 2), ArrayFire.
+**Precompiled binaries.** Precompiled libraries are included in the pip package (`pip install omegatomo`, no MacOS or HIP binaries), in the MATLAB toolbox file and in the [releases](https://github.com/villekf/OMEGA/releases). If they work, no compiler is needed, only the GPU driver (OpenCL/CUDA/HIP runtime) and, for the built-in algorithms (implementation 2), ArrayFire.
 
 **Manual build.** In MATLAB/Octave, add the OMEGA folder and subfolders to the path (done automatically with the toolbox) and run `install_mex`; possible errors can be seen with `install_mex(1)`. For Python, run `compile.py` in `/path/to/OMEGA/source/Python` (with pip, `from omegatomo.util.compile import compileOMEGA; compileOMEGA()`, paths e.g. `compileOMEGA(['-A', '/path/to/arrayfire'])`). The ArrayFire, OpenCL, CUDA and ROOT locations can be set manually with `install_mex(0, OpenCL_include_path, OpenCL_lib_path, AF_PATH, ROOT_PATH)` and `python compile.py -A /path/to/arrayfire -O /path/to/OpenCL -R /path/to/ROOT`. A C++ compiler is required (Visual Studio on Windows, g++ on Linux, Xcode on MacOS).
 
@@ -122,7 +122,7 @@ For detailed installation instructions and troubleshooting, see the [installatio
 
 **ArrayFire.** Binaries can be downloaded from https://arrayfire.com/binaries. Installing to the default location (`C:\Program Files\ArrayFire` on Windows, `/opt/arrayfire/` on Linux/MacOS) lets `install_mex` and `compile.py` find it automatically. The library path must be on the system path: on Windows the installer prompts for this, on Linux add `/opt/arrayfire/lib64` (or `lib`) to `LD_LIBRARY_PATH` or run `sudo ldconfig /opt/arrayfire/lib64/`.
 
-Portions of version 2 were tested with the following GPUs: Nvidia Tesla A100, AMD Instinct MI100, Nvidia Tesla P100, Nvidia Tesla M40, Nvidia GeForce RTX 4060, Nvidia GeForce RTX 4090, AMD Radeon 7900 XT, Nvidia Titan RTX, Nvidia Quadro A6000 Ada, and Intel Arc A380.
+Portions of version 2 were tested with the following GPUs: AMD Instinct MI250, Nvidia GeForce RTX 4060, Nvidia GeForce RTX 4090, AMD Radeon 7900 XT, Nvidia Titan RTX, and Nvidia Quadro A6000 Ada.
 All the GPUs were tested on Linux except AMD Radeon 7900 XT which was tested on Windows.
 
 ## Additional and upcoming features
@@ -143,17 +143,14 @@ The following features can be used as independent functions without any input ne
 
 ### Upcoming Features
 
-Here is a list of features that should appear in future releases:
+Here is a list of features that might appear in future releases:
 
 - Test suite
-- Extended dynamic reconstruction support
-- PET scatter correction based on SSS
-- Improved support for curved helical CT
-- Better support for analytical methods
-- Improved dual-layer PET support
+- FDK for helical CT
 - Potential fp16 support
 - Deep learning based features
-  - MATLAB gpuArray input datatype for custom operators
+- Scatter estimation and correction for (CB)CT
+- Reintroduction of multi-GPU support
 
 ## Known Issues and Limitations
 
@@ -163,7 +160,7 @@ Moving bed is not supported at the moment (needs to be step-and-shoot and the di
 
 Only cylindrical symmetric scanners are supported inherently for PET, for other types of scanners the user has to input the detector coordinates or use [index-based reconstruction](https://omega-doc.readthedocs.io/latest/customcoordinates.html#index-based-reconstruction).
 
-For CT, only cone/fan beam flat/curved panel scanners are supported. For curved, only cylindrical scanners are supported, but support for spherical scanners is easy to add if needed. For other types of scanners, the user has to input the detector coordinates or modify the data such that it is approximately flat panel. There is some support for parallel beam cases, but the current implementation is slow.
+For CT, only cone/fan beam flat/curved panel scanners are supported. For curved, only cylindrical scanners are supported, but support for spherical scanners is easy to add if needed. For other types of scanners, the user has to input the detector coordinates or modify the data such that it is approximately flat panel.
 
 ### MATLAB & Octave
 
@@ -172,9 +169,6 @@ LMF support has been deprecated in version 2.0. LMF output currently has to cont
 ROOT or ASCII data is not yet supported with GATE CT data.
 
 ECAT GATE PET geometry is supported only with ASCII data. ROOT data might also work (untested).
-
-If you are experiencing crashes when using implementation 2, it might be caused by the graphics features of ArrayFire (AF). In this case I recommend renaming/removing the libforge.so files from the ArrayFire library folder (e.g. `/opt/arrayfire/lib64/`). Alternatively you can install the no-gl AF:  
-http://arrayfire.s3.amazonaws.com/index.html (3.6.2 is the latest). Finally, you can also simply build AF from source, preferably without building Forge. This seems to apply only to Linux and affects both MATLAB and Octave. Python is unaffected!
 
 Implementation 3 doesn't support TOF data. In general, implementation 3 is not recommended anymore and will probably be deprecated in a future release.
 
@@ -187,7 +181,7 @@ Or see the solutions in [installation help](https://omega-doc.readthedocs.io/lat
 
 If you are using ROOT data with ROOT 6.16.00 or newer you might receive the following (or similar) error message: "undefined symbol: _ZN3tbb10interface78internal20isolate_within_arenaERNS1_13delegate_baseEl". This is caused by the `libtbb.so.2` used by MATLAB (located in `/matlabroot/bin/glnxa64`). Same solutions apply as with the above case (e.g. renaming the file). See [installation help](https://omega-doc.readthedocs.io/latest/installation.html#troubleshooting) for details.
 
-ROOT data import is unstable in MATLAB R2018b and earlier versions due to a library incompatibility between the Java virtual machine in MATLAB and ROOT. In Linux you will experience MATLAB crashes when importing ROOT data. There is a workaround for this by using MATLAB in the no Java mode (e.g `matlab -nojvm`), though you won't have any GUI or graphic features. MATLAB R2019a and up are unaffected. It is recommended to use `nojvm` for data load only (set `options.only_sinos = true` to load only the data). The new desktop might not have this issue, but this is currently untested. This affects only Linux and only MATLAB.
+ROOT data import is unstable in MATLAB R2018b and earlier versions due to a library incompatibility between the Java virtual machine in MATLAB and ROOT. In Linux you will experience MATLAB crashes when importing ROOT data. There is a workaround for this by using MATLAB in the no Java mode (e.g `matlab -nojvm`), though you won't have any GUI or graphic features. MATLAB R2019a and up are unaffected. It is recommended to use `nojvm` for data load only (set `options.only_sinos = true` to load only the data). The new desktop does not have this issue. This affects only Linux and only MATLAB.
 
 ### Octave
 
@@ -224,19 +218,20 @@ For feature requests, post an issue on GitHub. I do not guarantee that a specifi
 
 ## How to cite OMEGA
 
-If you wish to use this software in your work, cite this paper: V-V Wettenhovi et al 2021 Phys. Med. Biol. 66 065010. The peer reviewed (open access) paper on OMEGA can be found from https://doi.org/10.1088/1361-6560/abe65f.
+If you wish to use this software in your work, cite this paper: V-V Wettenhovi et al 2026 Phys. Med. Biol. 71 145010. This paper can be found from https://doi.org/10.1088/1361-6560/ae7ec7. For versions before 2.0, use V-V Wettenhovi et al 2021 Phys. Med. Biol. 66 065010. The paper can be found from https://doi.org/10.1088/1361-6560/abe65f.
 
 If you use some specific algorithm or prior, please cite one of references here or some other original paper!
 
 
 ## Acknowledgments
 
-Original versions of COSEM, ACOSEM, ECOSEM, RAMLA, MRAMLA, MRP, L-filter, FMH, weighted mean, quadratic prior, sinogram coordinate and sinogram creation MATLAB codes were written by Samuli Summala. Normalization coefficient and variance reduction codes were written by Anssi Manninen. Initial work on TOF was done by Jonna Kangasniemi. Initial work on SPECT was done by Matti Kortelainen and Akuroma George. First version of Volume3Dviewer was done by Nargiza Djurabekova. The ray tracer projectors for SPECT were implemented by [Niilo Saarlemo](https://github.com/saarlemo). Barzilai-Borwein algorithm implemented by [Razieh Azizi](https://github.com/RaziAzizi). All other codes were written by [Ville-Veikko Wettenhovi](https://github.com/villekf). Some pieces of code were copied from various websites (Stack Overflow, MATLAB Answers), the original sources of these codes can be found in the source files.
+Original versions of COSEM, ACOSEM, ECOSEM, RAMLA, MRAMLA, MRP, L-filter, FMH, weighted mean, quadratic prior, sinogram coordinate and sinogram creation MATLAB codes were written by Samuli Summala. Normalization coefficient and variance reduction codes were written by Anssi Manninen. Initial work on TOF was done by Jonna Kangasniemi. Initial work on SPECT was done by Matti Kortelainen and Akuroma George. First version of Volume3Dviewer was done by Nargiza Djurabekova. The ray tracer projectors for SPECT were implemented by [Niilo Saarlemo](https://github.com/saarlemo). Barzilai-Borwein algorithm implemented by [Razieh Azizi](https://github.com/RaziAzizi). SSS code is based on work done by Sara Gröhn and Lyydia Muurainen. All other codes were written by [Ville-Veikko Wettenhovi](https://github.com/villekf). Some pieces of code were copied from various websites (Stack Overflow, MATLAB Answers), the original sources of these codes can be found in the source files.
 
 This work was supported by a grant from [Jane and Aatos Erkko foundation](https://jaes.fi/en/), [Instrumentarium Science Foundation](http://instrufoundation.fi/en.php), 
 [Jenny and Antti Wihuri Foundation](https://wihurinrahasto.fi/?lang=en) and [The Finnish Research Impact Foundation](https://www.vaikuttavuussaatio.fi/en/). 
 This work has been supported by [University of Eastern Finland](https://www.uef.fi/en) and Academy of Finland. 
 This work was supported by the Research Council of Finland ([Flagship of Advanced Mathematics for Sensing, Imaging, and Modelling](https://fameflagship.fi/) grant 358944).
+This work was supported by the Finnish Ministry of Education and Culture’s Pilot for Doctoral Programmes (Pilot project Mathematics of Sensing, Imaging and Modelling).
 
 
 ## References
