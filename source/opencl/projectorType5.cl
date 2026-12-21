@@ -240,7 +240,14 @@ void projectorType5Forward(
   // Weight values, the division by the ray direction component is done per pixel when the results are written
   const float kerroin = d_d.x * d_d.y * d_d.z;
   const float apuZ = (b.z - s.z - d_d.z / 2.f);
-  if (FABS(s.x) <= FABS(s.y)) {
+#if defined(HELICAL)
+  const bool sxDimFP = FABS(s.x) <= FABS(s.y);
+#else
+  // The slicing direction is selected from the detector row direction of this projection, not from the source position, so
+  // the rotation axis does not have to be at the origin. The backprojection uses the same test
+  const bool sxDimFP = FABS(d_uv[i.z * NA + 1]) <= FABS(d_uv[i.z * NA]);
+#endif
+  if (sxDimFP) {
     // Coordinates of the corners
     const float2 X =
         MFLOAT2((dL.x - s.x) / (dL.y - s.y), (dR.x - s.x) / (dR.y - s.y));
@@ -499,7 +506,7 @@ void projectorType5Forward(
     const float3 uVector =
         FABS(NORMALIZE(d + (dU - dD) * CFLOAT(zz) - s));
     float kerroinZ = kerroin;
-    if (FABS(s.x) <= FABS(s.y))
+    if (sxDimFP)
       kerroinZ /= uVector.y;
     else
       kerroinZ /= uVector.x;
@@ -670,7 +677,7 @@ projectorType5Backward(
         , IMAGE3D d_urefNLM TEX12
 #endif
 #if !defined(METAL)
-        // The NLM parameters are passed as a fixed block so the host need not mirror NLTYPE conditions.
+        // The NLM parameters (h, gamma, p, q, c, adaptive constant) are passed as a fixed block so the host need not mirror NLTYPE conditions.
         , const float fastNLMh, const float fastNLMgamma, const float fastNLMp, const float fastNLMq, const float fastNLMc, const float fastNLMs
 #endif
 #endif
@@ -713,6 +720,7 @@ projectorType5Backward(
         , const float fastLambda, const float fastAlpha
 #endif
         , const float fastBeta, const float fastEpps, const uchar fastPositivity
+        // largeDim offsets
         , const LONG fastImOffset, const int fastPriorZOffset, const uchar fastStep
 #endif
 #ifdef FASTREGREUSE
@@ -917,7 +925,13 @@ projectorType5Backward(
     if ((zLow > zMax && s.z <= zMax) || (zHigh < zMin && s.z >= zMin))
       continue;
 #endif
+#if defined(HELICAL)
     const bool sxDim = FABS(s.x) <= FABS(s.y);
+#else
+    // The slicing direction is selected from the detector row direction of this projection (the same test as in the forward
+    // projection), not from the source position
+    const bool sxDim = FABS(d_uv[kk * NA + 1]) <= FABS(d_uv[kk * NA]);
+#endif
 #ifndef PITCHFOOTPRINT
     if (sxDim) {
       if (s.y > 0.f) {
@@ -1102,6 +1116,8 @@ projectorType5Backward(
     float B = BP5FETCH(d_IImage, coordB, kk);
     float C = BP5FETCH(d_IImage, coordC, kk);
     float D = BP5FETCH(d_IImage, coordD, kk);
+    // With normalization the host multiplies the projections by the normalization coefficients before the integral image is
+    // formed, so the box sum is already the backprojection of the normalized projections
     float kerroin;
 #ifdef FDK
     // Avoid the rare zero-case
