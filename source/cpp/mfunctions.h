@@ -85,8 +85,8 @@ inline void loadInput(scalarStruct& inputScalars, const mxArray* options, const 
 	inputScalars.scatter = static_cast<uint32_t>(getScalarBool(options, 0, "additionalCorrection"));
 	inputScalars.CTAttenuation = getScalarBool(options, 0, "CT_attenuation");
 	inputScalars.largeDim = getScalarBool(options, 0, "largeDim");
-	// Optional field, 1 (not set) uses 32 largeDim subvolumes, without largeDim a value above one is the number of forward projection z-slabs
-	inputScalars.nChunks = 1U;
+	// Optional field, 0 (not set) uses 32 largeDim subvolumes, without largeDim a value above one is the number of forward projection z-slabs
+	inputScalars.nChunks = 0U;
 	if (mxGetFieldNumber(options, "nChunks") >= 0)
 		inputScalars.nChunks = getScalarUInt32(options, 0, "nChunks");
 	if (mxGetFieldNumber(options, "usingLinearizedData") >= 0)
@@ -519,6 +519,10 @@ inline void form_data_variables(Weighting& w_vec, const mxArray* options, scalar
 			inputScalars.bpRot6 = getScalarUInt32(options, 0, "bpRot6");
 		if (mxGetFieldNumber(options, "type6Cache") >= 0 && mxGetNumberOfElements(mxGetField(options, 0, "type6Cache")) == 1)
 			inputScalars.type6Cache = getScalarFloat(getField(options, 0, "type6Cache"));
+		if (mxGetFieldNumber(options, "type6AttenuationMode") >= 0 && mxGetNumberOfElements(mxGetField(options, 0, "type6AttenuationMode")) == 1)
+			inputScalars.type6AttenuationMode = static_cast<int>(getScalarInt32(options, 0, "type6AttenuationMode"));
+		if (mxGetFieldNumber(options, "type6RotationCompensation") >= 0 && mxGetNumberOfElements(mxGetField(options, 0, "type6RotationCompensation")) == 1)
+			inputScalars.type6RotationCompensation = getScalarBool(options, 0, "type6RotationCompensation");
 		w_vec.angles = getSingles(options, "angles");
 		w_vec.distInt = getInt32s(options, "blurPlanes");
         w_vec.distInt2 = getInt32s(options, "blurPlanes2");
