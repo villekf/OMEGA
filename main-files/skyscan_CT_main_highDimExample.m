@@ -38,8 +38,8 @@ clear
 % options.x0. The iterative algorithms always start from a constant image
 % of 1e-4, the same value as the regular reconstruction in this example.
 options.largeDim = true;
-% Number of z-subvolumes. With largeDim 32 is also the default. Values above 1
-% can also speed up non-largeDim reconstructions with projector types 4 and 5
+% Number of z-subvolumes. With largeDim it must be above 1 (32 if not set).
+% Values above 1 can also speed up non-largeDim reconstructions with projector types 4 and 5
 % (CT, CUDA and HIP), where the forward projection is divided into this many z-slabs
 options.nChunks = 32;
 

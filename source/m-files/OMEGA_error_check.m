@@ -701,6 +701,11 @@ end
 if options.CT && options.offsetCorrection && options.subsets > 1 && options.subset_type > 0 && options.subset_type < 8
     error('Offset correction is not supported with subset types 1-7! Use subset type 0 or the projection-based subset types 8-11.')
 end
+% The backprojections of types 4 and 5 are computed per projection image with CT data, so every subset has to consist of whole projections
+if options.CT && options.subsets > 1 && options.subset_type > 0 && options.subset_type < 8 && ismember(mod(options.projector_type, 10), [4 5])
+    error(['Subset types 1-7 are not supported with CT data when the backprojection is of type 4 or 5 (for example projector types 4, 5, 44, 45 and 54)! ' ...
+        'Use subset type 0 or the projection-based subset types (8 and above).'])
+end
 if options.largeDim
     if ~options.PDHG && ~options.FDK && ~options.PKMA && ~options.PDDY && ~options.PDHGL1 && ~options.PDHGKL
         error('Large dimension support is only available for PDHG, PKMA, and FDK!')
@@ -724,8 +729,13 @@ if options.largeDim
     if options.NLM && options.NLM_use_anatomical
         error('Anatomical weighting for NLM (NLM_use_anatomical) is not supported with largeDim!')
     end
-    if isfield(options, 'maskBP') && size(options.maskBP, 3) > 1
+    % Counts the elements, so that a 3D mask given as a vector is rejected too
+    if isfield(options, 'maskBP') && numel(options.maskBP) > options.Nx(1) * options.Ny(1)
         error('A 3D backprojection/prior mask is not supported with largeDim! Use a 2D (transaxial) mask instead.')
+    end
+    % largeDim always needs at least two subvolumes (0 = not set uses 32)
+    if isfield(options, 'nChunks') && ~isempty(options.nChunks) && options.nChunks(1) == 1
+        error('largeDim needs at least two subvolumes: set options.nChunks above 1, or leave it unset (0) for 32 subvolumes!')
     end
     % The FISTA acceleration stores the previous iterate, but with largeDim the image is processed in chunks
     if isfield(options, 'FISTA_acceleration') && options.FISTA_acceleration

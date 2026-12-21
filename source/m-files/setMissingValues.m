@@ -28,13 +28,15 @@ if ~isfield(options, 'largeDim')
     options.largeDim = false;
 end
 % Number of z-subvolumes. With largeDim the image is streamed in this many
-% subvolumes (default 32 when left at 1). Without largeDim a value above 1
+% subvolumes (32, at most the number of slices, if not set; otherwise the
+% value must be above 1). Without largeDim a value above 1
 % divides the forward projection of projector types 1 (with images), 4 and 5
 % into this many z-slabs (CT without PSF, CUDA, HIP and OpenCL, type 5 not
 % with OpenCL), which can be faster for large volumes with a small change in
-% the results. 1 = off
+% the results. 0 (default) = not set: 32 subvolumes with largeDim, no z-slabs
+% without largeDim. Without largeDim 0 and 1 are off
 if ~isfield(options, 'nChunks')
-    options.nChunks = 1;
+    options.nChunks = 0;
 end
 if ~isfield(options, 'loadTOF')
     options.loadTOF = true;
@@ -1400,6 +1402,19 @@ if ~isfield(options, 'type6Cache')
 elseif ~isempty(options.type6Cache)
     validateattributes(options.type6Cache, {'numeric'}, {'real','scalar','finite','nonnegative'});
 end
+% Type-6 attenuation conversion: 0 = through the whole voxel, 1 = to the voxel centre, 2 = averaged over the voxel (default)
+if ~isfield(options, 'type6AttenuationMode')
+    options.type6AttenuationMode = 2;
+end
+validateattributes(options.type6AttenuationMode, {'numeric'}, {'real','scalar','integer'});
+if ~ismember(options.type6AttenuationMode, [0 1 2])
+    error('options.type6AttenuationMode must be 0 (whole voxel), 1 (centre) or 2 (average).');
+end
+% Narrow the on-the-fly type-6 CDRF by the variance that the rotation of the view adds (set to false to use the constant width)
+if ~isfield(options, 'type6RotationCompensation')
+    options.type6RotationCompensation = true;
+end
+validateattributes(options.type6RotationCompensation, {'numeric','logical'}, {'real','scalar'});
 if ~isfield(options, 'useHalf') % When true, computations are performed with FP16 precision instead of FP32
     options.useHalf = 0;
 end
