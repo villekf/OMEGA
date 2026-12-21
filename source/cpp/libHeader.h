@@ -248,10 +248,10 @@ struct inputStruct {
     bool CT = false;
     // Use high-dimensional reconstruction
     bool largeDim = false;
-    // Number of z-subvolumes. With largeDim the image is streamed in this many subvolumes (default 32 when left at 1). Without largeDim a value
+    // Number of z-subvolumes. With largeDim the image is streamed in this many subvolumes (default 32 when left at 0). Without largeDim a value
     // above one divides the forward projection of the projector types 1 (with images), 4 and 5 into this many z-slabs (CT, no PSF, CUDA, HIP and
-    // OpenCL, type 5 not with OpenCL). 1 = off
-    uint32_t nChunks = 1;
+    // OpenCL, type 5 not with OpenCL). 0 or 1 = off
+    uint32_t nChunks = 0;
     // CT data is already linearized (log-transformed) by the user
     bool usingLinearizedData = false;
     // Load TOF data
@@ -608,6 +608,10 @@ struct inputStruct {
     bool CDRFOnTheFly = false;
     // Type-6 cache limit in MiB. Negative selects automatic sizing.
     float type6Cache = -1.f;
+    // Projector type 6 attenuation conversion: 0 through the whole voxel, 1 to the centre, 2 averaged over the voxel
+    int type6AttenuationMode = 2;
+    // Projector type 6: narrow the on-the-fly CDRF by the variance that the rotation of the view adds
+    bool type6RotationCompensation = true;
     // The model of the collimator response of the on-the-fly CDRF of projector type 6: 0 = Gaussian, 1 = square holes
     uint32_t cdrfModel6 = 0U;
     // How the backprojection of projector type 6 rotates a view back into the image: 0 = exact adjoint of the forward rotation, 1 = fast gather
@@ -627,6 +631,8 @@ struct inputStruct {
     float PWLSElectronicNoise;
     uint32_t curvatureRefresh;
     uint64_t sizeMaskBP = 0;
+    // Projector type 6: number of entries of the per-view geometry arrays (blurPlanesF etc.), 0 = unknown
+    int64_t geomViews6 = 0;
 };
 
 void copyStruct(inputStruct& options, structForScalars& inputScalars, Weighting& w_vec, RecMethods& MethodList) {
@@ -1185,6 +1191,8 @@ void copyStruct(inputStruct& options, structForScalars& inputScalars, Weighting&
         inputScalars.cdrfModel6 = options.cdrfModel6;
         inputScalars.bpRot6 = options.bpRot6;
         inputScalars.type6Cache = options.type6Cache;
+        inputScalars.type6AttenuationMode = options.type6AttenuationMode;
+        inputScalars.type6RotationCompensation = options.type6RotationCompensation;
         w_vec.angles = options.angles;
         w_vec.swivelAngles = options.swivelAngles;
         w_vec.distInt = options.blurPlanes;
@@ -1193,9 +1201,11 @@ void copyStruct(inputStruct& options, structForScalars& inputScalars, Weighting&
         w_vec.distFloat2 = options.blurPlanes2F;
         w_vec.radiusPerProj = options.radiusPerProj;
         w_vec.CORtoDetectorSurface = options.CORtoDetectorSurface;
+        if (options.geomViews6 > 0)
+            w_vec.geomViews6 = options.geomViews6;
         inputScalars.maxPanelShift6 = 0.f;
         if (w_vec.distFloat2 != nullptr) {
-            for (int64_t pp = 0; pp < inputScalars.nProjections; pp++)
+            for (int64_t pp = 0; pp < (w_vec.geomViews6 > 0 ? w_vec.geomViews6 : inputScalars.nProjections); pp++)
                 inputScalars.maxPanelShift6 = (std::max)(inputScalars.maxPanelShift6, std::abs(w_vec.distFloat2[pp]) * inputScalars.dx[0]);
         }
         if (options.CDRFCoeffs6 != nullptr) {
@@ -1203,7 +1213,7 @@ void copyStruct(inputStruct& options, structForScalars& inputScalars, Weighting&
                 inputScalars.CDRFCoeffs6[cc] = options.CDRFCoeffs6[cc];
         }
         // The axial padding of the rotated grids depends on the geometry above and on the CDRF coefficients
-        computePadZType6(inputScalars, w_vec.distFloat);
+        computePadZType6(inputScalars, w_vec.distFloat, w_vec.geomViews6);
         // The precomputed filter bank is not used, or even computed, when the CDRF is computed on-the-fly
         if (!inputScalars.CDRFOnTheFly) {
             const uint64_t* ind = options.gFSize;
@@ -1721,6 +1731,19 @@ void device_to_host(const RecMethods& MethodList, AF_im_vectors& vec, float* out
         af::sync();
     }
 }
+
+#ifndef OMEGA_VERSION_MAJOR
+#define OMEGA_VERSION_MAJOR 0
+#endif
+#ifndef OMEGA_VERSION_MINOR
+#define OMEGA_VERSION_MINOR 0
+#endif
+#ifndef OMEGA_VERSION_PATCH
+#define OMEGA_VERSION_PATCH 0
+#endif
+// OMEGA version the library was built for, major * 1000000 + minor * 1000 + patch (0 if the build did not set it).
+// The Python loader compares it with omegatomo.__version__ to detect libraries left over from another version.
+extern "C" DLL_FUNCTION int omegaVersion();
 
 // Single scatter simulation (SSS) PET scatter estimation. The library counterpart of the SSS_matrixfree MEX, with the same
 // inputs except that the geometry/scalars come from the inputStruct (copyStruct fills them) rather than from a MATLAB options
