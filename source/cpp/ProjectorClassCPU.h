@@ -28,6 +28,8 @@ class ProjectorClass {
 
 public:
 	bool type6Error = false;
+	// The largest radius of the shared-memory kernels of projector type 6 on the GPU backends (see ProjectorClass.h). Projector type 6 is not supported on the CPU, the member only keeps the shared code compiling
+	int cdrfRMax = 48;
 	uint8_t no_norm = 0;
 	// d_xFull is the detector (crystal) coordinate table and is never overwritten (GPU d_x[0][0] / d_xFull). The list-mode event
 	// coordinates of the current subset are a local pointer in forwardProjection/backwardProjection, so that the list-mode sensitivity
