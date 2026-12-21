@@ -434,6 +434,26 @@ if ismember(options.param.implementation, [1, 4, 5])
         noSensIm = true;
     end
 
+    % As in implementation 2, voxels outside the backprojection mask are zeroed in the initial image. Otherwise the initial
+    % values outside the mask enter the first forward projections although the backprojection never updates those voxels.
+    if options.param.useMaskBP && ~options.param.FDK && ~options.param.largeDim && options.param.nMultiVolumes == 0 && ...
+            isfield(options.param, 'maskBP') && (iscell(options.param.maskBP) || numel(options.param.maskBP) > 1)
+        maskX0 = options.param.maskBP;
+        if iscell(maskX0)
+            maskX0 = maskX0{1};
+        end
+        maskX0 = maskX0(:) ~= 0;
+        nXYX0 = double(options.param.Nx(1)) * double(options.param.Ny(1));
+        nVoxX0 = nXYX0 * double(options.param.Nz(1));
+        if numel(maskX0) == nXYX0
+            maskX0 = repmat(maskX0, double(options.param.Nz(1)), 1);
+        end
+        if numel(maskX0) == nVoxX0 && numel(options.param.x0) == nVoxX0
+            options.param.x0(~reshape(maskX0, size(options.param.x0))) = 0;
+        end
+        clear maskX0 nXYX0 nVoxX0
+    end
+
     im_vectors = form_image_vectors(options.param, options.param.N, noSensIm);
 
     % For list-mode data the Poisson gradient is BP(y / ybar) - D, so these algorithms always need the sensitivity image D
@@ -1028,7 +1048,11 @@ elseif ismember(options.param.implementation, [2, 3])
         end
         if iscell(options.param.SinM)
             % Flatten each frame and concatenate along the measurement dimension.
-            % Frame sizes may differ for dynamic projection data.
+            % Frame sizes may differ for dynamic projection data. See the corrVector flattening above: each per-timestep
+            % cell must be columnized before concatenation so that frames are stacked contiguously in memory (frame 1
+            % fully, then frame 2, ...) rather than concatenated along dimension 2, which is what a 1xNt cell of
+            % multi-dimensional per-frame arrays would otherwise do (this is the subsets == 1 path, where parseInputData's
+            % per-partition loop, which already flattens each frame, never runs).
             sinogramFrames = cellfun(@(x) x(:), options.param.SinM, 'UniformOutput', false);
             options.param.SinM = vertcat(sinogramFrames{:});
         end
