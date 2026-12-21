@@ -531,6 +531,55 @@ options.flipAttImageZ = False
 options.attenuation_datafile = ''
  
 ######################## Normalization correction #########################
+### Compute the normalization coefficients
+# If set to True, then the normalization coefficients are computed after
+# the measurement data has been loaded.
+# You can use this to compute normalization coefficients for the selected
+# scanner, assuming that the input data is measurement data fit for
+# normalization correction.
+# NOTE: Applicable only to sinogram data (not index-based or raw detector
+# pair data). The reconstructions are not computed when this is True.
+# The coefficients are saved to a mat-file that is automatically used
+# when normalization_correction is True.
+options.compute_normalization = False
+
+# This applies only if the above compute_normalization is set to True.
+# Normalization correction components to include (1 means that the
+# component is included, 0 that it is not included)
+# First: Axial geometric correction
+# Second: Detector efficiency correction (1 = fan-sum algorithm)
+# Third: Block profile correction
+# Fourth: Transaxial geometric correction (NOT recommended when using
+# normalization data that does not encompass the entire FOV). The
+# transaxial geometric factors are valid only inside the cylinder, so give
+# the radius below when the cylinder is smaller than the FOV.
+# E.g. [1, 1, 0, 0] computes normalization correction for axial geometric
+# effects and detector efficiency, the latter by using fan-sum.
+options.normalization_options = np.array([1, 1, 1, 1])
+
+# This applies only if the above compute_normalization is set to True.
+# If a cylinder, that is smaller than the FOV, was used for the normalization
+# measurement, specify the radius of this cylinder (cm). Otherwise use
+# float('inf') (unknown radius/no cylinder).
+options.normalization_phantom_radius = float('inf')
+
+# This applies only if the above compute_normalization is set to True.
+# If the above radius is smaller than the FOV and attenuation has been
+# included in the data, then the normalization data can be corrected for
+# attenuation. Specify the attenuation coefficient (1/cm) here if you wish
+# to include attenuation. Use None or 0 if no attenuation should be
+# included. If the above radius is inf, this value is ignored.
+options.normalization_attenuation = None
+
+# This applies only if the above compute_normalization is set to True.
+# Apply scatter correction to normalization cylinder
+# If cylinder is used for normalization correction, applies also scatter
+# correction. Requires a finite cylinder radius (above). A Gaussian plus a
+# constant is fitted to the radial tail more than 1 cm outside the cylinder
+# and subtracted from the data.
+# NOTE: Applicable only to sinogram data.
+options.normalization_scatter_correction = False
+
 ### Apply normalization correction
 # If set to True, normalization correction is applied to either data
 # formation or in the image reconstruction by using precomputed 
@@ -1762,30 +1811,44 @@ if options.useIndexBasedReconstruction:
 else:
     options.SinM, options.SinDelayed, x, rand, temp1, temp2 = loadInveonData(options)
 
-# Automatic mask
-if useAutoMask:
-    from omegatomo.util.automask import autoMaskAttenuation
-    res = autoMaskAttenuation(options, cacheFile=autoMaskCacheFile)
-    options.maskBP = res['maskBP']
-    if res['maskFP'] is not None:
-        options.maskFP = res['maskFP']
-    if not options.largeDim:
-        # x0 to zero outside the mask (a 2D mask is applied to every slice)
-        mask = np.asarray(res['maskBP'])
-        if mask.ndim == 2:
-            mask = mask[:, :, None]
-        x0 = np.reshape(options.x0, (options.Nx, options.Ny, options.Nz, -1), order='F')
-        x0 = x0 * mask[:, :, :, None].astype(x0.dtype)
-        options.x0 = np.ascontiguousarray(np.reshape(x0, np.shape(options.x0), order='F'))
+## Compute the normalization coefficients
+# The projector parameters (segment table etc.) have to be set before the
+# computation
+if options.compute_normalization:
+    from omegatomo.normalization import normalizationCoefficients
+    if not options.projectorAdded:
+        options.addProjector()
+    # normalization = the final normalization matrix, options.SinM = the
+    # corrected sinogram, the rest are the individual coefficients (axial
+    # geometric, axial block profile, block profile, crystal efficiency and
+    # transaxial geometric)
+    normalization, options.SinM, axialGeomCoeffs, axialBlockProfile, blockProfileMatrix, crystalEfficiencyMatrix, trGeomMatrix = normalizationCoefficients(options)
 
-## Reconstructions
-# pz is the reconstructed image volume
-# fp are the forward projections, if stored
-pz, fp = reconstructions_main(options)
+if not options.compute_normalization:
+    # Automatic mask
+    if useAutoMask:
+        from omegatomo.util.automask import autoMaskAttenuation
+        res = autoMaskAttenuation(options, cacheFile=autoMaskCacheFile)
+        options.maskBP = res['maskBP']
+        if res['maskFP'] is not None:
+            options.maskFP = res['maskFP']
+        if not options.largeDim:
+            # x0 to zero outside the mask (a 2D mask is applied to every slice)
+            mask = np.asarray(res['maskBP'])
+            if mask.ndim == 2:
+                mask = mask[:, :, None]
+            x0 = np.reshape(options.x0, (options.Nx, options.Ny, options.Nz, -1), order='F')
+            x0 = x0 * mask[:, :, :, None].astype(x0.dtype)
+            options.x0 = np.ascontiguousarray(np.reshape(x0, np.shape(options.x0), order='F'))
 
-import matplotlib as plt
+    ## Reconstructions
+    # pz is the reconstructed image volume
+    # fp are the forward projections, if stored
+    pz, fp = reconstructions_main(options)
 
-plt.pyplot.imshow(pz[:,:,100])
+    import matplotlib as plt
 
-from omegatomo.util.volume3Dviewer import volume3Dviewer
-volume3Dviewer(pz)
+    plt.pyplot.imshow(pz[:,:,100])
+
+    from omegatomo.util.volume3Dviewer import volume3Dviewer
+    volume3Dviewer(pz)
