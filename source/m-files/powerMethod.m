@@ -89,6 +89,27 @@ if useClass
         end
     end
 end
+if useClass && A.param.nMultiVolumes > 0 && A.param.implementation ~= 1
+    % The main volume is estimated alone first (the other volumes are zero in its forward projection), as in the C++ and
+    % Python power methods. The other volumes are then estimated jointly in the loop below, where the main volume is kept
+    % fixed. Estimating the main volume from the joint projection overestimates its eigenvalue, as the lower resolution
+    % volumes have much larger eigenvalues
+    for kk = 1 : Niter
+        xin = x;
+        for jj = 2 : nVol
+            xin{jj} = zeros(size(x{jj}), A.param.cType);
+        end
+        temp = A * xin;
+        temp = applyMeasPreconditioning(A.param, temp, A.nMeasSubset(1), 1);
+        temp = A' * temp;
+        temp{1} = applyImagePreconditioning(A.param, temp{1}, x{1}, kk, 1);
+        s(1) = (x{1}' * temp{1} * A.param.subsets) ./ (x{1}' * x{1});
+        x{1} = temp{1} ./ norm(temp{1});
+        if A.param.verbose >= 2
+            disp(['Largest eigenvalue at iteration ' num2str(kk) ' in the main volume is ' num2str(s(1))])
+        end
+    end
+end
 for kk = 1 : Niter
     if useClass && A.param.nMultiVolumes > 0
         if A.param.implementation == 1
@@ -121,6 +142,9 @@ for kk = 1 : Niter
         temp = A' * temp;
     end
     for ii = 1 : nVol
+        if useClass && A.param.nMultiVolumes > 0 && A.param.implementation ~= 1 && ii == 1
+            continue
+        end
         if useClass
             if A.param.nMultiVolumes > 0
                 temp{ii} = applyImagePreconditioning(A.param, temp{ii}, x{ii}, kk, ii);
