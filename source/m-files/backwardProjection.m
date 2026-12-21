@@ -67,6 +67,11 @@ if listmodeSPECTSensitivity
 	else
 		[x, z, options.sensitivityViewWeights] = prepareSPECTListmodeSensitivity(options);
 	end
+% The sensitivity image of list-mode data is the backprojection over all detector pairs of the scanner (or of
+% options.xSens/options.zSens), not over the events: the projectors read the detector coordinates (x: x and y of each
+% detector, z: z of each ring, layers concatenated) from x and z. The CPU MEX (implementation 4) enumerates the
+% nLayers^2 * det_per_ring^2 * rings^2 detector pairs itself (det_per_ring and rings per layer) and ignores koko and the
+% input
 elseif options.listmode > 0 && options.compute_sensitivity_image && isfield(options,'xSens') && isfield(options,'zSens') && ~isempty(options.xSens) && ~isempty(options.zSens)
     x = cast(options.xSens, options.cType);
     z_det = cast(options.zSens, options.cType);
@@ -466,6 +471,14 @@ elseif options.implementation == 2 || options.implementation == 3 || options.imp
     if numel(nMeas) == 1
         nMeas = [0;nMeas];
     end
+    % The MEX takes the number of time steps, partitions can also be a vector of the frame lengths
+    if numel(options.partitions) > 1
+        nTimeSteps = numel(options.partitions);
+    elseif isempty(options.partitions)
+        nTimeSteps = 1;
+    else
+        nTimeSteps = options.partitions;
+    end
     if options.projector_type == 5 || options.projector_type == 55 || options.projector_type == 15 || options.projector_type == 45
         input = reshape(input, options.nRowsD, options.nColsD, nMeas(subIter + 2) - nMeas(subIter + 1));
         % The backprojection is the transpose of the forward projection, which multiplies its output by the normalization, so the
@@ -503,7 +516,7 @@ elseif options.implementation == 2 || options.implementation == 3 || options.imp
         options.normalization, nMeas, options.attenuation_correction, options.normalization_correction, 1, options.subsets, options.epps, options.xy_index, ...
         options.z_index, crystal_size_z, ... % 34
         options.x_center, options.y_center, options.z_center, single(0), 0, options.projector_type, n_rays, n_rays3D, ... % 42
-        options, input, options.partitions, options.use_64bit_atomics, options.bmin, options.bmax, options.Vmax, options.V, options.gaussK, 2, noSensIm); % 51
+        options, input, nTimeSteps, options.use_64bit_atomics, options.bmin, options.bmax, options.Vmax, options.V, options.gaussK, 2, noSensIm); % 51
     if options.use_64bit_atomics
         output = single(output) / 99999997952;
         if ~isempty(sensIm) && numel(sensIm) > 1
@@ -793,7 +806,7 @@ planes=(0:gridNx-1).'; depth=(planes+.5-distance)*dx;
 rgZ=max(Az.*depth+Bz,0); rgXY=max(Axy.*depth+Bxy,0);
 sigmaZ=sqrt(rgZ.^2+intrinsic^2)./dz.*sigmaCoeff;
 fwhmXY=sqrt(rgXY.^2+intrinsic^2)./dy;
-if ~isfield(options,'type6RotationComp') || options.type6RotationComp
+if ~isfield(options,'type6RotationCompensation') || options.type6RotationCompensation
     comp=type6RotationVariance(options,volume,view,gridXY);
 else
     comp=sigmaCoeff^2;
