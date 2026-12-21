@@ -437,9 +437,9 @@ def _surfaceAir(ps, airOrder, airPercentile, maxAirVariation, maxAirOffset, minC
 # ---------------------------------------------------------------------------------------------------------------------
 # Raise the version whenever the algorithm of autoMaskCT or autoMaskAttenuation changes: a cache file of another version is
 # refused. autoMaskCT has its own version (2: the flat value of raw data without options.flat is the maximum of the carving views
-# instead of the maximum of all the data).
+# instead of the maximum of all the data; 3: the z range of the bounding box of a transaxial mask is that of the 3D mask).
 _MASK_VERSION = 1
-_MASK_VERSION_CT = 2
+_MASK_VERSION_CT = 3
 
 # Scalar geometry and data-layout options that decide the mask (each is part of the signature if the attribute exists).
 _SIG_SCALARS = (
@@ -725,7 +725,8 @@ def autoMaskCT(options, threshold=None, coarseN=128, tolerance=0.02, detMargin=2
         mask is returned because OMEGA rejects a 3D backprojection mask with largeDim. False gives a transaxial (Nx, Ny) mask
         that is the projection of the 3D mask along z (the ray mask is then computed from that extruded mask, so it keeps
         more rays). True forces the 3D mask; together with largeDim it is allowed but gives a warning (OMEGA rejects it).
-        The resolved value is in info['mask3D'] and in the cache signature.
+        The bounding box ('bbox', including the z range) is also with a transaxial mask that of the 3D mask the transaxial
+        mask was made from, so that cropToMask can crop axially. The resolved value is in info['mask3D'] and in the cache signature.
     computeMaskFP : also compute the ray mask (nRowsD, nColsD, nProjections).
     backend : 'cupy', 'opencl' or None (cupy if available and options.useCUDA, otherwise opencl).
     maxViewsPerSubset : maximum number of projections in one subset of the coarse projector (memory).
@@ -1197,7 +1198,8 @@ def autoMaskCT(options, threshold=None, coarseN=128, tolerance=0.02, detMargin=2
     else:
         bx = _range(kc2.any(axis=1)[pos[0]])
         by = _range(kc2.any(axis=0)[pos[1]])
-        bz = (0, int(N[2])) if anyKept else (0, 0)
+        # the axial range is that of the 3D mask the transaxial mask was made from (cropToMask can crop axially)
+        bz = _range(kc.any(axis=(0, 1))[pos[2]])
     if not anyKept:
         warnings.warn('autoMaskCT: the mask is empty (no voxel kept).')
     n2 = int((kc2.astype(np.int64) * cnt[0][:, None] * cnt[1][None, :]).sum())
