@@ -127,16 +127,21 @@ options.bedOffset = np.empty(0, dtype=np.float32)
 ### Pitch/roll angles for the detector panel (radian)
 # Sometimes the detector panel is slightly rotated in all three directions.
 # The main rotation is included in the above options.angles, but the other
-# two directions can be included here. pitchRoll should be column vector,
-# where the first column corresponds to the rotation in the XY-plane and
-# the second to rotation in the ZY-plane. 
+# two directions can be included here. pitchRoll should have two columns
+# and either one row for each projection or a single row that is used for
+# all projections. The first column is the rotation of the panel in its own
+# plane, i.e. around the normal of the panel (positive values turn the row
+# direction towards +z). The second column is the tilt in the axial
+# direction, i.e. around the row direction of the panel (positive values
+# turn the +z edge of the panel towards the source). Both columns are
+# always required if either one is non-zero.
 options.pitchRoll = np.empty(0, dtype=np.float32)
 
 ### Direction vectors (normalized)
 # This one is optional, but you can also input straight the direction
 # vectors for all dimensions. The number of required dimensions depends on
 # the axes where rotation occurs. If pitchRoll would be empty, i.e.
-# rotation is only in the ZX-plane (angles) then only two dimensions are
+# rotation is only in the XY-plane (angles) then only two dimensions are
 # needed, one for X- and one for Y-direction (row direction). Z-direction
 # (column direction) is handled automatically. If the other two rotations
 # are included, then six dimensions are needed. The first three are the
@@ -144,7 +149,7 @@ options.pitchRoll = np.empty(0, dtype=np.float32)
 # used to determine the current detector pixel location in the
 # row-direction. The latter three are for the detector pixel location in
 # the column direction. The dimensions should be such that the number of
-# rows for uV should be either 2 or 6, while the number of columns should
+# columns for uV should be either 2 or 6, while the number of rows should
 # equal the number of projections. Note that these values have to be
 # normalized values as they are later multiplied with the size of the
 # detector pixel. If you input the above pitchRoll, these are computed

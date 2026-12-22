@@ -127,9 +127,13 @@ options.bedOffset = [];
 %%% Pitch/roll angles for the detector panel (radian)
 % Sometimes the detector panel is slightly rotated in all three directions.
 % The main rotation is included in the above options.angles, but the other
-% two directions can be included here. pitchRoll should be column vector,
-% where the first column corresponds to the rotation in the XY-plane and
-% the second to rotation in the ZY-plane.
+% two directions can be included here. pitchRoll should have two columns
+% and one row for each projection. The first column is the rotation of the
+% panel in its own plane, i.e. around the normal of the panel (positive
+% values turn the row direction towards +z). The second column is the tilt
+% in the axial direction, i.e. around the row direction of the panel
+% (positive values turn the +z edge of the panel towards the source).
+% Both columns are always required if either one is non-zero.
 options.pitchRoll = [];
 
 %%% Direction vectors (normalized)
