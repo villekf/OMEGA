@@ -34,7 +34,7 @@ def _loadRootLibrary():
     else:
         libname = str(os.path.join(libdir,"libRoot.so"))
     from omegatomo.util.dllpath import addDLLDirectories
-    addDLLDirectories()
+    addDLLDirectories(useROOT=True)
     c_lib = ctypes.CDLL(libname)
     u16 = ctypes.POINTER(ctypes.c_uint16)
     u32 = ctypes.POINTER(ctypes.c_uint32)
