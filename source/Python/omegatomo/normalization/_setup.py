@@ -29,6 +29,9 @@ class _Geometry:
     zTrue: np.ndarray               # (rings + 1,) float64 cm (MATLAB z_true)
     x: np.ndarray                   # (Ndist*Nang, 2) float32 cm, minus min(x), Ndist-fastest (as returned by sinogram_coordinates_2D)
     y: np.ndarray                   # (Ndist*Nang, 2) float32 cm, minus min(y), Ndist-fastest
+    xCenter: float                  # float32 value max(x(:))/2 (cm): ring center in the min-subtracted coordinates
+    yCenter: float                  # float32 value max(y(:))/2 (cm)
+    distance: np.ndarray            # (Ndist, Nang) float32 cm, F-order: perpendicular distance of the ring center from every LOR
     detectorsX: np.ndarray          # (detectorsRing,) float32 cm, minus min
     detectorsY: np.ndarray          # (detectorsRing,) float32 cm, minus min
     R: float                        # float32 value diameter/10/2 (cm)
@@ -42,6 +45,11 @@ class _Geometry:
     normalizationOptions: np.ndarray  # int64 (4,), options.normalization_options coerced to int
     scatterCorrection: bool         # options.normalization_scatter_correction
     verbose: int
+    cylCenterX: float               # cylinder center (cm): xCenter, or xCenter + dx after the cylinder fit
+    cylCenterY: float               # cylinder center (cm): yCenter, or yCenter + dy after the cylinder fit
+    blurSigma: float                # sigma (radial bins) of the attenuation / transaxial model blur: 2, or fitted
+    blurSz: int                     # half window of that blur: 4, or ceil(3 * fitted sigma)
+    fitCylinder: bool               # options.normalization_fit_cylinder and r finite: fit the cylinder geometry from the data
 
 
 def _asVector(value) -> np.ndarray:
@@ -62,6 +70,31 @@ def _firstInt(value, name: str) -> int:
 def _mmToCm(v: np.ndarray) -> np.ndarray:
     """MATLAB single(v./10): the division is done in double (the MATLAB coordinates are double), then rounded to float32."""
     return (np.asarray(v, dtype=np.float64) / 10.).astype(np.float32)
+
+
+def _distanceMatrix(x: np.ndarray, y: np.ndarray, x0, y0, Ndist: int, Nang: int) -> np.ndarray:
+    """Perpendicular distance (cm) of the point (x0, y0) from every LOR, (Ndist, Nang) float32 F-order (x, y are the
+    (Ndist*Nang, 2) end points, Ndist-fastest)."""
+    x1 = x[:, 0]
+    x2 = x[:, 1]
+    y1 = y[:, 0]
+    y2 = y[:, 1]
+    with np.errstate(invalid='ignore', divide='ignore'):
+        distance = np.abs((y1 - y2) * x0 - (x1 - x2) * y0 + x1 * y2 - y1 * x2) / np.sqrt((y1 - y2) ** 2 + (x1 - x2) ** 2)
+    # distance = reshape(distance, Ndist, Nang)
+    return np.asfortranarray(distance.astype(np.float32).reshape((Ndist, Nang), order='F'))
+
+
+def _regionIndices(distance: np.ndarray, thr, normOpts: np.ndarray, r: float) -> tuple[int, int]:
+    """Transaxial region (MATLAB L762-775): first and last radial bin (0-based, inclusive) of the first angle (column 1 of
+    the distance matrix) with distance <= thr. (-1, -1) if there is none and the transaxial correction is not requested."""
+    inds = np.nonzero(distance[:, 0] <= thr)[0]
+    if inds.size > 0:
+        return int(inds[0]), int(inds[-1])    # MATLAB start_inds - 1, end_inds - 1
+    # MATLAB leaves start_inds/end_inds empty here, which only breaks the transaxial section
+    if normOpts[3] == 1:
+        raise ValueError('No radial bins within the transaxial correction region were found (phantom radius ' + str(r) + ' cm)!')
+    return -1, -1
 
 
 def _buildGeometry(options) -> _Geometry:
@@ -139,6 +172,10 @@ def _buildGeometry(options) -> _Geometry:
     y = _mmToCm(y)
     x = x - np.min(x)
     y = y - np.min(y)
+    # Centre of the detector ring in the min-subtracted coordinates (MATLAB xCenter/yCenter = max(x(:))/2): the crystal end
+    # points include the DOI and the block corners, so this is not diameter/20
+    xCenter = np.float32(np.max(x) / 2)
+    yCenter = np.float32(np.max(y) / 2)
 
     if det_w_pseudo > det_per_ring:
         cryst_per_block = cryst_per_block + 1
@@ -152,7 +189,7 @@ def _buildGeometry(options) -> _Geometry:
     R = float(np.float32(options.diameter / 10 / 2))  # cm
 
     # normalization_attenuation_correction = [phantom_radius attenuation] (MATLAB L162-179). An empty vector means r = inf.
-    # With only one element that element is r (MATLAB behaviour, e.g. [[] 0.4] gives r = 0.4 and no attenuation value)
+    # With only one element that element is r (MATLAB behavior, e.g. [[] 0.4] gives r = 0.4 and no attenuation value)
     vec = np.concatenate((_asVector(options.normalization_phantom_radius), _asVector(options.normalization_attenuation)))
     r = float(vec[0]) if vec.size > 0 else float('inf')
     attenuationCoeff = float(vec[1]) if vec.size == 2 else None
@@ -165,30 +202,16 @@ def _buildGeometry(options) -> _Geometry:
 
     # Transaxial region (MATLAB L762-775), computed for the first angle (column 1 of the distance matrix)
     koko = int(options.detectors)
-    x0 = np.float32(np.max(x) / 2)
-    y0 = np.float32(np.max(y) / 2)
-    x1 = x[:, 0]
-    x2 = x[:, 1]
-    y1 = y[:, 0]
-    y2 = y[:, 1]
-    with np.errstate(invalid='ignore', divide='ignore'):
-        distance = np.abs((y1 - y2) * x0 - (x1 - x2) * y0 + x1 * y2 - y1 * x2) / np.sqrt((y1 - y2) ** 2 + (x1 - x2) ** 2)
-    # distance = reshape(distance, Ndist, Nang); distance(:,1): Ndist-fastest ordering, so the first Ndist values
-    distance0 = distance[:Ndist]
+    # distance(:,1): Ndist-fastest ordering, so the first Ndist values
+    distance = _distanceMatrix(x, y, xCenter, yCenter, Ndist, Nang)
     if r == float('inf'):
         thr = np.float32(options.FOVa_x / 1.75 / 10)
     else:
         thr = np.float32(r)
-    inds = np.nonzero(distance0 <= thr)[0]
-    if inds.size > 0:
-        startInds = int(inds[0])    # MATLAB start_inds - 1
-        endInds = int(inds[-1])     # MATLAB end_inds - 1
-    else:
-        # MATLAB leaves start_inds/end_inds empty here, which only breaks the transaxial section
-        if normOpts[3] == 1:
-            raise ValueError('No radial bins within the transaxial correction region were found (phantom radius ' + str(r) + ' cm)!')
-        startInds = -1
-        endInds = -1
+    startInds, endInds = _regionIndices(distance, thr, normOpts, r)
+
+    # Cylinder fit (normalization_fit_cylinder, default True) is used only for a finite phantom radius
+    fitCylinder = bool(getattr(options, 'normalization_fit_cylinder', True)) and r != float('inf')
 
     return _Geometry(
         Ndist=Ndist,
@@ -204,6 +227,9 @@ def _buildGeometry(options) -> _Geometry:
         zTrue=z_true,
         x=x,
         y=y,
+        xCenter=float(xCenter),
+        yCenter=float(yCenter),
+        distance=distance,
         detectorsX=detectorsX,
         detectorsY=detectorsY,
         R=R,
@@ -217,6 +243,11 @@ def _buildGeometry(options) -> _Geometry:
         normalizationOptions=normOpts,
         scatterCorrection=bool(options.normalization_scatter_correction),
         verbose=int(options.verbose),
+        cylCenterX=float(xCenter),
+        cylCenterY=float(yCenter),
+        blurSigma=2.0,
+        blurSz=4,
+        fitCylinder=fitCylinder,
     )
 
 

@@ -17,30 +17,19 @@ if TYPE_CHECKING:  # _setup.py is written separately; only needed for annotation
     from ._setup import _Geometry
 
 
-def _gaussKernel() -> np.ndarray:
-    """Gaussian blur kernel of MATLAB (sigm = 2, window size sz = 4), float64, 2*sz+1 taps, NOT normalized."""
-    sigm = 2.0
-    sz = 4
+def _gaussKernel(sigm: float = 2.0, sz: int = 4) -> np.ndarray:
+    """Gaussian blur kernel of MATLAB (default sigm = 2, window size sz = 4; the cylinder fit gives sigm and
+    sz = ceil(3 sigm)), float64, 2*sz+1 taps, NOT normalized."""
     xGauss = np.arange(-sz, sz + 1, dtype=np.float64)
     return np.exp(-(xGauss ** 2) / (2 * sigm ** 2)) / np.sqrt(2 * np.pi * sigm ** 2)
 
 
-def _cylinderChords(geom: "_Geometry") -> tuple[np.ndarray, int | None, int | None]:
-    """Length of every LOR inside the phantom cylinder (NaN outside) and the radial cut-off bins.
+def _cylinderChords(geom: "_Geometry") -> np.ndarray:
+    """Length of every LOR inside the phantom cylinder (NaN outside), (Ndist, Nang) float32 F-order.
 
-    Returns (trueRadius (Ndist, Nang) float32 F-order, cutOffStart, cutOffEnd). For an infinite phantom radius
-    trueRadius is the plain LOR length and both cut-offs are None. The cut-offs keep MATLAB's 1-based bin values:
-    cutOffStart = min over angles of the first bin that is not NaN (searched up to Ndist/2), cutOffEnd = max over
-    angles of the last non-NaN bin (searched from Ndist/2 upwards).
-
-    The cylinder is centred at (R, R) with radius r in the shifted detector coordinates. Each LOR is the line
-    y = a x + c. MATLAB solves the quadratic with ``roots`` (single-precision coefficients) and accepts the LOR when
-    ``imag(root1) < 0.0001 && imag(root2) < 0.0001``. For two real roots both imaginary parts are 0, so the LOR is
-    accepted. For a complex-conjugate pair one root has imaginary part +sqrt(-disc)/(2p), so the pair is accepted only
-    when that is below 1e-4 (a numerically tangent LOR), which is the same decision made here in closed form. MATLAB then
-    stores a complex value (zero real part) in the chord array for such a tangent LOR; here its magnitude (about 0) is
-    stored instead. For vertical lines (x_end == x_start) the quadratic in y is solved the same way; MATLAB stores
-    r1 - r2, whose sign depends on the eigenvalue order, here the positive length |r1 - r2| = sqrt(disc) is used.
+    For an infinite phantom radius this is the plain LOR length. Otherwise the exact chord of the cylinder centered at
+    (cylCenterX, cylCenterY; the ring center unless the cylinder fit moved it) with radius r is computed in double precision (as MATLAB): d is the perpendicular distance of the
+    center from the LOR, chord = 2 sqrt(r^2 - d^2) for d <= r and NaN otherwise, then stored as single.
     """
     Ndist = int(geom.Ndist)
     Nang = int(geom.Nang)
@@ -51,159 +40,231 @@ def _cylinderChords(geom: "_Geometry") -> tuple[np.ndarray, int | None, int | No
 
     if not np.isfinite(geom.r):
         lorLength = np.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2).astype(np.float32)
-        trueRadius = np.asfortranarray(lorLength.reshape((Ndist, Nang), order='F'))
-        return trueRadius, None, None
+        return np.asfortranarray(lorLength.reshape((Ndist, Nang), order='F'))
 
-    if Ndist % 2 != 0:
-        raise ValueError('The cylinder cut-off search requires an even number of radial bins')
-
-    R = np.float32(geom.R)
     r = float(geom.r)
-    r2 = np.float32(r * r)
-    n = x1.shape[0]
+    P1x = x1.astype(np.float64)
+    P1y = y1.astype(np.float64)
+    P2x = x2.astype(np.float64)
+    P2y = y2.astype(np.float64)
     with np.errstate(all='ignore'):
-        dx = x2 - x1
-        vertical = dx == 0
-        a = np.where(vertical, np.float32(np.nan), (y2 - y1) / np.where(vertical, np.float32(1), dx)).astype(np.float32)
-        c = np.where(x1 < x2, y1 - a * x1, y2 - a * x2).astype(np.float32)
-        c = np.where(vertical, np.float32(np.nan), c).astype(np.float32)
-
-        # Quadratic coefficients (single precision as in MATLAB)
-        p = np.where(vertical, np.float32(1), a * a + np.float32(1)).astype(np.float32)
-        q = np.where(vertical, -np.float32(2) * R,
-                     np.float32(2) * a * c - np.float32(2) * R - np.float32(2) * R * a).astype(np.float32)
-        s = np.where(vertical, (x1 - R) ** 2 - r2 + R * R,
-                     c * c + np.float32(2) * R * R - np.float32(2) * R * c - r2).astype(np.float32)
-        disc = q.astype(np.float64) ** 2 - 4.0 * p.astype(np.float64) * s.astype(np.float64)
-        p64 = p.astype(np.float64)
-        a64 = a.astype(np.float64)
-
-        # Real roots: always accepted. Complex pair: accepted only if its imaginary part is < 1e-4.
-        imagPart = np.where(disc < 0, np.sqrt(np.maximum(-disc, 0.0)) / (2.0 * p64), 0.0)
-        accepted = imagPart < 0.0001
-        rootDiff = np.where(disc >= 0, np.sqrt(np.maximum(disc, 0.0)) / p64, 2.0 * imagPart)  # |r1 - r2|
-        chord = np.where(vertical, rootDiff, rootDiff * np.sqrt(1.0 + a64 * a64))
-        radiusInCylinder = np.where(accepted, chord, np.nan).astype(np.float32)
-    assert radiusInCylinder.shape[0] == n
-
-    trueRadius = np.asfortranarray(radiusInCylinder.reshape((Ndist, Nang), order='F'))
-
-    isNan = np.isnan(trueRadius)
-    half = Ndist / 2
-    cutOffStartAll = np.zeros(Nang, dtype=np.int64)  # MATLAB 1-based bin values
-    cutOffEndAll = np.zeros(Nang, dtype=np.int64)
-    for j in range(Nang):
-        i = 1
-        while i <= half and isNan[i - 1, j]:
-            i += 1
-        cutOffStartAll[j] = i
-    for j in range(Nang):
-        i = int(half)
-        while i <= Ndist and not isNan[i - 1, j]:
-            i += 1
-        cutOffEndAll[j] = i - 1
-    # Exclude every radial bin that intersects the cylinder at any angle
-    return trueRadius, int(cutOffStartAll.min()), int(cutOffEndAll.max())
+        dxl = P2x - P1x
+        dyl = P2y - P1y
+        # Perpendicular distance of the cylinder center from each LOR
+        dLor = np.abs(dxl * (float(geom.cylCenterY) - P1y) - dyl * (float(geom.cylCenterX) - P1x)) / np.sqrt(dxl ** 2 + dyl ** 2)
+        chord = 2.0 * np.sqrt(r ** 2 - dLor ** 2)
+        chord = np.where(dLor > r, np.nan, chord)
+    return np.asfortranarray(chord.astype(np.float32).reshape((Ndist, Nang), order='F'))
 
 
-def _gaussNewton(z: np.ndarray, h: np.ndarray, J: np.ndarray, thetaI: np.ndarray, k: float = 1.0) -> np.ndarray:
-    """Gauss_Newton.m: theta = theta_i + k * (J'J) \\ J' * (z - h) (single precision)."""
-    J = J.astype(np.float32)
-    JtJ = (J.T @ J).astype(np.float32)
-    rhs = (J.T @ (z - h)).astype(np.float32)
-    try:
-        step = np.linalg.solve(JtJ, rhs).astype(np.float32)
-    except np.linalg.LinAlgError:  # MATLAB warns and returns Inf
-        step = np.full(2, np.inf, dtype=np.float32)
-    return (thetaI + np.float32(k) * step).astype(np.float32)
+def _scatterTailFit(xs: np.ndarray, ys: np.ndarray, sigma: float) -> tuple[float, float, float]:
+    """scatterTailFit of MATLAB: non-negative least squares ys ~ c exp(-xs^2 / (2 sigma^2)) + b, c >= 0, b >= 0 (double).
+
+    Returns (c, b, sse).
+    """
+    g = np.exp(-xs ** 2 / (2 * sigma ** 2))
+    return _nnTwoParamFit(g, ys)
 
 
-def _scatterCorrection(SinDouble: np.ndarray, geom: "_Geometry", trueRadius: np.ndarray,
-                       cutOffStart: int | None, cutOffEnd: int | None) -> np.ndarray:
-    """Subtract a fitted radial Gaussian scatter tail from every sinogram (non-negative result).
+def _nnTwoParamFit(g: np.ndarray, ys: np.ndarray) -> tuple[float, float, float]:
+    """Non-negative least squares ys ~ c g + b, c >= 0, b >= 0 for a given basis vector g (double), exact.
 
-    Returns a new array; SinDouble is not modified. For an infinite phantom radius a warning is issued and SinDouble
-    is returned unchanged (as MATLAB).
+    Returns (c, b, sse). Shared by the scatter tail fit and the cylinder fit.
+    """
+    n = g.size
+    sg = np.sum(g)
+    sgg = np.sum(g ** 2)
+    sy = np.sum(ys)
+    sgy = np.sum(g * ys)
+    detM = n * sgg - sg ** 2
+    feasible = False
+    c = 0.0
+    b = 0.0
+    if detM > 0:
+        c = (n * sgy - sg * sy) / detM
+        b = (sy - c * sg) / n
+        feasible = c >= 0 and b >= 0
+    if not feasible:
+        # One-parameter solutions with the other parameter fixed at zero
+        c1 = 0.0
+        if sgg > 0:
+            c1 = max(sgy / sgg, 0.0)
+        sse1 = np.sum((ys - c1 * g) ** 2)
+        b2 = max(sy / n, 0.0)
+        sse2 = np.sum((ys - b2) ** 2)
+        if sse1 <= sse2:
+            c = c1
+            b = 0.0
+        else:
+            c = 0.0
+            b = b2
+    sse = np.sum((ys - c * g - b) ** 2)
+    return float(c), float(b), float(sse)
+
+
+def _scatterCorrection(SinDouble: np.ndarray, geom: "_Geometry") -> np.ndarray:
+    """Subtract a fitted radial scatter tail (Gaussian plus constant) from every sinogram (non-negative result).
+
+    The tail bins are the radial bins farther than r + 1 cm (scatterMargin) from the ring center with positive counts;
+    the model s(x) = c exp(-x^2 / (2 sigma^2)) + b (c, b >= 0, sigma in [0.5 r, 4 r]) is fitted by a 400-point grid over
+    sigma plus 60 golden-section steps, with an exact non-negative inner least-squares solve (double precision).
+
+    Returns a new array; SinDouble is not modified. For an infinite phantom radius a warning is issued and SinDouble is
+    returned unchanged (as MATLAB), and the same if there are fewer than 4 tail bins.
     """
     if not np.isfinite(geom.r):
         warnings.warn('Scatter correction is not supported for non-cylinder source')
         return SinDouble
 
     t0 = time.time()
-    Ndist = int(geom.Ndist)
     Nang = int(geom.Nang)
-    sinoAmount = np.float32(geom.T)
+    sinoAmount = float(geom.T)
+    r = float(geom.r)
     SinDouble = np.asarray(SinDouble, dtype=np.float32)
+    verbose = geom.verbose
 
-    # Transaxial scatter counts
-    Scatters = np.zeros(Ndist, dtype=np.float32)
-    rowAllNan = np.isnan(trueRadius).sum(axis=1) == Nang
-    for j in np.nonzero(rowAllNan)[0]:
-        Scatters[j] = np.sum(SinDouble[j, :, :], dtype=np.float32)
+    # Margin (cm) beyond the cylinder edge that is excluded from the scatter tail
+    scatterMargin = 1.0
 
-    cutPix = int(np.ceil(Ndist / 100)) + 1
-    nLow = max(cutOffStart - cutPix, 0)  # MATLAB 1:n, n <= 0 is empty
-    iHigh = max(cutOffEnd + cutPix, 1)   # MATLAB 1-based start of the upper tail
-    Scatters = np.concatenate((Scatters[:nLow], Scatters[iHigh - 1:])).astype(np.float32) / sinoAmount
+    # Signed radial distance (cm) of every radial bin from the ring center: the angle-mean perpendicular distance,
+    # negative before the bin closest to the center (MATLAB mean of a single array is single)
+    scatDist = np.mean(geom.distance, axis=1, dtype=np.float64).astype(np.float32).astype(np.float64)
+    scatCbin = int(np.argmin(scatDist))  # 0-based
+    scatSd = scatDist.copy()
+    scatSd[:scatCbin] = -scatSd[:scatCbin]
 
-    # Fit a gaussian to the scatter tail (closest transaxial sums to the cylinder are cut off)
-    nIter = 1000
-    sigm = np.zeros(nIter, dtype=np.float32)   # sigm[i - 1] is MATLAB sigm(i)
-    const = np.zeros(nIter, dtype=np.float32)
-    # Radial index (1-based) of the longest chord over all angles = centre of the radial Gaussian
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        rowMax = np.fmax.reduce(trueRadius, axis=1)
-    mu = np.float32(int(np.nanargmax(rowMax)) + 1)
-    # MATLAB 1-based bin values of the fitted tails
-    xx = np.concatenate((np.arange(1, nLow + 1), np.arange(iHigh, Ndist + 1))).astype(np.float32)
-    maxInd = int(np.argmax(Scatters))
-    const[0] = Scatters[maxInd]
-    sigm[0] = np.sqrt((-(xx[maxInd] - mu) ** 2) / (np.float32(2) * np.float32(np.log(np.float32(1) / np.float32(3)))))
-    yy = np.arange(1, Ndist + 1, dtype=np.float32)
-    i = 1  # MATLAB 1-based loop index
-    oldCoeffs = np.zeros(2, dtype=np.float32)
-    newCoeffs = oldCoeffs.copy()
-    J = np.zeros((xx.shape[0], 2), dtype=np.float32)
+    # Transaxial counts per radial bin (sum over angles, averaged over sinograms)
+    scatAll = np.sum(SinDouble, axis=(1, 2), dtype=np.float64) / sinoAmount
 
-    with np.errstate(all='ignore'):
-        while (np.linalg.norm(newCoeffs - oldCoeffs) > 0.0001 or i == 1) and i < nIter:
-            sg = sigm[i - 1]
-            cs = const[i - 1]
-            oldCoeffs = np.array([sg, cs], dtype=np.float32)
-            dd = (xx - mu) ** 2
-            ex = np.exp(-dd / (np.float32(2) * sg ** 2))
-            J[:, 0] = cs * dd / (sg ** 3) * ex
-            J[:, 1] = ex
-            hI = cs * ex
-            newCoeffs = _gaussNewton(Scatters, hI, J, oldCoeffs, 1)
-            sigm[i] = newCoeffs[0]
-            const[i] = newCoeffs[1]
-            i += 1
+    # Tail bins: outside the cylinder and the margin, with positive counts
+    scatTail = (np.abs(scatSd) > r + scatterMargin) & (scatAll > 0)
 
-        values = const[i - 1] * np.exp(-(yy - mu) ** 2 / (np.float32(2) * sigm[i - 1] ** 2))
-    values = values.astype(np.float32)
+    if np.count_nonzero(scatTail) < 4:
+        warnings.warn('Too few scatter tail bins outside the cylinder, scatter correction skipped')
+        return SinDouble
 
-    if i == nIter:
-        raise ValueError('Gaussian fit for scatter not converging')
+    scatX = scatSd[scatTail]
+    scatY = scatAll[scatTail]
 
-    # Scatter tail counts of every sinogram
+    # Model s(x) = c*exp(-x^2/(2*sigma^2)) + b, c >= 0, b >= 0, sigma in [0.5 r, 4 r]
+    sigLo = 0.5 * r
+    sigHi = 4.0 * r
+    sigGrid = np.linspace(sigLo, sigHi, 400)
+    sseGrid = np.array([_scatterTailFit(scatX, scatY, s)[2] for s in sigGrid])
+    kBest = int(np.argmin(sseGrid))
+    sseBest = sseGrid[kBest]
+    sigmaFit = float(sigGrid[kBest])
+
+    # Golden-section refinement between the neighboring grid values
+    gLo = float(sigGrid[max(kBest - 1, 0)])
+    gHi = float(sigGrid[min(kBest + 1, sigGrid.size - 1)])
+    gr = (np.sqrt(5.0) - 1) / 2
+    gX1 = gHi - gr * (gHi - gLo)
+    gX2 = gLo + gr * (gHi - gLo)
+    gF1 = _scatterTailFit(scatX, scatY, gX1)[2]
+    gF2 = _scatterTailFit(scatX, scatY, gX2)[2]
+    for _ in range(60):
+        if gF1 <= gF2:
+            gHi = gX2
+            gX2 = gX1
+            gF2 = gF1
+            gX1 = gHi - gr * (gHi - gLo)
+            gF1 = _scatterTailFit(scatX, scatY, gX1)[2]
+        else:
+            gLo = gX1
+            gX1 = gX2
+            gF1 = gF2
+            gX2 = gLo + gr * (gHi - gLo)
+            gF2 = _scatterTailFit(scatX, scatY, gX2)[2]
+    sigmaRef = (gLo + gHi) / 2
+    sseRef = _scatterTailFit(scatX, scatY, sigmaRef)[2]
+    if sseRef < sseBest:
+        sigmaFit = sigmaRef
+    scatC, scatB, _ = _scatterTailFit(scatX, scatY, sigmaFit)
+
+    # Scatter plus background of every radial bin
+    values = (scatC * np.exp(-scatSd ** 2 / (2 * sigmaFit ** 2)) + scatB).astype(np.float32)
+
+    if verbose:
+        scatFitTail = scatC * np.exp(-scatX ** 2 / (2 * sigmaFit ** 2)) + scatB
+        print('Scatter fit: c = ' + str(scatC) + ', sigma = ' + str(sigmaFit) + ' cm, b = ' + str(scatB)
+              + ', tail bins = ' + str(scatX.size) + ', rms relative residual = '
+              + str(np.sqrt(np.mean(((scatFitTail - scatY) / scatY) ** 2))))
+        if sigmaFit <= sigLo * (1 + 1e-6) or sigmaFit >= sigHi * (1 - 1e-6):
+            print('Scatter fit: sigma is at a bound')
+        print('Scatter plus background at the center: ' + str(100 * (scatC + scatB) / scatAll[scatCbin]) + ' % of the counts')
+
+    # Scatter tail counts of every sinogram (same bins as the fit)
     T = SinDouble.shape[2]
     SinoCounts = np.zeros(T, dtype=np.float32)
     for u in range(T):
-        SinoCounts[u] = (np.sum(SinDouble[:nLow, :, u], dtype=np.float32)
-                         + np.sum(SinDouble[iHigh - 1:, :, u], dtype=np.float32))
-    ScalingFactors = SinoCounts / np.mean(SinoCounts, dtype=np.float32)
-
-    # Scattered counts: the same radial profile for every angle, scaled per sinogram
+        SinoCounts[u] = np.sum(SinDouble[scatTail, :, u], dtype=np.float32)
     with np.errstate(all='ignore'):
+        ScalingFactors = SinoCounts / np.mean(SinoCounts, dtype=np.float32)
+
+        # Scattered counts: the same radial profile for every angle, scaled per sinogram
         profile = (ScalingFactors[None, :] * values[:, None]) / np.float32(Nang)  # (Ndist, T)
     ScatterMatrix = np.broadcast_to(profile[:, None, :], SinDouble.shape)
     out = np.asfortranarray(SinDouble - ScatterMatrix)
     out[out < 0] = 0
 
-    if geom.verbose:
+    if verbose:
         print('Scatter correction done (' + str(time.time() - t0) + 's)')
+    return out
+
+
+def _chordParameters(geom: "_Geometry") -> tuple:
+    """Per-LOR parameters of the cylinder intersection shared by the attenuation matrix and the transaxial model.
+
+    Returns (C, D, t, k): C and D are the LOR end points relative to the cylinder center (3, n) float32 (z = 0), t the
+    parameter of the closest approach of the center and k the half chord in LOR-length units (NaN outside the cylinder).
+    """
+    r = float(geom.r)
+    xCenter = np.float32(geom.cylCenterX)
+    yCenter = np.float32(geom.cylCenterY)
+    n = geom.x.shape[0]
+    zero = np.zeros(n, dtype=np.float32)
+    C = np.stack((geom.x[:, 0] - xCenter, geom.y[:, 0] - yCenter, zero)).astype(np.float32)  # (3, n)
+    D = np.stack((geom.x[:, 1] - xCenter, geom.y[:, 1] - yCenter, zero)).astype(np.float32)
+    CD = C - D
+    with np.errstate(all='ignore'):
+        dotCDCD = np.sum(CD * CD, axis=0, dtype=np.float32)
+        t = np.sum(C * CD, axis=0, dtype=np.float32) / dotCDCD
+        d = np.sum(C * C, axis=0, dtype=np.float32) - t ** 2 * dotCDCD
+        d[d < 0] = 0
+        d = np.sqrt(d)
+        d[d > r] = np.nan
+        # r^2 - d^2 can be a few ulp negative for d just below r (MATLAB would give a complex value): clip at 0
+        k = np.sqrt(np.maximum((np.float32(r * r) - d ** 2) / dotCDCD, np.float32(0)))
+    return C, D, t, k
+
+
+def _segmentPathLength(geom: "_Geometry", chordParams: tuple, ring: int) -> np.ndarray:
+    """3D path length (cm) of every LOR inside the cylinder for the ring pair `ring` (0-based plane), (n,) float32.
+
+    n = Ndist*Nang, Ndist-fastest; LORs that miss the cylinder get 0 (MATLAB rad_profile_axial).
+    """
+    C, D, t, k = chordParams
+    n = C.shape[1]
+    C2 = np.stack((C[0], C[1], np.full(n, geom.z[ring, 0], dtype=np.float32)), axis=1).astype(np.float32)  # (n, 3)
+    D2 = np.stack((D[0], D[1], np.full(n, geom.z[ring, 1], dtype=np.float32)), axis=1).astype(np.float32)
+    with np.errstate(all='ignore'):
+        DC = D2 - C2
+        P1 = C2 + (t + k)[:, None] * DC
+        P2 = C2 + (t - k)[:, None] * DC
+        radProfileAxial = np.sqrt(np.sum(np.abs(P1 - P2) ** 2, axis=1, dtype=np.float32))
+        radProfileAxial[np.isnan(radProfileAxial)] = 0
+    return radProfileAxial
+
+
+def _blurRadial(a: np.ndarray, kernel: np.ndarray, sz: int) -> np.ndarray:
+    """Blur each column of the (Ndist, Nang) float32 array a radially with the centered unit-sum float32 kernel and
+    edge-value padding (MATLAB conv2(padded, kernel(:), 'valid'))."""
+    Ndist = a.shape[0]
+    padded = np.concatenate((np.repeat(a[:1, :], sz, axis=0), a, np.repeat(a[-1:, :], sz, axis=0)), axis=0)
+    out = np.zeros(a.shape, dtype=np.float32)
+    for m in range(2 * sz + 1):  # symmetric kernel: correlation == convolution
+        out += kernel[m] * padded[m:m + Ndist, :]
     return out
 
 
@@ -218,28 +279,14 @@ def _attenuationMatrix(geom: "_Geometry") -> np.ndarray:
     T = int(geom.T)
     r = float(geom.r)
     mu = float(geom.attenuationCoeff)
-    shift = float(geom.diameter) / 2 / 10
 
-    sz = 4
-    Kernel = _gaussKernel()
-    kernel = (Kernel / Kernel.sum()).astype(np.float32)  # centred, unit-sum
+    sz = int(geom.blurSz)
+    Kernel = _gaussKernel(geom.blurSigma, sz)
+    kernel = (Kernel / Kernel.sum()).astype(np.float32)  # centered, unit-sum
 
     radCoeffMatrix = np.zeros((Ndist, Nang, T), dtype=np.float32, order='F')
 
-    n = geom.x.shape[0]
-    zero = np.zeros(n, dtype=np.float32)
-    C = np.stack((geom.x[:, 0] - np.float32(shift), geom.y[:, 0] - np.float32(shift), zero)).astype(np.float32)  # (3, n)
-    D = np.stack((geom.x[:, 1] - np.float32(shift), geom.y[:, 1] - np.float32(shift), zero)).astype(np.float32)
-    CD = C - D
-    with np.errstate(all='ignore'):
-        dotCDCD = np.sum(CD * CD, axis=0, dtype=np.float32)
-        t = np.sum(C * CD, axis=0, dtype=np.float32) / dotCDCD
-        d = np.sum(C * C, axis=0, dtype=np.float32) - t ** 2 * dotCDCD
-        d[d < 0] = 0
-        d = np.sqrt(d)
-        d[d > r] = np.nan
-        # r^2 - d^2 can be a few ulp negative for d just below r (MATLAB would give a complex value): clip at 0
-        k = np.sqrt(np.maximum((np.float32(r * r) - d ** 2) / dotCDCD, np.float32(0)))
+    chordParams = _chordParameters(geom)
 
     segmentTable = np.asarray(geom.segmentTable, dtype=np.int64)
     segmentAmount = segmentTable.shape[0]
@@ -248,26 +295,55 @@ def _attenuationMatrix(geom: "_Geometry") -> np.ndarray:
         endInd = int(segmentTable[:u + 1].sum())  # exclusive
         ring = startInd
 
-        C2 = np.stack((C[0], C[1], np.full(n, geom.z[ring, 0], dtype=np.float32)), axis=1).astype(np.float32)  # (n, 3)
-        D2 = np.stack((D[0], D[1], np.full(n, geom.z[ring, 1], dtype=np.float32)), axis=1).astype(np.float32)
+        radProfileAxial = _segmentPathLength(geom, chordParams, ring)
         with np.errstate(all='ignore'):
-            DC = D2 - C2
-            P1 = C2 + (t + k)[:, None] * DC
-            P2 = C2 + (t - k)[:, None] * DC
-            radProfileAxial = np.sqrt(np.sum(np.abs(P1 - P2) ** 2, axis=1, dtype=np.float32))
-            radProfileAxial[np.isnan(radProfileAxial)] = 0
             radCoeffs = np.exp(-radProfileAxial * np.float32(mu)).astype(np.float32)
 
-        # Blur each angle column independently with a centred, unit-sum kernel and edge-value padding
-        radCoeffs = radCoeffs.reshape((Ndist, Nang), order='F')
-        padded = np.concatenate((np.repeat(radCoeffs[:1, :], sz, axis=0), radCoeffs,
-                                 np.repeat(radCoeffs[-1:, :], sz, axis=0)), axis=0)
-        newCoeffs = np.zeros((Ndist, Nang), dtype=np.float32)
-        for m in range(2 * sz + 1):  # symmetric kernel: correlation == convolution
-            newCoeffs += kernel[m] * padded[m:m + Ndist, :]
+        # Blur each angle column independently with a centered, unit-sum kernel and edge-value padding
+        newCoeffs = _blurRadial(radCoeffs.reshape((Ndist, Nang), order='F'), kernel, sz)
 
         radCoeffMatrix[:, :, startInd:endInd] = newCoeffs[:, :, None]
 
     if geom.verbose:
         print('Attenuation correction done (' + str(time.time() - t0) + 's)')
     return radCoeffMatrix
+
+
+def _transaxialModel(geom: "_Geometry"):
+    """Expected relative projection of the solid phantom cylinder for the transaxial geometric correction.
+
+    Returns transModel (Ndist, Nang, nseg) float32 F-order, one slice per segment (representative ring pair = first plane
+    of the segment), normalized to a maximum of 1 per slice; None for an infinite phantom radius. The model is the path
+    length L inside the cylinder, times exp(-L mu) if geom.useAttenuation, blurred radially like the attenuation matrix.
+    """
+    if not np.isfinite(geom.r):
+        return None
+    t0 = time.time()
+    Ndist = int(geom.Ndist)
+    Nang = int(geom.Nang)
+    mu = float(geom.attenuationCoeff) if geom.useAttenuation else 0.0
+    sz = int(geom.blurSz)
+    Kernel = _gaussKernel(geom.blurSigma, sz)
+    kernel = (Kernel / Kernel.sum()).astype(np.float32)  # centered, unit-sum
+
+    chordParams = _chordParameters(geom)
+    segmentTable = np.asarray(geom.segmentTable, dtype=np.int64)
+    segmentAmount = segmentTable.shape[0]
+    transModel = np.zeros((Ndist, Nang, segmentAmount), dtype=np.float32, order='F')
+    for u in range(segmentAmount):
+        ring = int(segmentTable[:u].sum())  # first plane of the segment
+        L = _segmentPathLength(geom, chordParams, ring)
+        with np.errstate(all='ignore'):
+            if geom.useAttenuation:
+                m = (L * np.exp(-L * np.float32(mu))).astype(np.float32)
+            else:
+                m = L
+        blurred = _blurRadial(m.reshape((Ndist, Nang), order='F'), kernel, sz)
+        mx = blurred.max()
+        if mx > 0:
+            blurred = (blurred / mx).astype(np.float32)
+        transModel[:, :, u] = blurred
+
+    if geom.verbose:
+        print('Transaxial model done (' + str(time.time() - t0) + 's)')
+    return transModel

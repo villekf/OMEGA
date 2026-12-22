@@ -6,7 +6,8 @@ normalization_coefficients.m (raw detector-pair data is not supported).
 from __future__ import annotations
 
 from ._setup import _buildGeometry, _prepareSinogram, _saveNormalization
-from ._attscatter import _cylinderChords, _scatterCorrection, _attenuationMatrix
+from ._cylfit import _fitCylinder, _applyCylinderFit
+from ._attscatter import _cylinderChords, _scatterCorrection, _attenuationMatrix, _transaxialModel
 from ._axial import _axialCorrection, _transaxialGeometric
 from ._interference import _interferenceSection
 from ._efficiency import _efficiencyCorrection
@@ -23,7 +24,8 @@ def normalizationCoefficients(options, save=True):
     ----------
     options : projectorClass
         OMEGA options object. Uses normalization_options (axial, detector efficiency, block profile, transaxial),
-        normalization_phantom_radius, normalization_attenuation and normalization_scatter_correction.
+        normalization_phantom_radius, normalization_fit_cylinder, normalization_attenuation and
+        normalization_scatter_correction.
     save : bool, optional
         If True (default), the normalization is saved as <machine_name>_normalization_<Ndist>x<Nang>_span<span>.mat,
         which is the file prepass.py reads when normalization_correction is selected.
@@ -44,6 +46,12 @@ def normalizationCoefficients(options, save=True):
     SinDouble, normalization = _prepareSinogram(options, geom)
     opt = geom.normalizationOptions
 
+    # Fit the cylinder radius, center and edge blur from the data (finite phantom radius; the given radius is the start)
+    if geom.fitCylinder:
+        fit = _fitCylinder(SinDouble, geom)
+        if fit is not None:
+            geom = _applyCylinderFit(geom, fit)
+
     axialGeomCoeffs = None
     axialBlockProfile = None
     blockProfileMatrix = None
@@ -52,9 +60,9 @@ def normalizationCoefficients(options, save=True):
     radCoeffMatrix = None
 
     # Attenuation correction & scatter correction
-    trueRadius, cutOffStart, cutOffEnd = _cylinderChords(geom)
+    trueRadius = _cylinderChords(geom)
     if geom.scatterCorrection:
-        SinDouble = _scatterCorrection(SinDouble, geom, trueRadius, cutOffStart, cutOffEnd)
+        SinDouble = _scatterCorrection(SinDouble, geom)
     else:
         print('Normalization coefficients are calculated without scatter correction')
     if geom.useAttenuation:
@@ -77,7 +85,9 @@ def normalizationCoefficients(options, save=True):
 
     # Transaxial geometric factors
     if opt[3] == 1:
-        SinDouble, normalization, trGeomMatrix = _transaxialGeometric(SinDouble, normalization, geom, radCoeffMatrix)
+        # Cylinder projection model (None for an infinite phantom radius), the attenuation is part of the model
+        transModel = _transaxialModel(geom)
+        SinDouble, normalization, trGeomMatrix = _transaxialGeometric(SinDouble, normalization, geom, transModel)
 
     # MATLAB: nothing is done for mashing > 1 at this point (the corresponding code is commented out)
 

@@ -1,28 +1,41 @@
 function [varargout] = normalization_coefficients(options)
 %% Args
 % options: Sinogram data, detector pair coordinates, ring heights, apparatus radius
-% normalization_attenuation_correction: apply attenuation correction
-% yes = [inner_cylinder_radius (cm) cylinder_attenuation_constant (cm^2/m)] | no = empty)
-% If inner_cylinder_radius=inf, cylinder is assumed to cover entire FOV
-% If left empty uniform illumination for each LOR is assumed
+% options.normalization_phantom_radius: radius of the normalization cylinder (cm)
+% If inf (or empty), the cylinder is assumed to cover the entire FOV and uniform
+% illumination of each LOR is assumed
+% options.normalization_fit_cylinder: fit the cylinder geometry (radius, centre offset, edge
+% blur width and a nuisance attenuation coefficient) from the first segment of the data
+% before any correction (default true, sinogram data only). Requires a finite cylinder radius,
+% which is then used as the starting value. The fitted radius, centre and blur width replace
+% the given radius, the ring center and the fixed blur (2 bins) in the chord lengths, the
+% scatter tail selection, the attenuation correction and the transaxial model. The attenuation
+% coefficient used in the correction stays the given value. If false, the given radius and
+% the ring center are used as such
+% options.normalization_attenuation: attenuation coefficient of the cylinder (1/cm)
+% Attenuation correction is applied only with a finite radius and a nonzero (positive)
+% coefficient, otherwise it is ignored
 % options.normalization_scatter_correction: fit a Gaussian plus a constant background to the
-% scatter tail outside the cylinder (1 cm beyond the cylinder edge is excluded)
-% normalization data (Too narrow scatter tail may lead to unaccurate fit).
-% Not supported for list-mode data.
+% radial scatter tail outside the cylinder (the first 1 cm beyond the cylinder edge is
+% excluded) and subtract it. Requires a finite cylinder radius, applies to sinogram data
+% only (too narrow scatter tail may lead to an inaccurate fit)
 % options.normalization_options(1): apply axial geometric correction (yes = 1 | no = 0)
-% options.normalization_options(2): apply detector effiency correction. (Fansum = 1 | SPC = 2 | no = 0)
+% options.normalization_options(2): apply detector efficiency correction. (Fansum = 1 | SPC = 2 | no = 0)
 % Fan_sum uses 3-D fansum method for both data types or SPC "single-plane
 % Casey" method for list mode-data (SPC computationally more expensive). SPC is
 % supposed to be used with FOV covering source
 % Fansum version includes block profile correction. Using
 % options.normalization_options(2)=2 with fansum uses block profile correction
-% before detector effiency correction
+% before detector efficiency correction
 % options.normalization_options(4): apply transaxial geometric correction for plane source data (yes = 1 | no = 0)
-% With cylinders transaxial correction produces appropriate coeffs for LORs
-% passing cylinder (LORs passing near cylinder edges can also be inaccurate)
+% With a finite cylinder radius the transaxial factors are valid only for LORs
+% passing inside the cylinder (LORs passing near cylinder edges can also be inaccurate)
+% and they are estimated relative to the expected projection of the cylinder (path
+% length through the cylinder, times the attenuation if given), pooled over the planes
+% of each segment. With an infinite radius the source is treated as uniform illumination
 % Accuracy of radial sorting can be adjusted in transaxial correction section
 % options.normalization_options(3): apply block profile correction. If using fansum
-% correction is nested with effiency correction
+% correction is nested with efficiency correction
 % If using SPC block profile correction is done separately
 % TRANAXIAL AND BLOCK PROFILE CORRECTION GROUP SORTING CAN BE ADJUSTED IN
 % THEIR SECTIONS
@@ -59,7 +72,7 @@ folder = strrep(folder, '\','/');
 
 uniform_source=0;
 
-%if using uniform source for instance infinidesimal thickness cylinder use
+%if using uniform source for instance infinitesimal thickness cylinder use
 %uniform_source=1;
 
 
@@ -103,11 +116,11 @@ if ~options.use_raw_data
     y = single(y./10);
     x = x - min(x(:));
     y = y - min(y(:));
-    % Centre of the detector ring in the min-subtracted coordinates. The ring is centred at the
-    % origin before the subtraction, so the centre is half of the extent. It is not
+    % Center of the detector ring in the min-subtracted coordinates. The ring is centered at the
+    % origin before the subtraction, so the center is half of the extent. It is not
     % options.diameter/20, since the crystal end points include the DOI and the block corners.
-    xCentre = max(x(:))/2;
-    yCentre = max(y(:))/2;
+    xCenter = max(x(:))/2;
+    yCenter = max(y(:))/2;
     
     if options.det_w_pseudo > options.det_per_ring
         cryst_per_block = cryst_per_block + 1;
@@ -188,6 +201,9 @@ end
 % and a nonzero attenuation value (an inf radius or a zero attenuation means
 % no correction; the Gaussian blur kernel exists only for a finite radius)
 useAttenuation = r ~= inf && numel(normalization_attenuation_correction) == 2 && normalization_attenuation_correction(2) > 0;
+% The transaxial geometric factors of a finite-radius cylinder are estimated relative to the cylinder's
+% expected projection (transModel), which needs the same chord geometry as the attenuation
+useTransModel = r ~= inf && options.normalization_options(4) == 1;
 
 
 %% Scale stacked data (when using sinograms)
@@ -401,6 +417,32 @@ if ~options.use_raw_data
     %Initialize normalization matrix
     
     normalization = ones(size(options.SinM), 'single');
+    
+    % Cylinder geometry used by the chord lengths, the transaxial region, the attenuation and the
+    % transaxial model: the given radius, the ring center and a blur sigma of 2 bins, unless the
+    % cylinder is fitted from the data
+    xcyl = xCenter;
+    ycyl = yCenter;
+    blurSigma = 2.0;
+    blurSz = 4;
+    if r ~= inf && (~isfield(options, 'normalization_fit_cylinder') || options.normalization_fit_cylinder)
+        if useAttenuation
+            mu_start = attenuation_coeff;
+        else
+            mu_start = 0.1;
+        end
+        % Projection of the first segment before any correction
+        P_fit = sum(SinDouble(:,:,1:options.segment_table(1)), 3, 'double');
+        cylFit = cylinderGeometryFit(P_fit, x, y, xCenter, yCenter, options.Ndist, Nang, double(r), mu_start, options.verbose);
+        if ~isempty(cylFit)
+            r = cylFit.rc;
+            xcyl = double(xCenter) + cylFit.dx;
+            ycyl = double(yCenter) + cylFit.dy;
+            blurSigma = cylFit.s;
+            blurSz = ceil(3*cylFit.s);
+        end
+        clear P_fit cylFit mu_start
+    end
     
     if mashing > 1
         %         SinDouble(SinDouble == 0) = NaN;
@@ -766,8 +808,8 @@ if options.use_raw_data
     end
 else
     koko = options.detectors;
-    x0 = xCentre;
-    y0 = yCentre;
+    x0 = single(xcyl);
+    y0 = single(ycyl);
     
     distance = ((abs((y(:,1)-y(:,2))*x0 - (x(:,1) - x(:,2))*y0 + x(:,1).*y(:,2) - y(:,1).*x(:,2))./sqrt((y(:,1)-y(:,2)).^2 + (x(:,1)-x(:,2)).^2)));
     distance = reshape(distance, options.Ndist, Nang);
@@ -810,9 +852,9 @@ if ~isempty(normalization_attenuation_correction)
         
         %blur specs
         
-        sigm = 2.0;
+        sigm = blurSigma;
         %Window size
-        sz = 4;
+        sz = blurSz;
         x_gauss=-sz:sz;
         
         Exp_comp = -(x_gauss.^2)/(2*sigm^2);
@@ -820,7 +862,7 @@ if ~isempty(normalization_attenuation_correction)
         
         if r~=inf
             
-            % Exact chord length of every LOR through the cylinder (centre (xCentre,yCentre), radius r), in double
+            % Exact chord length of every LOR through the cylinder (center (xcyl,ycyl), radius r), in double
             % precision. The former per-LOR quadratic with roots() was numerically noisy in single
             % precision for near axis-parallel LORs.
             P1x = double(x(:,1));
@@ -829,44 +871,14 @@ if ~isempty(normalization_attenuation_correction)
             P2y = double(y(:,2));
             dxl = P2x - P1x;
             dyl = P2y - P1y;
-            % Perpendicular distance of the cylinder centre from each LOR
-            d_lor = abs(dxl.*(double(yCentre) - P1y) - dyl.*(double(xCentre) - P1x))./sqrt(dxl.^2 + dyl.^2);
+            % Perpendicular distance of the cylinder center from each LOR
+            d_lor = abs(dxl.*(double(ycyl) - P1y) - dyl.*(double(xcyl) - P1x))./sqrt(dxl.^2 + dyl.^2);
             chord = 2*sqrt(double(r)^2 - d_lor.^2);
             chord(d_lor > double(r)) = NaN;
             radius_in_cylinder = single(chord');
             true_radius=reshape(radius_in_cylinder,options.Ndist,Nang);
             
         end
-        % Out of cylinder indices
-        
-        cut_off_start=zeros(1,Nang, 'single');
-        cut_off_end=cut_off_start;
-        
-        for j=1:Nang
-            i=1;
-            while i<=options.Ndist/2 && isnan(true_radius(i,j))
-                
-                i=i+1;
-                
-            end
-            
-            cut_off_start(j)=i;
-            
-        end
-        % Exclude every radial bin that intersects the cylinder at any angle
-        cut_off_start = min(cut_off_start);
-        
-        
-        for j=1:Nang
-            i=options.Ndist/2;
-            while i<=options.Ndist && ~isnan(true_radius(i,j))
-                
-                i=i+1;
-                
-            end
-            cut_off_end(j)=i-1;
-        end
-        cut_off_end = max(cut_off_end);
         
     elseif r~=inf && options.use_raw_data
         intersects=zeros(detectors_ring,detectors_ring,2, 'single');
@@ -991,8 +1003,8 @@ if (options.normalization_scatter_correction || ~isempty(normalization_attenuati
             % true counts leak into the tail close to the edge
             scatterMargin = 1.0;
             
-            % Signed radial distance (cm) of every radial bin from the ring centre: the angle-mean
-            % perpendicular distance, negative before the bin closest to the centre
+            % Signed radial distance (cm) of every radial bin from the ring center: the angle-mean
+            % perpendicular distance, negative before the bin closest to the center
             scat_dist = double(mean(distance, 2));
             [~, scat_cbin] = min(scat_dist);
             scat_sd = scat_dist;
@@ -1028,7 +1040,7 @@ if (options.normalization_scatter_correction || ~isempty(normalization_attenuati
                 [sse_best, k_best] = min(sse_grid);
                 sigma_fit = sig_grid(k_best);
                 
-                % Golden-section refinement between the neighbouring grid values
+                % Golden-section refinement between the neighboring grid values
                 g_lo = sig_grid(max(k_best-1, 1));
                 g_hi = sig_grid(min(k_best+1, numel(sig_grid)));
                 gr = (sqrt(5) - 1) / 2;
@@ -1068,7 +1080,7 @@ if (options.normalization_scatter_correction || ~isempty(normalization_attenuati
                     if sigma_fit <= sig_lo*(1+1e-6) || sigma_fit >= sig_hi*(1-1e-6)
                         disp('Scatter fit: sigma is at a bound')
                     end
-                    disp(['Scatter plus background at the centre: ', num2str(100*(scat_c + scat_b)/scat_all(scat_cbin)), ' % of the counts'])
+                    disp(['Scatter plus background at the center: ', num2str(100*(scat_c + scat_b)/scat_all(scat_cbin)), ' % of the counts'])
                 end
                 
                 % Scatter tail counts of every sinogram (same bins as the fit)
@@ -1114,17 +1126,24 @@ if (options.normalization_scatter_correction || ~isempty(normalization_attenuati
     end
     
     
-    if useAttenuation
+    if useAttenuation || useTransModel
         
         tic
-        %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-        %%%  Attenuation for sinogram data  %%%
-        %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+        %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+        %%%  Attenuation and cylinder model for sinogram data  %%%
+        %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
         
-        rad_coeff_matrix = zeros(size(SinDouble), 'single');
+        if useAttenuation
+            rad_coeff_matrix = zeros(size(SinDouble), 'single');
+        end
+        if useTransModel
+            % Expected projection of the cylinder, one slice per segment (the transaxial factors
+            % are pooled over the planes of a segment), normalized to a maximum of 1 below
+            transModel = zeros(options.Ndist, Nang, numel(options.segment_table), 'single');
+        end
         
-        C = [x(:,1) - xCentre y(:,1) - yCentre zeros(size(x,1),1, 'single')]';
-        D = [x(:,2) - xCentre y(:,2) - yCentre zeros(size(x,1),1, 'single')]';
+        C = [x(:,1) - xcyl y(:,1) - ycyl zeros(size(x,1),1, 'single')]';
+        D = [x(:,2) - xcyl y(:,2) - ycyl zeros(size(x,1),1, 'single')]';
         t = (dot(C, (C-D)))./(dot((C - D), (C - D)));
         d = dot(C,C) - t.^2.*dot((C - D),(C-D));
         d(d < 0) = 0;
@@ -1152,31 +1171,52 @@ if (options.normalization_scatter_correction || ~isempty(normalization_attenuati
             end_ind=sum(options.segment_table(1:u));
             
             
-            C2 = [x(:,1) - xCentre y(:,1) - yCentre repmat(z(ring,1), 1, size(x,1))'];
-            D2 = [x(:,2) - xCentre y(:,2) - yCentre repmat(z(ring,2), 1, size(x,1))'];
+            C2 = [x(:,1) - xcyl y(:,1) - ycyl repmat(z(ring,1), 1, size(x,1))'];
+            D2 = [x(:,2) - xcyl y(:,2) - ycyl repmat(z(ring,2), 1, size(x,1))'];
             P1 = C2 + (t + k)' .* (D2 - C2);
             P2 = C2 + (t - k)' .* (D2 - C2);
             rad_profile_axial = sqrt(sum(abs((P1' - P2')).^2,1));
             rad_profile_axial(isnan(rad_profile_axial)) = 0;
             
-            rad_coeffs=exp(-rad_profile_axial * attenuation_coeff);
+            if useAttenuation
+                rad_coeffs=exp(-rad_profile_axial * attenuation_coeff);
             
-            %Blur attenuation coefficient sharp altering
-            rad_coeffs=reshape(rad_coeffs,options.Ndist,Nang);
-            % Blur each angle column independently with a centred, unit-sum kernel and edge-value padding
-            % (the earlier causal filter over the concatenated columns shifted the profile by one bin,
-            % mixed neighbouring angles and lowered the values by the kernel sum of about 0.95)
-            padded = [repmat(rad_coeffs(1,:), sz, 1); rad_coeffs; repmat(rad_coeffs(end,:), sz, 1)];
-            new_coeffs = conv2(padded, single(Kernel(:) / sum(Kernel)), 'valid');
+                %Blur attenuation coefficient sharp altering
+                rad_coeffs=reshape(rad_coeffs,options.Ndist,Nang);
+                % Blur each angle column independently with a centered, unit-sum kernel and edge-value padding
+                % (the earlier causal filter over the concatenated columns shifted the profile by one bin,
+                % mixed neighboring angles and lowered the values by the kernel sum of about 0.95)
+                padded = [repmat(rad_coeffs(1,:), sz, 1); rad_coeffs; repmat(rad_coeffs(end,:), sz, 1)];
+                new_coeffs = conv2(padded, single(Kernel(:) / sum(Kernel)), 'valid');
             
             
-            rad_coeff_matrix(:,:,start_ind:end_ind)=repmat(new_coeffs,1,1,options.segment_table(u));
+                rad_coeff_matrix(:,:,start_ind:end_ind)=repmat(new_coeffs,1,1,options.segment_table(u));
+            end
+            
+            if useTransModel
+                % Model projection of the cylinder: path length L through the cylinder times exp(-mu L) with
+                % attenuation, blurred like the attenuation, normalized to the slice maximum
+                Lmat = reshape(rad_profile_axial, options.Ndist, Nang);
+                if useAttenuation
+                    mModel = Lmat .* exp(-Lmat * attenuation_coeff);
+                else
+                    mModel = Lmat;
+                end
+                padded = [repmat(mModel(1,:), sz, 1); mModel; repmat(mModel(end,:), sz, 1)];
+                mModel = conv2(padded, single(Kernel(:) / sum(Kernel)), 'valid');
+                transModel(:,:,u) = single(mModel);
+                transModel(:,:,u) = transModel(:,:,u) ./ max(max(transModel(:,:,u)));
+            end
         end
         
         
         time=toc;
         if options.verbose
-            disp(['Attenuation correction done (', num2str(time),'s)'])
+            if useAttenuation
+                disp(['Attenuation correction done (', num2str(time),'s)'])
+            else
+                disp(['Cylinder projection model done (', num2str(time),'s)'])
+            end
         end
     end
     
@@ -2119,7 +2159,7 @@ if options.normalization_options(4)==1 || options.normalization_options(2)==1 ||
     
 end
 
-%% Detector effiency factors
+%% Detector efficiency factors
 
 if options.normalization_options(2)~=0
     
@@ -2131,7 +2171,7 @@ if options.normalization_options(2)~=0
         %  with 3-D fan-sum algorithm
         
         
-        %effiency for LOR(i,j) = detector_effiency(i) x detector_effiency(j)
+        %efficiency for LOR(i,j) = detector_effiency(i) x detector_effiency(j)
         
         z_rings=z(1:options.segment_table(1),1);
         det_num=zeros(options.Ndist,Nang,2,'single');
@@ -2212,11 +2252,11 @@ if options.normalization_options(2)~=0
         maksimi2 = max(testi2(:));
         
         if useAttenuation
-            counts_det(1:maksimi1) = accumarray(testi1, SinDouble(:) ./ rad_coeff_matrix(:));
-            counts_det(1:maksimi2) = counts_det(1:maksimi2)' + accumarray(testi2, SinDouble(:) ./ rad_coeff_matrix(:));
+            counts_det(1:maksimi1) = accumarray(testi1, double(SinDouble(:)) ./ double(rad_coeff_matrix(:)));
+            counts_det(1:maksimi2) = double(counts_det(1:maksimi2))' + accumarray(testi2, double(SinDouble(:)) ./ double(rad_coeff_matrix(:)));
         else
-            counts_det(1:maksimi1) = accumarray(testi1, SinDouble(:));
-            counts_det(1:maksimi2) = counts_det(1:maksimi2)' + accumarray(testi2, SinDouble(:));
+            counts_det(1:maksimi1) = accumarray(testi1, double(SinDouble(:)));
+            counts_det(1:maksimi2) = double(counts_det(1:maksimi2))' + accumarray(testi2, double(SinDouble(:)));
         end
         hits_det(1:maksimi1) = accumarray(testi1(:),1);
         hits_det(1:maksimi2) = hits_det(1:maksimi2)' + accumarray(testi2(:),1);
@@ -2244,8 +2284,9 @@ if options.normalization_options(2)~=0
             detector_index_end=reshape(detector_index_end,Nang,options.Ndist)';
             det_number_block=zeros(1,detectors_ring,'single');
             
-            block_profile_counts = accumarray(repmat(detector_index_start(:), sino_amount, 1), coeffs_detectors(testi1));
-            block_profile_counts = block_profile_counts' + accumarray(repmat(detector_index_end(:), sino_amount, 1), coeffs_detectors(testi2))';
+            % Double accumulation: millions of single values per bin would saturate a single sum
+            block_profile_counts = accumarray(repmat(detector_index_start(:), sino_amount, 1), double(coeffs_detectors(testi1)));
+            block_profile_counts = single(block_profile_counts' + accumarray(repmat(detector_index_end(:), sino_amount, 1), double(coeffs_detectors(testi2)))');
             block_profile_hits = accumarray(detector_index_start(:),1);
             block_profile_hits = block_profile_hits + accumarray(detector_index_end(:),1);
             block_profile_hits = block_profile_hits' * sino_amount;
@@ -2354,7 +2395,7 @@ if options.normalization_options(2)~=0
         
         if options.normalization_options(2)==2
             
-            %Detector effiency correction with SP-C method (https://doi.org/10.1088/0031-9155/43/1/012, page: 193)
+            %Detector efficiency correction with SP-C method (https://doi.org/10.1088/0031-9155/43/1/012, page: 193)
             
             elements_x_ax=zeros(1,detectors_ring,'single');
             elements_y_ax=elements_x_ax;
@@ -3511,7 +3552,7 @@ if options.normalization_options(2)~=0
             end
             
             
-            %Separate block profile coeffs from effiency coeffs
+            %Separate block profile coeffs from efficiency coeffs
             if options.normalization_options(3)==1
                 
                 position_sum=zeros(1,max(det_position),'single');
@@ -3560,42 +3601,68 @@ if options.normalization_options(4)==1
         
         Ns = Nang/cryst_per_block;
         
-        tr_geom_matrix = zeros(options.Ndist, cryst_per_block, options.TotSinos,'single');
-        for i = 1 : cryst_per_block
-            k = mod(i,cryst_per_block);
-            if k == 0
-                k = cryst_per_block;
+        % Transaxial factors are estimated per segment: the data of all planes of a segment are pooled
+        % (the planes share the same cylinder projection) and, for a finite radius, divided by the
+        % model projection transModel. Radial bins where the model is below 25 % of its maximum
+        % are excluded. Per-plane estimates would carry the Poisson noise of a single plane.
+        nseg = numel(options.segment_table);
+        segEndInd = cumsum(options.segment_table(:));
+        segStartInd = segEndInd - options.segment_table(:) + 1;
+        trSeg = zeros(options.Ndist, cryst_per_block, nseg, 'single');
+        nValidBins = 0;
+        nRegionBins = 0;
+        for u = 1 : nseg
+            planes = segStartInd(u) : segEndInd(u);
+            if r ~= inf && useTransModel
+                M = double(transModel(:,:,u));
+            else
+                M = ones(options.Ndist, Nang);
             end
-            for phi = 1 : Ns
-                if useAttenuation
-                    tr_geom_matrix(start_inds:end_inds,k,:) = tr_geom_matrix(start_inds:end_inds,k,:) + ...
-                        SinDouble(start_inds:end_inds, k + (phi - 1)*cryst_per_block, :) ./ rad_coeff_matrix(start_inds:end_inds, k + (phi - 1)*cryst_per_block, :);
-                else
-                    tr_geom_matrix(start_inds:end_inds,k,:) = tr_geom_matrix(start_inds:end_inds,k,:) + SinDouble(start_inds:end_inds, k + (phi - 1)*cryst_per_block, :);
-                end
+            valid = false(options.Ndist, Nang);
+            if r ~= inf
+                valid(start_inds:end_inds,:) = M(start_inds:end_inds,:) >= 0.25;
+            else
+                valid(start_inds:end_inds,:) = true;
             end
-            tr_geom_matrix(:,k,:)= tr_geom_matrix(:,k,:) / Ns;
+            nValidBins = nValidBins + nnz(valid);
+            nRegionBins = nRegionBins + (end_inds - start_inds + 1) * Nang;
+            % Sum over the planes of the segment in double precision, divide by the model
+            segSum = sum(SinDouble(:,:,planes), 3, 'double') ./ M;
+            segSum(~valid) = 0;
+            accum = sum(reshape(segSum, options.Ndist, cryst_per_block, Ns), 3);
+            nAccum = sum(reshape(valid, options.Ndist, cryst_per_block, Ns), 3) * numel(planes);
+            trSeg(:,:,u) = single(accum ./ nAccum);
         end
-        tr_geom_matrix(tr_geom_matrix == 0) = NaN;
+        if options.verbose && r ~= inf
+            disp(['Transaxial model: ', num2str(nValidBins), ' valid (radial, angle) bins summed over the segments, ', ...
+                num2str(100 * (1 - nValidBins / nRegionBins)), ' % of the bins inside the transaxial region excluded by the model'])
+        end
+        trSeg(trSeg == 0) = NaN;
         if r ~= inf
-            tr_geom_matrix2 = tr_geom_matrix;
+            trSeg2 = trSeg;
             % omitnan so that the masking of low values inside the cylinder region takes effect
-            tr_geom_matrix2(tr_geom_matrix2 < mean(tr_geom_matrix2,1,'omitnan')/2) = NaN;
-            keskiarvo = mean(tr_geom_matrix2, 1, 'omitnan');
-            tr_geom_matrix = bsxfun(@rdivide, keskiarvo, tr_geom_matrix);
-            tr_geom_matrix(isinf(tr_geom_matrix(:))) = 1;
+            trSeg2(trSeg2 < mean(trSeg2,1,'omitnan')/2) = NaN;
+            keskiarvo = mean(trSeg2, 1, 'omitnan');
+            trSeg = bsxfun(@rdivide, keskiarvo, trSeg);
+            trSeg(isinf(trSeg(:))) = 1;
         else
-            keskiarvo = mean(tr_geom_matrix, 1, 'omitnan');
-            tr_geom_matrix = bsxfun(@rdivide, keskiarvo, tr_geom_matrix);
-            tr_geom_matrix(isinf(tr_geom_matrix(:))) = 1;
+            keskiarvo = mean(trSeg, 1, 'omitnan');
+            trSeg = bsxfun(@rdivide, keskiarvo, trSeg);
+            trSeg(isinf(trSeg(:))) = 1;
         end
-        if mean(tr_geom_matrix(:), 'omitnan') > 1.1
-            tr_geom_matrix(tr_geom_matrix > mean(tr_geom_matrix(:), 'omitnan')) = mean(tr_geom_matrix(:), 'omitnan');
+        if mean(trSeg(:), 'omitnan') > 1.1
+            trSeg(trSeg > mean(trSeg(:), 'omitnan')) = mean(trSeg(:), 'omitnan');
         end
         if r ~= inf
-            tr_geom_matrix(isnan(tr_geom_matrix2(:))) = 1;
+            trSeg(isnan(trSeg2(:))) = 1;
         else
-            tr_geom_matrix(isnan(tr_geom_matrix(:))) = 1;
+            trSeg(isnan(trSeg(:))) = 1;
+        end
+        
+        % Expand the segment factors to the planes
+        tr_geom_matrix = zeros(options.Ndist, cryst_per_block, options.TotSinos, 'single');
+        for u = 1 : nseg
+            tr_geom_matrix(:,:,segStartInd(u):segEndInd(u)) = repmat(trSeg(:,:,u), 1, 1, options.segment_table(u));
         end
         
         
@@ -3737,7 +3804,11 @@ disp('Normalization complete')
 function [c, b, sse] = scatterTailFit(xs, ys, sigma)
 % Non-negative least squares fit ys ~ c*exp(-xs.^2/(2*sigma^2)) + b with c >= 0, b >= 0
 g = exp(-xs.^2 ./ (2*sigma^2));
-n = numel(xs);
+[c, b, sse] = nonnegBackgroundFit(g, ys);
+
+function [c, b, sse] = nonnegBackgroundFit(g, ys)
+% Exact non-negative least squares fit ys ~ c*g + b with c >= 0, b >= 0
+n = numel(g);
 sg = sum(g);
 sgg = sum(g.^2);
 sy = sum(ys);
@@ -3767,3 +3838,113 @@ if ~feasible
     end
 end
 sse = sum((ys - c*g - b).^2);
+
+function fit = cylinderGeometryFit(P, x, y, xCenter, yCenter, Ndist, Nang, rc0, mu0, verbose)
+% Fit the geometry of the normalization cylinder to the projection P (Ndist x Nang, summed over the
+% planes of the first segment). Parameters: radius rc, center offset (dx, dy) from the ring center,
+% Gaussian edge blur sigma s (radial bins) and attenuation coefficient mu (nuisance). Model:
+% chord length L times exp(-mu L), blurred along the radial direction and scaled by A with a
+% constant background B (A, B >= 0, solved exactly). Coordinate descent with golden-section searches
+tic_fit = tic;
+geom.P1x = double(x(:,1));
+geom.P1y = double(y(:,1));
+geom.dxl = double(x(:,2)) - geom.P1x;
+geom.dyl = double(y(:,2)) - geom.P1y;
+geom.len = sqrt(geom.dxl.^2 + geom.dyl.^2);
+geom.xC = double(xCenter);
+geom.yC = double(yCenter);
+geom.Ndist = Ndist;
+geom.Nang = Nang;
+
+% Fit region: LORs within the starting radius plus 1.2 cm from the ring center
+dc0 = abs(geom.dxl.*(geom.yC - geom.P1y) - geom.dyl.*(geom.xC - geom.P1x))./geom.len;
+geom.region = reshape(dc0 <= rc0 + 1.2, Ndist, Nang);
+P = double(P);
+geom.Pv = P(geom.region);
+if numel(geom.Pv) < 4 || sum(geom.Pv) == 0
+    warning('Cylinder fit: too few bins or no counts in the fit region, the cylinder fit is skipped')
+    fit = [];
+    return
+end
+
+lb = [0.8*rc0, -0.5*rc0, -0.5*rc0, 0.5, 0];
+ub = [1.2*rc0, 0.5*rc0, 0.5*rc0, 8, 0.3];
+p = [rc0, 0, 0, 2, min(max(mu0, lb(5)), ub(5))];
+sse = cylinderFitModel(p, geom);
+gr = (sqrt(5) - 1) / 2;
+for k = 1:8
+    for q = 1:5
+        w = (ub(q) - lb(q)) / 4 / 2^(k-1);
+        a = max(lb(q), p(q) - w);
+        b = min(ub(q), p(q) + w);
+        for it = 1:30
+            c = b - gr*(b - a);
+            d = a + gr*(b - a);
+            pc = p;
+            pc(q) = c;
+            pd = p;
+            pd(q) = d;
+            if cylinderFitModel(pc, geom) < cylinderFitModel(pd, geom)
+                b = d;
+            else
+                a = c;
+            end
+        end
+        pn = p;
+        pn(q) = (a + b) / 2;
+        sse_n = cylinderFitModel(pn, geom);
+        if sse_n < sse
+            p = pn;
+            sse = sse_n;
+        end
+    end
+end
+[sse, A, B, gv] = cylinderFitModel(p, geom);
+fit.rc = p(1);
+fit.dx = p(2);
+fit.dy = p(3);
+fit.s = p(4);
+fit.mu = p(5);
+fit.A = A;
+fit.B = B;
+pos = geom.Pv > 0;
+fit.relRms = sqrt(mean(((A*gv(pos) + B - geom.Pv(pos)) ./ geom.Pv(pos)).^2));
+fit.time = toc(tic_fit);
+
+if verbose
+    disp(['Cylinder fit: radius = ', num2str(fit.rc), ' cm (given ', num2str(rc0), '), center offset = (', ...
+        num2str(fit.dx), ', ', num2str(fit.dy), ') cm, blur sigma = ', num2str(fit.s), ' bins, mu = ', num2str(fit.mu), ...
+        ' 1/cm, A = ', num2str(A), ', B = ', num2str(B), ', relative rms residual = ', num2str(fit.relRms), ...
+        ', fit bins = ', num2str(numel(geom.Pv)), ' (', num2str(fit.time), 's)'])
+end
+names = {'radius', 'x center offset', 'y center offset', 'blur sigma', 'attenuation coefficient'};
+for q = 1:5
+    if p(q) - lb(q) < 0.01*(ub(q) - lb(q)) || ub(q) - p(q) < 0.01*(ub(q) - lb(q))
+        warning(['Cylinder fit: ', names{q}, ' is at a bound of the fit'])
+    end
+end
+if abs(fit.rc - rc0) > 0.1*rc0
+    warning(['Cylinder fit: the fitted radius ', num2str(fit.rc), ' cm differs from the given radius ', num2str(rc0), ' cm by more than 10 %'])
+end
+
+function [sse, A, B, gv] = cylinderFitModel(p, geom)
+% Model projection of the cylinder for the parameters p = [rc dx dy s mu] and the SSE of the
+% non-negative fit A*g + B to the data in the fit region
+rc = p(1);
+xc = geom.xC + p(2);
+yc = geom.yC + p(3);
+s = p(4);
+mu = p(5);
+dc = abs(geom.dxl.*(yc - geom.P1y) - geom.dyl.*(xc - geom.P1x))./geom.len;
+L = zeros(size(dc));
+inside = dc <= rc;
+L(inside) = 2*sqrt(rc^2 - dc(inside).^2);
+f = reshape(L .* exp(-mu*L), geom.Ndist, geom.Nang);
+% Blur each angle column with a centered, unit-sum Gaussian and edge-value padding
+sz = ceil(3*s);
+kern = exp(-(-sz:sz).^2 / (2*s^2));
+kern = kern(:) / sum(kern);
+padded = [repmat(f(1,:), sz, 1); f; repmat(f(end,:), sz, 1)];
+g = conv2(padded, kern, 'valid');
+gv = g(geom.region);
+[A, B, sse] = nonnegBackgroundFit(gv, geom.Pv);

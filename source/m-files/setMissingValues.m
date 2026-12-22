@@ -856,6 +856,9 @@ end
 if ~isfield(options, 'normalization_phantom_radius')
     options.normalization_phantom_radius = inf;
 end
+if ~isfield(options, 'normalization_fit_cylinder')
+    options.normalization_fit_cylinder = true;
+end
 if ~isfield(options, 'normalization_attenuation')
     options.normalization_attenuation = [];
 end

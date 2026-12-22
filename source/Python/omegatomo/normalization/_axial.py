@@ -112,12 +112,15 @@ def _axialCorrection(SinDouble, normalization, geom: "_Geometry", radCoeffMatrix
     return SinDouble, normalization, axialGeomCoeffs, axialBlockProfile
 
 
-def _transaxialGeometric(SinDouble, normalization, geom: "_Geometry", radCoeffMatrix):
+def _transaxialGeometric(SinDouble, normalization, geom: "_Geometry", transModel):
     """Transaxial geometric correction (MATLAB normalization_options(4) == 1).
+
+    transModel is the (Ndist, Nang, nseg) cylinder model of _transaxialModel (None for an infinite phantom radius). The
+    counts of all planes of a segment are pooled (double precision) after division by the model, so that every plane of a
+    segment gets the same factor; model bins below 0.25 of the slice maximum are excluded.
 
     Returns (SinDouble, normalization, trGeomMatrix (Ndist, cryst_per_block, T) float32, before repmat).
     """
-    useAtt = bool(geom.useAttenuation)
     cpb = int(geom.cryst_per_block)
     Nang = int(geom.Nang)
     if cpb <= 0 or Nang % cpb != 0:
@@ -127,23 +130,43 @@ def _transaxialGeometric(SinDouble, normalization, geom: "_Geometry", radCoeffMa
     T = SinDouble.shape[2]
     s0 = int(geom.startInds)
     e1 = int(geom.endInds) + 1  # exclusive end, startInds/endInds are 0-based inclusive
+    finiteR = bool(np.isfinite(geom.r))
+    if finiteR and transModel is None:
+        raise ValueError('transModel is required for a finite phantom radius')
+    segmentTable = np.asarray(geom.segmentTable, dtype=np.int64)
+    nseg = segmentTable.shape[0]
 
-    if useAtt:
-        src = SinDouble[s0:e1, :, :] / radCoeffMatrix[s0:e1, :, :]
-    else:
-        src = SinDouble[s0:e1, :, :]
-    # angle index = k + phi*cpb  ->  (rows, phi, k, T)
-    src = src.reshape(src.shape[0], Ns, cpb, T)
-    acc = np.zeros((src.shape[0], cpb, T), dtype=np.float32)
-    for phi in range(Ns):
-        acc = acc + src[:, phi, :, :]
-    acc = (acc / np.float32(Ns)).astype(np.float32)
-    tr = np.zeros((Ndist, cpb, T), dtype=np.float32)
-    tr[s0:e1, :, :] = acc
+    trSeg = np.full((Ndist, cpb, nseg), np.nan, dtype=np.float32)
+    nValid = 0
+    nRegion = 0
+    for u in range(nseg):
+        p0 = int(segmentTable[:u].sum())
+        p1 = int(segmentTable[:u + 1].sum())  # exclusive
+        # Sum over the planes of the segment, double precision: (rows, Nang)
+        S = SinDouble[s0:e1, :, p0:p1].sum(axis=2, dtype=np.float64)
+        if finiteR:
+            model = transModel[s0:e1, :, u]
+            valid = model >= np.float32(0.25)
+            with np.errstate(all='ignore'):
+                val = S / model.astype(np.float64)
+            nValid += int(valid.sum())
+            nRegion += valid.size
+        else:
+            valid = np.ones(S.shape, dtype=bool)
+            val = S
+        # angle index = k + phi*cpb  ->  (rows, phi, k)
+        val = np.where(valid, val, 0.0).reshape(S.shape[0], Ns, cpb)
+        acc = val.sum(axis=1)
+        nAcc = valid.reshape(S.shape[0], Ns, cpb).sum(axis=1).astype(np.float64) * (p1 - p0)
+        with np.errstate(all='ignore'):
+            res = acc / nAcc
+        res[nAcc == 0] = np.nan
+        trSeg[s0:e1, :, u] = res.astype(np.float32)
 
+    tr = trSeg
     tr[tr == 0] = np.float32(np.nan)
     with np.errstate(invalid='ignore', divide='ignore'):
-        if np.isfinite(geom.r):
+        if finiteR:
             tr2 = tr.copy()
             # omitnan so that the masking of low values inside the cylinder region takes effect
             tr2[tr2 < _nanMeanAxis0(tr2) / np.float32(2)] = np.float32(np.nan)
@@ -161,11 +184,15 @@ def _transaxialGeometric(SinDouble, normalization, geom: "_Geometry", radCoeffMa
     else:
         tr[np.isnan(tr)] = 1
 
-    trGeomMatrix = tr
-    full = np.tile(tr, (1, Ns, 1))
+    # Every plane of a segment gets the factor of its segment
+    trGeomMatrix = np.asfortranarray(np.repeat(tr, segmentTable, axis=2))
+    full = np.tile(trGeomMatrix, (1, Ns, 1))
     SinDouble = np.asfortranarray(SinDouble * full, dtype=np.float32)
     normalization = np.asfortranarray(normalization * full, dtype=np.float32)
 
     if geom.verbose:
+        if finiteR:
+            print('Transaxial model: %d valid bins summed over the segments, %.2f %% of the bins inside the region excluded'
+                  % (nValid, 100.0 * (1.0 - nValid / max(nRegion, 1))))
         print('Transaxial geometric correction done')
     return SinDouble, normalization, trGeomMatrix

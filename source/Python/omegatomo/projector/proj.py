@@ -134,7 +134,7 @@ class projectorClass:
     CDRFOnTheFly: Optional[bool] = None # Compute the CDRF per projection in the native library (None = automatic)
     type6BPRotation: str = 'adjoint' # Projector type 6: how the backprojection rotates a view back into the image, 'adjoint' (default, exact transpose of the forward rotation) or 'fast' (cheaper gather, only an approximate transpose)
     # Python type-6 operators (ArrayFire and PyTorch, including MPS).
-    type6AttenuationMode: int = 2  # 0 through whole voxel, 1 to centre, 2 averaged over voxel.
+    type6AttenuationMode: int = 2  # 0 through whole voxel, 1 to center, 2 averaged over voxel.
     type6RotationCompensation: bool = True  # Correct on-the-fly CDRF for rotation blur.
     # Custom PyTorch type-6 table (gFilter with gFilterSpacing in mm).
     type6PSFRank: float = float('inf')  # Dense by default. Positive integers use NMF on the fine volume.
@@ -162,7 +162,7 @@ class projectorClass:
     type6PSFMergeSides = _type6_alias('type6MergeSides')
 
     CDRFModel: str = 'gaussian' # Projector type 6: the model of the collimator response of the on-the-fly CDRF, 'gaussian' (default) or 'square' (square holes: a triangle convolved with the intrinsic Gaussian)
-    cropProjections: Optional[bool] = None # Type-6 SPECT detector-window crop; automatic by default, forced on for an off-centre FOV
+    cropProjections: Optional[bool] = None # Type-6 SPECT detector-window crop; automatic by default, forced on for an off-center FOV
     radiusPerProj: npt.NDArray[np.float32] = np.empty(0, dtype = np.float32)
     gFilter = np.empty(0, dtype = np.float32)
     # User-supplied ODRT SPECT gFilter sampling pitch in the filter's
@@ -337,6 +337,7 @@ class projectorClass:
     end = tot_time
     compute_normalization = False
     normalization_phantom_radius = float("inf")
+    normalization_fit_cylinder = True
     normalization_attenuation = 0.
     normalization_scatter_correction = False
     # PET: if True, the user normalization file is used (options.normalization_datafile, or a file dialog if it is empty) and the
@@ -1584,7 +1585,7 @@ class projectorClass:
                 c = 2.99792458e11 # speed of light in mm/s
                 self.sigma_x = (c*self.TOF_FWHM/2.) / (2. * math.sqrt(2. * math.log(2.)))
                 edges_user = np.linspace(-self.TOF_width * self.TOF_bins/2, self.TOF_width * self.TOF_bins / 2, self.TOF_bins + 1, dtype=np.float32)
-                edges_user = edges_user[0:-1] + self.TOF_width/2. # the most probable value where annihilation occured
+                edges_user = edges_user[0:-1] + self.TOF_width/2. # the most probable value where annihilation occurred
                 self.TOFCenter = np.zeros(np.shape(edges_user),dtype = np.float32, order='F')
                 # The center bin is the (lower) middle one for an even number of bins, as in MATLAB (ceil(n/2), 1-based)
                 iCenter = (np.size(edges_user) + 1) // 2 - 1

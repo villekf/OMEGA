@@ -563,6 +563,15 @@ options.normalization_options = np.array([1, 1, 1, 1])
 # float('inf') (unknown radius/no cylinder).
 options.normalization_phantom_radius = float('inf')
 
+# This applies only if the above compute_normalization is True and the above
+# radius is finite. If True, the cylinder geometry (the radius, the offset of
+# the cylinder from the ring centre and the radial edge blur) is fitted from
+# the data, using the given radius as the starting value. The fitted values
+# are used for the attenuation, scatter and transaxial geometric corrections.
+# Set to False to use exactly the given radius, the ring centre and the
+# default blur.
+options.normalization_fit_cylinder = True
+
 # This applies only if the above compute_normalization is set to True.
 # If the above radius is smaller than the FOV and attenuation has been
 # included in the data, then the normalization data can be corrected for

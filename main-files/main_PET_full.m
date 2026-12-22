@@ -631,6 +631,16 @@ options.normalization_options = [1 1 1 1];
 options.normalization_phantom_radius = inf;
 
 % This applies only if the above compute_normalization is set to true.
+% Fit the geometry of the normalization cylinder (radius, offset of the
+% cylinder centre from the ring centre and the width of the edge blur) from
+% the data before the corrections. The radius above is used as the starting
+% value, so it needs to be finite for the fit to run. The fitted geometry is
+% used in the attenuation correction, the transaxial geometric correction
+% and the scatter correction. If false, the radius above and the ring centre
+% are used as such. NOTE: Applicable only to sinogram data.
+options.normalization_fit_cylinder = true;
+
+% This applies only if the above compute_normalization is set to true.
 % If the above radius is smaller than the FOV and attenuation has been
 % included in the data, then the normalization data can be corrected for
 % attenuation. Specify the attenuation coefficient (1/cm) here if you wish
