@@ -78,6 +78,7 @@ def loadOmegaLibrary(libdir, names):
     ------
     RuntimeError
         If no candidate is usable. The message lists every candidate and why it was rejected.
+        If a library could not be loaded, the message also tells how to make ArrayFire available.
     """
     from omegatomo import __version__
     from omegatomo.util.dllpath import addDLLDirectories
@@ -85,6 +86,7 @@ def loadOmegaLibrary(libdir, names):
     expected = _encodeVersion(__version__)
     ext = '.dll' if os.name == 'nt' else '.so'
     rejected = []
+    loadFailed = []
     for ii, name in enumerate(names):
         fileName = name + ext
         path = str(os.path.join(libdir, fileName))
@@ -95,6 +97,7 @@ def loadOmegaLibrary(libdir, names):
             lib = ctypes.CDLL(path)
         except OSError as e:
             rejected.append((fileName, 'could not be loaded (' + str(e) + ')', True))
+            loadFailed.append(fileName)
             continue
         versionFcn = getattr(lib, 'omegaVersion', None)
         if versionFcn is None:
@@ -118,5 +121,18 @@ def loadOmegaLibrary(libdir, names):
     lines = ['No usable OMEGA reconstruction library found in ' + str(libdir) + ':']
     for rejFile, reason, _ in rejected:
         lines.append('  ' + rejFile + ': ' + reason)
-    lines.append('Rebuild the libraries with compileOMEGA (or reinstall the omegatomo package).')
+    if loadFailed:
+        lines.append('The library exists but could not be loaded, most likely because ArrayFire or another library it needs was not '
+                     'found.')
+        if os.name == 'nt':
+            lines.append('Install ArrayFire (https://arrayfire.com/binaries) and check that the AF_PATH environment variable points to '
+                         'it, then restart Python.')
+        else:
+            lines.append('Install ArrayFire (https://arrayfire.com/binaries) and add its library folder to LD_LIBRARY_PATH '
+                         '(DYLD_LIBRARY_PATH on macOS) or to ldconfig, then restart Python.')
+        if any(fileName.startswith('CUDA_') for fileName in loadFailed):
+            lines.append('The precompiled CUDA libraries need ArrayFire for CUDA 13 and an NVIDIA driver of version 580 or newer.')
+    # A rebuild helps with a missing or outdated library, not with one whose dependencies are missing
+    if not loadFailed or any(notable and rejFile not in loadFailed for rejFile, _, notable in rejected):
+        lines.append('Rebuild the libraries with compileOMEGA (or reinstall the omegatomo package).')
     raise RuntimeError('\n'.join(lines))
