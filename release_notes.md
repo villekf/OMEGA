@@ -1,6 +1,6 @@
 # Release notes
 
-## OMEGA v2.3.0 (unreleased, still subject to change)
+## OMEGA v2.3.0
 
 New examples:
 - SPECT_main_DIP_PyTorch.py
@@ -322,6 +322,7 @@ Changed behavior:
   - ```options.TVsmoothing``` and ```options.temporalTVsmoothing``` default to 1e-2 (were 1e-4) and ```options.NLAdaptiveConstant``` to 1e-5 (was 1)
   - ```options.tube_radius``` defaults to sqrt(2) * ```options.cr_pz``` / 2 (was 1), ```options.sigma2CP``` to ```options.sigmaCP```, ```options.SATVPhi``` to 0 with TV types 4 and 6, ```options.gradLastIter``` to ```options.gradInitIter```, and ```options.FWHM``` to the detector pixel size
   - An empty (not all-zero) ```options.x0``` selects the default initial value
+  - ```options.TOF_bins_used``` defaults to all TOF bins (was 1, which summed the TOF bins into non-TOF data). Set it to 1 to get the previous behavior
 - Helical CT now gives an error if ```options.helicalRadius``` is not set (MATLAB and Python; the old Python default of 1 mm silently gave a wrong geometry)
 - CT linearization floors the measurements at ```flat * 1e-6```, so zero or negative intensities (e.g. after scatter/randoms subtraction) no longer give Inf/NaN (MATLAB, Python and implementation 2)
 - MATLAB CT: the precorrections (scatter/randoms subtraction, normalization) are applied to the intensity data before the linearization and Parker weighting, as in Python (previously to the linearized data); negative values after the subtraction are no longer set to zero
