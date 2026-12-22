@@ -783,6 +783,10 @@ Bug fixes:
   - Planes without counts get the factor 1
 - Fixed zero-sized peripheral buffers in MATLAB multi-resolution projection operators.
 - Projector type 4 with CT data: the forward projection now weights the first and the last sample of each ray such that the samples cover the ray inside the volume exactly. Previously the sum could over- or undershoot the line integral by up to half a step where the ray enters or leaves the volume. This changes the forward projection only when the image is not zero at the volume boundary (for example axially truncated objects or multi-resolution volumes), by about 0.1 %.
+- Biograph data loaders have been updated and work again
+  - Siemens Vision list-mode: custom time window lengths are now used, and the detector coordinates, detector indices, TOF indices and delayed coincidences are correctly divided into time steps
+  - Siemens mCT list-mode: detector coordinates and delayed coincidences are now correctly divided into time steps
+  - Siemens mCT list-mode: axial detector coordinates are now centred when pseudo rings are used (previously shifted by 6 mm)
 
 ## OMEGA v2.2.0
 

@@ -1645,7 +1645,15 @@ if ~options.only_reconstructions && ~options.only_sinos || options.precompute_al
             % List-mode data
             % options.SinM = load_data_Vision(options);
             [~, ~, options.x] = load_data_Vision(options);
-            options.SinM = ones(size(options.x, 2),1,'uint8');
+            if iscell(options.x)
+                % Dynamic data, one cell for each time step
+                options.SinM = cell(size(options.x));
+                for kk = 1 : numel(options.x)
+                    options.SinM{kk} = ones(size(options.x{kk}, 2),1,'uint8');
+                end
+            else
+                options.SinM = ones(size(options.x, 2),1,'uint8');
+            end
             options.compute_sensitivity_image = true;
         else
             % (uncompressed) sinogram data

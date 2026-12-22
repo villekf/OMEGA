@@ -12,6 +12,11 @@ function [varargout] = load_data_mCT(options)
 % The output sinogram data is saved in a mat-file in the current working
 % directory.
 %
+% The time steps of dynamic data are set with options.partitions, options.start
+% and options.end. A scalar options.partitions is the number of equally long
+% time steps, while a vector contains the length (in seconds) of each time
+% step, counted from options.start.
+%
 % OUTPUT:
 %   Sino = A matrix containing the sinograms. If TOF is selected contains
 %   the TOF bins as well. With dynamic data, the sinogram is a cell matrix
@@ -24,10 +29,13 @@ function [varargout] = load_data_mCT(options)
 %   Rcoord = Delayed coincidence detector coordinates for each event
 %   (optional), same structure as above.
 %
+% With dynamic data, Coord and Rcoord are Nt x 1 cell arrays with one cell for
+% each time step.
+%
 % See also form_sinograms, initial_michelogram, load_data, load_data_Vision
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-% Copyright (C) 2020-2024 Ville-Veikko Wettenhovi
+% Copyright (C) 2020-2026 Ville-Veikko Wettenhovi
 %
 % This program is free software: you can redistribute it and/or modify
 % it under the terms of the GNU General Public License as published by
@@ -74,12 +82,12 @@ loppu = options.end;
 if isinf(loppu)
     loppu = 1e9;
 end
-vali = double((loppu - alku)/options.partitions);
 
 if numel(options.partitions) == 1 && options.partitions > 1
     if isinf(options.end)
         error('End time is infinity, but more than one time-step selected. Use either one time-step or input a finite end time.')
     end
+    vali = double((loppu - alku)/options.partitions);
     options.partitions = repmat(vali, options.partitions, 1);
 end
 
@@ -129,7 +137,13 @@ if options.use_machine == 1 || options.use_machine == 3
         type = int32(1);
     end
 
-    partitions = options.partitions;
+    partitions = double(options.partitions(:));
+    if Nt > 1
+        % The MEX-file would write the events after the last time step past
+        % the end of its output
+        edges = cumsum([alku; partitions]);
+        loppu = min(loppu, edges(end));
+    end
 
 
     f = dir(nimi);
@@ -157,16 +171,24 @@ if options.use_machine == 1 || options.use_machine == 3
         end
 
         % Load the data
-        [raw_SinM, SinD, LL1, LL2, tpoints, DD1, DD2] = list2sinogram(nimi, partitions, (alku), (loppu), logical(options.randoms_correction), v_size, store_coordinates, ...
+        [raw_SinM, SinD, LL1, LL2, ~, DD1, DD2] = list2sinogram(nimi, partitions, (alku), (loppu), logical(options.randoms_correction), v_size, store_coordinates, ...
             uint32(options.det_w_pseudo), sinoSize, uint32(options.Ndist), uint32(options.Nang), uint32(options.ring_difference), uint32(options.span), uint32(cumsum(options.segment_table)), ...
-            Nt, sinoSize * uint64(options.TOF_bins), int32(options.ndist_side), pseudoD, pseudoR, type);
+            Nt, sinoSize * uint64(options.TOF_bins), int32(options.ndist_side), pseudoD, pseudoR, type, usePTD, false);
         clear mex
+
+        if Nt > 1 && store_coordinates
+            % The MEX outputs have one element for each word of the file,
+            % zeros where the word is not such an event. The time steps are
+            % converted to event numbers before the zeros are removed
+            if options.randoms_correction
+                [promptLimits, delayedLimits] = listmodeFrameLimits(nimi, alku, partitions, double(v_size), LL1, DD1, 1);
+            else
+                promptLimits = listmodeFrameLimits(nimi, alku, partitions, double(v_size), LL1, [], 1);
+            end
+        end
 
 
         if store_coordinates
-            if Nt > 1
-                coordinate = cell(Nt,1);
-            end
             LL1(LL1==0) = [];
             LL2(LL2==0) = [];
             ring_number1 = uint16(idivide(LL1-1, options.det_per_ring)) + 1;
@@ -175,34 +197,35 @@ if options.use_machine == 1 || options.use_machine == 3
             ring_pos2 = uint16(mod(LL2-1, options.det_per_ring)) + 1;
             clear LL1 LL2
             [x, y] = detector_coordinates(options);
-            z_length = single((options.rings + 3) * options.cr_pz);
-            z = linspace(single(0), z_length, options.rings + 1 + 3)';
+            % Total number of axial positions, i.e. rings and the 3 axial gaps
+            % (options.rings includes the pseudo rings when they are used)
+            nPos = options.rings - sum(options.pseudot) + 3;
+            z_length = single(nPos * options.cr_pz);
+            z = linspace(single(0), z_length, nPos + 1)';
             z = z(2:end) - z(2) / 2;
             z([14;28;42]) = [];
-            z = z - options.axial_fov/2 + (options.axial_fov - (options.cr_pz*(options.rings + 3)))/2;
+            z = z - options.axial_fov/2 + (options.axial_fov - (options.cr_pz*nPos))/2;
             % if min(z(:)) == 0
             %     z = z + (options.axial_fov - (options.rings) * options.cr_pz)/2 + options.cr_pz/2;
             % end
             x = single(x);
             y = single(y);
             if Nt > 1
+                coordinate = cell(Nt,1);
                 for uu = 1 : Nt
-                    ind1 = find(tpoints == uu, 1, 'first');
-                    ind2 = find(tpoints == uu, 1, 'last');
-                    tempPos1 = ring_pos1(ind1:ind2);
-                    tempPos2 = ring_pos2(ind1:ind2);
-                    tempNum1 = ring_number1(ind1:ind2);
-                    tempNum2 = ring_number2(ind1:ind2);
-                    coordinate{uu + 1} = [x(tempPos1)'; y(tempPos1)'; z(tempNum1)'; x(tempPos2)'; y(tempPos2)'; z(tempNum2)'];
+                    ind = promptLimits(uu) + 1 : promptLimits(uu + 1);
+                    tempPos1 = ring_pos1(ind);
+                    tempPos2 = ring_pos2(ind);
+                    tempNum1 = ring_number1(ind);
+                    tempNum2 = ring_number2(ind);
+                    coordinate{uu} = [x(tempPos1)'; y(tempPos1)'; z(tempNum1)'; x(tempPos2)'; y(tempPos2)'; z(tempNum2)'];
                 end
+                clear ind tempPos1 tempPos2 tempNum1 tempNum2
             else
                 coordinate = [x(ring_pos1)'; y(ring_pos1)'; z(ring_number1)'; x(ring_pos2)'; y(ring_pos2)'; z(ring_number2)'];
             end
             clear ring_pos1 ring_pos2 ring_number1 ring_number2
             if options.randoms_correction
-                if Nt > 1
-                    Rcoordinate = cell(Nt,1);
-                end
                 DD1(DD1==0) = [];
                 DD2(DD2==0) = [];
                 ring_number1 = uint16(idivide(DD1-1, options.det_per_ring)) + 1;
@@ -211,16 +234,16 @@ if options.use_machine == 1 || options.use_machine == 3
                 ring_pos2 = uint16(mod(DD2-1, options.det_per_ring)) + 1;
                 clear DD1 DD2
                 if Nt > 1
-                    tpoints(tpoints==0) = [];
+                    Rcoordinate = cell(Nt,1);
                     for uu = 1 : Nt
-                        ind1 = find(tpoints == uu, 1, 'first');
-                        ind2 = find(tpoints == uu, 1, 'last');
-                        tempPos1 = ring_pos1(ind1:ind2);
-                        tempPos2 = ring_pos2(ind1:ind2);
-                        tempNum1 = ring_number1(ind1:ind2);
-                        tempNum2 = ring_number2(ind1:ind2);
-                        Rcoordinate{uu + 1} = [x(tempPos1)'; y(tempPos1)'; z(tempNum1)'; x(tempPos2)'; y(tempPos2)'; z(tempNum2)'];
+                        ind = delayedLimits(uu) + 1 : delayedLimits(uu + 1);
+                        tempPos1 = ring_pos1(ind);
+                        tempPos2 = ring_pos2(ind);
+                        tempNum1 = ring_number1(ind);
+                        tempNum2 = ring_number2(ind);
+                        Rcoordinate{uu} = [x(tempPos1)'; y(tempPos1)'; z(tempNum1)'; x(tempPos2)'; y(tempPos2)'; z(tempNum2)'];
                     end
+                    clear ind tempPos1 tempPos2 tempNum1 tempNum2
                 else
                     Rcoordinate = [x(ring_pos1)'; y(ring_pos1)'; z(ring_number1)'; x(ring_pos2)'; y(ring_pos2)'; z(ring_number2)'];
                 end
@@ -452,7 +475,7 @@ if options.use_machine == 1 || options.use_machine == 3
 
         [raw_SinM, SinDelayed] = list2sinogram(nimi, partitions, (alku), (loppu), logical(options.randoms_correction), v_size, options.store_raw_data, ...
             uint32(options.det_w_pseudo), sinoSize, uint32(options.Ndist), uint32(options.Nang), uint32(options.ring_difference), uint32(options.span), uint32(options.segment_table), ...
-            Nt, sinoSize * uint64(options.TOF_bins), int32(options.ndist_side), pseudoD, pseudoR, type, usePTD);
+            Nt, sinoSize * uint64(options.TOF_bins), int32(options.ndist_side), pseudoD, pseudoR, type, usePTD, false);
         clear mex
 
         if Nt == 1

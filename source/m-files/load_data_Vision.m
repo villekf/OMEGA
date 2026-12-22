@@ -13,22 +13,40 @@ function [varargout] = load_data_Vision(options)
 % The output sinogram data is saved in a mat-file in the current working
 % directory. 
 %
-% OUTPUT:
+% The time steps of dynamic data are set with options.partitions, options.start
+% and options.end. A scalar options.partitions is the number of equally long
+% time steps, while a vector contains the length (in seconds) of each time
+% step, counted from options.start.
+%
+% OUTPUT (list-mode data, in this order):
 %   Sino = A matrix containing the sinograms. If TOF is selected contains
-%   the TOF bins as well. With dynamic data, the sinogram is a cell matrix
-%   instead where each cell element is a single time step.
+%   the TOF bins as well. Sinograms are formed only when neither coordinates
+%   nor indices are output.
 %   SinoD = Same as above, but for delayed coincidences. Note that the
-%   structure is otherwise the same, but TOF bins are never included.
+%   structure is otherwise the same, but TOF bins are never included. Empty
+%   if randoms correction is not selected.
 %   Coord = Detector coordinates for each event (optional), [xs; ys; zs;
 %   xd; yd; zd] where s refers to source (or in PET detector 1) and d to
-%   detector (or detector 2). x/y/z are the corresponding axes.
+%   detector (or detector 2). x/y/z are the corresponding axes. With
+%   options.useIndexBasedReconstruction = true this is instead the
+%   transaxial detector indices (2 x number of events, zero-based).
 %   Rcoord = Delayed coincidence detector coordinates for each event
-%   (optional), same structure as above.
+%   (optional), same structure as above. With index-based reconstruction
+%   this is instead the axial detector indices of the prompts.
+%   DtrIndices = Transaxial detector indices of the delayed coincidences
+%   (index-based reconstruction only, otherwise empty).
+%   DaxIndices = Axial detector indices of the delayed coincidences
+%   (index-based reconstruction only, otherwise empty).
+%   TOFIndex = TOF bin index of each prompt event (zero-based) when
+%   coordinates or indices are output and options.TOF_bins > 1.
+%
+% With dynamic data, each of the above outputs is a cell array with one cell
+% for each time step.
 %
 % See also form_sinograms, load_data
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-% Copyright (C) 2020-2024 Ville-Veikko Wettenhovi
+% Copyright (C) 2020-2026 Ville-Veikko Wettenhovi
 %
 % This program is free software: you can redistribute it and/or modify
 % it under the terms of the GNU General Public License as published by
@@ -74,24 +92,25 @@ end
 
 
 if numel(options.partitions) > 1
-    partitions = numel(options.partitions);
+    % Custom time windows, each element is the length of the window in seconds
+    partitions = double(options.partitions(:));
 elseif isempty(options.partitions)
     partitions = 1;
 else
-    partitions = options.partitions;
+    partitions = double(options.partitions);
 end
 alku = double(options.start);
 loppu = options.end;
 if isinf(loppu)
     loppu = 1e9;
 end
-vali = double((loppu - alku)/partitions);
 % tot_time = options.tot_time;
 
 if isscalar(partitions) && partitions > 1
     if isinf(options.end)
         error('End time is infinity, but more than one time-step selected. Use either one time-step or input a finite end time.')
     end
+    vali = double((loppu - alku)/partitions);
     partitions = repmat(vali, partitions, 1);
 end
 
@@ -163,16 +182,29 @@ if options.use_machine == 1
         disp('Data load started')
     end
     
-    [raw_SinM, SinD, LL1, LL2, tpoints, DD1, DD2, TOFIndex] = visionToSinogram(nimi, partitions, alku, loppu, logical(options.randoms_correction), v_size, store_coordinates, ...
+    [raw_SinM, SinD, LL1, LL2, ~, DD1, DD2, TOFIndex] = visionToSinogram(nimi, partitions, alku, loppu, logical(options.randoms_correction), v_size, store_coordinates, ...
         uint32(options.det_w_pseudo), sinoSize, uint32(options.Ndist), uint32(options.Nang), uint32(options.ring_difference), uint32(options.span), uint32(cumsum(options.segment_table)), ...
         Nt, sinoSize * uint64(options.TOF_bins), int32(options.ndist_side), pseudoD, options.useIndexBasedReconstruction);
     clear mex
     
+    if Nt > 1 && (store_coordinates || options.useIndexBasedReconstruction)
+        % The MEX outputs have one element (two in index-based mode) for each
+        % word of the file, zeros where the word is not such an event. The
+        % time steps are obtained from the time tags of the file and
+        % converted to event numbers before the zeros are removed
+        if options.useIndexBasedReconstruction
+            elemPerWord = 2;
+        else
+            elemPerWord = 1;
+        end
+        if options.randoms_correction
+            [promptLimits, delayedLimits] = listmodeFrameLimits(nimi, alku, partitions, double(v_size), LL1, DD1, elemPerWord);
+        else
+            promptLimits = listmodeFrameLimits(nimi, alku, partitions, double(v_size), LL1, [], elemPerWord);
+        end
+    end
 
     if store_coordinates
-        if Nt > 1
-            coordinate = cell(Nt,1);
-        end
         LL1(LL1==0) = [];
         LL2(LL2==0) = [];
         ring_number1 = uint16(idivide(LL1-1, options.det_per_ring)) + 1;
@@ -191,24 +223,21 @@ if options.use_machine == 1
         x = single(x);
         y = single(y);
         if Nt > 1
-            tpoints(tpoints==0) = [];
+            coordinate = cell(Nt,1);
             for uu = 1 : Nt
-                ind1 = find(tpoints == uu, 1, 'first');
-                ind2 = find(tpoints == uu, 1, 'last');
-                tempPos1 = ring_pos1(ind1:ind2);
-                tempPos2 = ring_pos2(ind1:ind2);
-                tempNum1 = ring_number1(ind1:ind2);
-                tempNum2 = ring_number2(ind1:ind2);
-                coordinate{uu + 1} = [x(tempPos1)'; y(tempPos1)'; z(tempNum1)'; x(tempPos2)'; y(tempPos2)'; z(tempNum2)'];
+                ind = promptLimits(uu) + 1 : promptLimits(uu + 1);
+                tempPos1 = ring_pos1(ind);
+                tempPos2 = ring_pos2(ind);
+                tempNum1 = ring_number1(ind);
+                tempNum2 = ring_number2(ind);
+                coordinate{uu} = [x(tempPos1)'; y(tempPos1)'; z(tempNum1)'; x(tempPos2)'; y(tempPos2)'; z(tempNum2)'];
             end
+            clear ind tempPos1 tempPos2 tempNum1 tempNum2
         else
             coordinate = [x(ring_pos1)'; y(ring_pos1)'; z(ring_number1)'; x(ring_pos2)'; y(ring_pos2)'; z(ring_number2)'];
         end
         clear ring_pos1 ring_pos2 ring_number1 ring_number2
         if options.randoms_correction
-            if Nt > 1
-                Rcoordinate = cell(Nt,1);
-            end
             DD1(DD1==0) = [];
             DD2(DD2==0) = [];
             ring_number1 = uint16(idivide(DD1-1, options.det_per_ring)) + 1;
@@ -217,15 +246,16 @@ if options.use_machine == 1
             ring_pos2 = uint16(mod(DD2-1, options.det_per_ring)) + 1;
             clear DD1 DD2
             if Nt > 1
+                Rcoordinate = cell(Nt,1);
                 for uu = 1 : Nt
-                    ind1 = find(tpoints == uu, 1, 'first');
-                    ind2 = find(tpoints == uu, 1, 'last');
-                    tempPos1 = ring_pos1(ind1:ind2);
-                    tempPos2 = ring_pos2(ind1:ind2);
-                    tempNum1 = ring_number1(ind1:ind2);
-                    tempNum2 = ring_number2(ind1:ind2);
-                    Rcoordinate{uu + 1} = [x(tempPos1)'; y(tempPos1)'; z(tempNum1)'; x(tempPos2)'; y(tempPos2)'; z(tempNum2)'];
+                    ind = delayedLimits(uu) + 1 : delayedLimits(uu + 1);
+                    tempPos1 = ring_pos1(ind);
+                    tempPos2 = ring_pos2(ind);
+                    tempNum1 = ring_number1(ind);
+                    tempNum2 = ring_number2(ind);
+                    Rcoordinate{uu} = [x(tempPos1)'; y(tempPos1)'; z(tempNum1)'; x(tempPos2)'; y(tempPos2)'; z(tempNum2)'];
                 end
+                clear ind tempPos1 tempPos2 tempNum1 tempNum2
             else
                 Rcoordinate = [x(ring_pos1)'; y(ring_pos1)'; z(ring_number1)'; x(ring_pos2)'; y(ring_pos2)'; z(ring_number2)'];
             end
@@ -235,16 +265,34 @@ if options.use_machine == 1
         LL1(LL1==0) = [];
         LL2(LL2==0) = [];
         trIndices = reshape(LL1 - 1, 2, []);
+        clear LL1
         axIndices = reshape(LL2 - 1, 2, []);
+        clear LL2
+        if Nt > 1
+            trIndices = splitFrames(trIndices, promptLimits);
+            axIndices = splitFrames(axIndices, promptLimits);
+        end
         if options.randoms_correction
             DD1(DD1==0) = [];
             DD2(DD2==0) = [];
             DtrIndices = reshape(DD1 - 1, 2, []);
+            clear DD1
             DaxIndices = reshape(DD2 - 1, 2, []);
+            clear DD2
+            if Nt > 1
+                DtrIndices = splitFrames(DtrIndices, delayedLimits);
+                DaxIndices = splitFrames(DaxIndices, delayedLimits);
+            end
         end
-        if options.TOF_bins > 1
-            TOFIndex(TOFIndex == 0) = [];
-            TOFIndex = TOFIndex - 1;
+    end
+    if options.TOF_bins > 1 && (store_coordinates || options.useIndexBasedReconstruction)
+        TOFIndex(TOFIndex == 0) = [];
+        TOFIndex = TOFIndex - 1;
+        if Nt > 1
+            TOFIndex = splitFrames(TOFIndex(:).', promptLimits);
+            for uu = 1 : Nt
+                TOFIndex{uu} = TOFIndex{uu}(:);
+            end
         end
     end
     %     TOF(TOF == 0) = [];
@@ -584,3 +632,11 @@ else
     
 end
 disp('Data load complete')
+
+function C = splitFrames(data, limits)
+% Divides the columns of data into one cell for each time step
+Nt = numel(limits) - 1;
+C = cell(Nt, 1);
+for k = 1 : Nt
+    C{k} = data(:, limits(k) + 1 : limits(k + 1));
+end

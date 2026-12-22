@@ -1619,7 +1619,15 @@ if options.only_reconstructions == false || options.precompute_all && ~options.o
 		% Alternatively you can use the index-based reconstruction:
 		% options.useIndexBasedReconstruction = true;
 		% [~, ~, ~, ~, ~, options.trIndex, options.axIndex, DtrIndex, DaxIndex] = load_data(options);
-        options.SinM = ones(numel(options.x) / 6, 1, 'uint8');
+        if iscell(options.x)
+            % Dynamic data, one cell for each time step
+            options.SinM = cell(size(options.x));
+            for kk = 1 : numel(options.x)
+                options.SinM{kk} = ones(size(options.x{kk}, 2),1,'uint8');
+            end
+        else
+            options.SinM = ones(numel(options.x) / 6, 1, 'uint8');
+        end
 		% options.SinM = ones(size(options.trIndex,2),1,'uint8');
         options.compute_sensitivity_image = true;
     end
