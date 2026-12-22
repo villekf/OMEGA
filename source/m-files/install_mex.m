@@ -823,6 +823,10 @@ if (exist('OCTAVE_VERSION','builtin') == 0) && ~ismac
                             mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_SSS_matrixfree', compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', ['-I ' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', ...
                                 '-lnvrtc', ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib/x64"'], ['-I"' af_path '/include"'], [folder '/SSS_matrixfree.cpp'])
 
+                            disp('Building ArrayFire_CUDA_device_info.cpp')
+                            mex(compiler, '-largeArrayDims', '-outdir', folder, '-output', 'ArrayFire_CUDA_device_info', '-lafcuda', '-lcuda', ['-L"' af_path '/lib"'],['-L"' cuda_path '/lib/x64"'], ...
+                                ['-I ' folder], ['-I"' cuda_path '/include"'], ['-I"' af_path '/include"'], [folder '/ArrayFire_OpenCL_device_info.cpp'])
+
                             disp('CUDA support enabled')
                         catch
                             if strcmp(cc.Manufacturer, 'GNU')
@@ -1056,7 +1060,11 @@ if (exist('OCTAVE_VERSION','builtin') == 0) && ~ismac
 
 						disp('Building CUDA SSS scatter code.')
 						mex(compiler, complexFlag, '-outdir', folder, '-output', 'CUDA_SSS_matrixfree', ldflags, compflags, cxxflags, '-DMATLAB', '-DCUDA', '-DAF', ['-I' folder], ['-I"' cuda_path '/include"'], '-lafcuda', '-lcuda', '-lnvrtc', ...
-							['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib64"'], ['-I' af_path_include], [folder '/SSS_matrixfree.cpp']);
+                            ['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'], ['-L"' cuda_path '/lib64"'], ['-I' af_path_include], [folder '/SSS_matrixfree.cpp']);
+
+                        disp('Building ArrayFire_CUDA_device_info.cpp')
+                        mex(compiler, '-largeArrayDims', '-outdir', folder, '-output', 'ArrayFire_CUDA_device_info', '-lafcuda', '-lcuda', ['-L"' af_path '/lib64"'], ['-L"' af_path '/lib"'],['-L"' cuda_path '/lib64"'], ...
+                            ['-I"' folder '"'], ['-I"' cuda_path '/include"'], ['-I"' af_path '/include"'], [folder '/ArrayFire_OpenCL_device_info.cpp'])
 
 						disp('CUDA support enabled')
 					catch ME
