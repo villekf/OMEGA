@@ -351,6 +351,10 @@ Other changes:
   - ```options.fastPDHG = false``` disables this for the PDHG variants (MATLAB and Python)
 - Commented unused code in CPU RDP (implementation 2 CPU)
 - ArrayFire is no longer mandatory with the custom reconstruction in Python
+- The precompiled CUDA files (MATLAB toolbox MEX files and pip packages) are built with CUDA 13
+  - They require ArrayFire for CUDA 13 (implementation 2), an NVIDIA driver 615 or newer and a Turing or newer GPU
+  - With older GPUs use OpenCL, or build the CUDA version with CUDA 12 (```install_mex``` or ```compile.py```)
+- The pip package no longer installs ```arrayfire``` automatically, it is an optional extra (```pip install "omegatomo[arrayfire]"```)
 - Projector types 2 and 3: TOF forward projection is faster with CUDA (12-18 %, fewer registers) and HIP (about 9 %); OpenCL is unchanged
 - GATE ROOT loading is much faster (only the needed branches are read, multithreaded; MATLAB, Octave and Python), and Inveon list-mode loading is faster and uses less memory in sinogram mode
 - Implementation 2: the backprojections of multi-resolution reconstructions run concurrently, and unnecessary synchronizations were removed
